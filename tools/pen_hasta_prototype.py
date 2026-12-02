@@ -389,17 +389,46 @@ def apply_pressure_curve(
     d: int = 1,
 ) -> float:
     """Apply user-defined pressure curve (0=identity, 1=linear, 2=rational)."""
-    if curve_type == 0:
-        return pressure
+    pressure = _f32(pressure)
     if curve_type == 1:
-        return float(a) * pressure + float(b)
+        return _f32(math.fma(a, pressure, b))
     if curve_type == 2:
-        denom = int(float(c) * pressure + float(d))
+        denom = int(_f32(math.fma(c, pressure, d)))
         if denom == 0:
             return 1023.0
-        val = (float(a) * pressure + float(b)) / float(denom)
-        return float(int(max(0.0, val)) & 0xFFFF)
+        val = _f32(_f32(math.fma(a, pressure, b)) / _f32(denom))
+        return float(min(0xFFFFFFFF, int(max(0.0, val))) & 0xFFFF)
     return pressure
+
+
+def scale_pressure_internal(
+    raw: int,
+    curve: tuple[int, int, int, int, int] = (0, 1, 0, 0, 1),
+    *,
+    factory_curve: tuple[tuple[float, ...], tuple[float, ...]] | None = None,
+) -> int:
+    """Apply Windows' internal 0..4096 scaling, preserving its invalid sentinel.
+
+    The factory polynomials are in increasing degree order and supplied by the
+    caller when a custom curve is active. The final HID formatter clips again.
+    """
+    if raw == 0xFFFF:
+        return raw
+    if not 0 <= raw < 0x8000:
+        raise ValueError("pressure is outside the signed receiver input range")
+    if curve[0] == 0:
+        return min(4096, raw * 4)
+    if factory_curve is None or any(len(poly) != 5 for poly in factory_curve):
+        raise ValueError("a custom pressure curve requires both factory polynomials")
+    polynomial = factory_curve[0] if raw < 512 else factory_curve[1]
+    constant, linear, *higher = polynomial
+    power = float(raw)
+    estimate = _f32(math.fma(power, linear, constant))
+    for factor in higher:
+        power = _f32(power * raw)
+        estimate = _f32(math.fma(power, factor, estimate))
+    scaled = _f32(min(1024.0, apply_pressure_curve(estimate, *curve)) * 4)
+    return max(0, int(scaled + 0.5))
 
 
 # ---------------------------------------------------------------------------

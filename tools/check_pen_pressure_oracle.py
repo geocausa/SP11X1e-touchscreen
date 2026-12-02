@@ -19,6 +19,7 @@ if __package__ in (None, ""):
 
 from tools.pen_hasta_prototype import (
     apply_pressure_curve, calculate_coarse_pressure_index, combine_hybrid_pressure_10bit,
+    scale_pressure_internal,
 )
 
 DLL_SHA256 = "615a28136f14678298dcd9f009c9295456a9e7ce878717b58d371d343b4c7132"
@@ -34,6 +35,7 @@ TEMP = SCRATCH + 0x3000
 
 # Entry points and internal fields are specific to the SHA-256 above.
 CURVE = 0x34CC8
+SCALE_PRESSURE = 0x34F60
 COARSE_FROM_WINDOW = 0x35710
 HYBRID = 0x35498
 
@@ -108,6 +110,20 @@ class WindowsPenOracle:
         return struct.unpack("<f", struct.pack("<I", bits))[0]
 
 
+    def factory_curve(self) -> tuple[tuple[float, ...], tuple[float, ...]]:
+        high = struct.unpack("<5d", self.cpu.mem_read(self.base + 0x34BA0, 40))
+        low = struct.unpack("<5d", self.cpu.mem_read(self.base + 0x34BC8, 40))
+        return (low[1], low[0], *low[2:]), (high[1], -high[0], high[2], -high[3], high[4])
+
+    def internal_scaled(self, pressure: int, coefficients: tuple[int, ...]) -> int:
+        self.cpu.mem_write(STATE + 28, struct.pack("<Ihhhh", *coefficients))
+        self.cpu.mem_write(RESULT, struct.pack("<H", pressure))
+        if pressure != 0xFFFF:
+            self.call(SCALE_PRESSURE, STATE, RESULT)
+        native, = struct.unpack("<H", self.cpu.mem_read(RESULT, 2))
+        return 0xFFFF if native == 0xFFFF else min(4096, native)
+
+
 def bit_pattern(value: int) -> list[int]:
     return [(value >> shift) & 1 for shift in range(5, -1, -1)]
 
@@ -159,6 +175,15 @@ def main() -> int:
                 compare("pressure curve", oracle.curve(pressure, curve),
                         f32(apply_pressure_curve(pressure, *curve)), (pressure, curve))
         print(f"Pressure curve: {len(coefficients) * 1025} cases matched")
+
+        factory = oracle.factory_curve()
+        raw_values = (*range(1052), 0xFFFF)
+        for curve in coefficients:
+            for pressure in raw_values:
+                compare("internal scaling", oracle.internal_scaled(pressure, curve),
+                        scale_pressure_internal(pressure, curve, factory_curve=factory),
+                        (pressure, curve))
+        print(f"Internal pressure scaling: {len(coefficients) * len(raw_values)} cases matched")
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0

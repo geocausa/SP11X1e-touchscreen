@@ -229,7 +229,13 @@ Given 6 decoded digital pressure bits `b[0..5]` (each gated by correlation magni
 - `0`: Identity (`p`)
 - `1`: Linear (`a * p + b`)
 - `2`: Rational (`max(0, (a * p + b) / trunc(c * p + d))`, returning `1023.0` if denominator truncates to `0`).
-- Final OS pressure clamped to `0..4095`.
+The pressure stage preserves `0xffff` as an invalid result. With the identity
+curve, the driver multiplies valid input by four and clamps the internal value
+to `4096`. With a configured curve, Windows first evaluates one of two factory
+polynomials, selected at raw pressure `512`, then applies the configured curve
+and scales the result. The optional verifier reads both factory polynomials
+from the reviewed local DLL. The prototype does not contain their coefficients.
+The later OS report formatter has its own `0..4095` limit.
 
 ### Comparing with the installed Windows processor
 
@@ -246,7 +252,8 @@ python3 tools/check_pen_pressure_oracle.py /private/TouchPenProcessor0C83.dll
 Synthetic cases exercise both frequency banks, every six-bin mask, the cached
 index, all decoded bit patterns and confidence combinations at selected coarse
 indices, and six example curve settings. The installed DLL matched 33,536
-frequency, 61,440 hybrid/digital, and 6,150 curve cases. The harness supplies prepared windows
+frequency cases, 61,440 hybrid/digital cases, 6,150 curve cases, and 6,318
+internal scaling cases. The harness supplies prepared windows
 and a synthetic confidence threshold. Full HEAT-to-pen replay still needs
 matching raw reports and Windows events to verify window selection, the panel’s
 runtime settings, and final input behavior.

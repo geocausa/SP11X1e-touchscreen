@@ -159,6 +159,17 @@ class PenHastaPrototypeTests(unittest.TestCase):
         self.assertEqual(hp.combine_hybrid_pressure_10bit(255, [0, 1, 1, 0, 1, 1]), 1051)
         self.assertEqual(hp.combine_hybrid_pressure_10bit(256, [1] * 6, [False] * 6), 1027)
 
+    def test_pressure_scaling_keeps_invalid_and_clips_internal_full_scale(self) -> None:
+        self.assertEqual(hp.scale_pressure_internal(0xFFFF), 0xFFFF)
+        self.assertEqual(hp.scale_pressure_internal(1051), 4096)
+        self.assertEqual(hp.scale_pressure_internal(512), 2048)
+        polynomial = ((10.0, 0.0, 0.0, 0.0, 0.0), (40.0, 0.0, 0.0, 0.0, 0.0))
+        curve = (1, 2, 1, 0, 1)
+        self.assertEqual(hp.scale_pressure_internal(511, curve, factory_curve=polynomial), 84)
+        self.assertEqual(hp.scale_pressure_internal(512, curve, factory_curve=polynomial), 324)
+        with self.assertRaisesRegex(ValueError, "factory polynomials"):
+            hp.scale_pressure_internal(512, curve)
+
     def test_digital_deinterleave_hamming_crc4_and_messages(self) -> None:
         # Encode a barrel button message (msg_type=0x06, payload=[1, 0, 0, 0, 0, 0])
         word = hp.encode_hamming16_11_odd(0x06, [1, 0, 0, 0, 0, 0])
