@@ -61,6 +61,42 @@ Active pen windows use `WindowType` values `6..11`, mapped into 7 per-frame slot
 | `10` | `4` | `3` or `4` | Two windows per cycle, split across slots `3` (first `WindowId`) and `4` (second `WindowId`) |
 | `11` | `5` | `5` | Secondary / pressure window |
 
+
+### Native wire replay
+
+The `0x5A`, `0x5C`, `0x5F`, and `0x62` handlers all call the same slot router.
+Some frames carry metadata before their DFT payload, so replay routes all four
+record types in wire order. For `0x5A`, the 148-byte payload carries the window
+type and ID at payload bytes 145 and 146. A type-6 record arms the latch and the
+next type-10 record chooses the ID for slot 3. The type-10 slot is unknown if a
+capture starts mid-cycle. Replay also forgets the latch on a recorded reset,
+pen-lift record, or a malformed routing record until another type 6 is seen.
+
+The DFT replay preserves both banks in wire order. Each 48-byte bin contains two
+32-bit fields, followed by nine signed real and nine signed imaginary samples
+and four signed antenna bytes. The row shape also appears in the
+[IPTSD DFT protocol description](https://github.com/linux-surface/iptsd/blob/master/src/ipts/protocol/dft.hpp).
+The packet envelope and slot state here come from the MSHW0485 driver. Replay
+limits each bank to 16 bins and preserves the 16-bit window status as a raw
+value. The mapping from that state to the pressure algorithm’s per-bank valid
+masks still needs verification.
+
+```sh
+python3 tools/inspect_pen_ccp.py --format spb-windows /private/capture.csv
+python3 tools/check_pen_window_oracle.py /private/TouchPenProcessor0C83.dll
+```
+
+The first command emits one JSON line per HEAT report carrying a DFT window,
+plus stream reset and parse-error markers. Each window includes its source CSV
+line through the enclosing report, wire slot if known, scan time, optional frame
+counter, and raw measurements. The second command verifies the candidate slot
+router and wire extraction against the same hash-checked OEM DLL used by the
+pressure tests. It matched 518 synthetic routing calls and 187 synthetic DFT
+packets, including zero and 16 bins per bank, routed bank contents, and
+unrecognized window types. This test establishes the bytes the Windows handler
+copies and the slots it selects. It leaves the meaning of live antenna signals
+and the final pen event mapping to downstream validation.
+
 ---
 
 ## 3. Position Receiver: 1D Antenna Centroid Estimators

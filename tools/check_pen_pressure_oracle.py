@@ -42,7 +42,7 @@ def f32(value: float) -> float:
     return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
-class PressureOracle:
+class WindowsPenOracle:
     def __init__(self, dll: Path):
         import pefile
         from unicorn import Uc, UC_ARCH_ARM64, UC_MODE_ARM
@@ -112,7 +112,7 @@ def bit_pattern(value: int) -> list[int]:
     return [(value >> shift) & 1 for shift in range(5, -1, -1)]
 
 
-def compare(label: str, actual: int | float, expected: int | float, inputs: tuple) -> None:
+def compare(label: str, actual: object, expected: object, inputs: tuple) -> None:
     if actual != expected:
         raise ValueError(f"{label} mismatch for {inputs}: Windows={actual}, prototype={expected}")
 
@@ -122,7 +122,7 @@ def main() -> int:
     parser.add_argument("dll", type=Path)
     args = parser.parse_args()
     try:
-        oracle = PressureOracle(args.dll)
+        oracle = WindowsPenOracle(args.dll)
         random_source = random.Random(0x0C83)
         windows = [
             [0] * 6, [1] * 6, [0, 150, 0, 240, 0, 0],

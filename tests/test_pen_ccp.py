@@ -8,7 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from tools.inspect_pen_ccp import HEAT_REPORT_IDS, inspect_report, parse_vendor
+from tools.inspect_pen_ccp import HEAT_REPORT_IDS, inspect_report, parse_vendor, replay_windows
 
 
 def record(kind, data=b"", flags=0):
@@ -18,6 +18,17 @@ def record(kind, data=b"", flags=0):
 def report(vendor, rid=0x12):
     section = struct.pack("<IHB", len(vendor) + 7, 0xFF00, 0) + vendor
     return bytes([rid]) + struct.pack("<HIHB", 42, len(section) + 7, 0, 0) + section
+
+
+def dft_record(window_type, window_id):
+    header = struct.pack("<IBBHBBxx", 17, 1, window_id, 0x1234, 8, window_type)
+    row = struct.pack("<II18h4b", 20000, 123, *range(-9, 9), -2, 7, 2, 0)
+    return record(0x5C, header + row + row)
+
+
+def spb_body(vendor):
+    raw = report(vendor)
+    return b"\x01" + struct.pack("<H", len(raw) - 1) + raw
 
 
 class PenCcpTests(unittest.TestCase):
@@ -103,6 +114,48 @@ class PenCcpTests(unittest.TestCase):
                                              window=9, status=0x1234, meta=8, window_type=11,
                                              bank0_power=[101, 202], bank1_power=[303, 404]))
         self.assertEqual(parse_vendor(record(0x5C, header + bins[:-1]))[0].fields, {})
+
+    def test_replay_ties_windows_to_wire_order_and_drops_latch_on_resets(self):
+        selection = record(0x5A, bytes(144) + bytes((0, 6, 5, 0)))
+        meta = record(0x5F, struct.pack("<IBBBB8x", 10, 44, 10, 0, 0))
+        first = spb_body(dft_record(10, 44))
+        general = record(0x57, struct.pack("<I60x", 1234))
+        later = spb_body(general + selection + meta + dft_record(10, 45) + dft_record(10, 44))
+        invalid = first[:10]
+        events = list(replay_windows([
+            (1, "rx", first), (2, "rx", later), (3, "rx", invalid),
+            (4, "rx", first), (5, "rx", later), (6, "rx", b"\x03\x00\x00"),
+            (7, "rx", first), (8, "rx", later),
+            (9, "rx", spb_body(record(0x63, b"\x01") + dft_record(10, 44))),
+        ]))
+        self.assertIsNone(events[0]["windows"][0]["slot"])
+        self.assertEqual([item["slot"] for item in events[1]["windows"]], [4, 3])
+        self.assertEqual(events[1]["frame_counter"], 1234)
+        self.assertEqual(events[2]["error"], "invalid HID-over-SPI body length")
+        self.assertIsNone(events[3]["windows"][0]["slot"])
+        self.assertTrue(events[5]["reset"])
+        self.assertIsNone(events[6]["windows"][0]["slot"])
+        self.assertIsNone(events[8]["windows"][0]["slot"])
+        row = events[1]["windows"][0]["bank0_bins"][0]
+        self.assertEqual(row["real"], tuple(range(-9, 0)))
+        self.assertEqual(row["imaginary"], tuple(range(9)))
+        self.assertEqual(row["antenna_indices"], (-2, 7, 2, 0))
+
+    def test_spb_windows_cli_outputs_one_json_record_per_report(self):
+        body = spb_body(dft_record(9, 1) + dft_record(11, 2))
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "capture.csv"
+            path.write_text("IoSpbPayloadTdStart,FromDevice\nIoSpbPayloadTdBuffer,0x" + body.hex())
+            tool = Path(__file__).resolve().parents[1] / "tools/inspect_pen_ccp.py"
+            run = subprocess.run([sys.executable, str(tool), "--format", "spb-windows", str(path)],
+                                 capture_output=True, text=True, check=True)
+        entry = json.loads(run.stdout)
+        self.assertEqual(entry["line"], 2)
+        self.assertEqual([window["slot"] for window in entry["windows"]], [2, 5])
+
+    def test_dft_limit_matches_two_nonoverlapping_windows(self):
+        header = struct.pack("<IBBHBBxx", 0, 17, 9, 0, 0, 11)
+        self.assertEqual(parse_vendor(record(0x5C, header + bytes(96 * 17)))[0].fields, {})
 
     def test_magnitude_layout_keeps_sensor_axes_separate(self):
         axes = list(range(23 + 34))

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
@@ -20,13 +20,15 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.analyze_spb_etw_csv import iter_buffers
-from tools.pen_hasta_prototype import parse_ccp_magnitude_section
+from tools.pen_hasta_prototype import SlotAllocator, parse_ccp_magnitude_section
 
 HEAT_REPORT_IDS = frozenset((0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x12, 0x1A, 0x1C))
 MAX_BYTES = 8192
 MAX_RECORDS = 100
 DFT_HEADER_BYTES = 12
-DFT_BIN_BYTES = 48
+DFT_BIN = struct.Struct("<II18h4b")
+MAX_DFT_BINS = 16
+ROUTED_RECORDS = frozenset((0x5A, 0x5C, 0x5F, 0x62))
 RECORD_NAMES = {
     0x57: "pen_general", 0x58: "pen_jnr", 0x59: "pen_noise",
     0x5A: "pen_selection", 0x5B: "pen_magnitude", 0x5C: "pen_dft",
@@ -42,30 +44,39 @@ class Record:
     flags: int
     size: int
     name: str
-    fields: dict[str, int | list[int]]
+    fields: dict[str, object]
 
 
-def dft_fields(payload: bytes) -> dict[str, int | list[int]]:
-    """Read the proposed dual-bank layout in PEN_HASTA_RECEIVER_SPEC.md."""
+def dft_fields(payload: bytes, *, include_bins: bool = False) -> dict[str, object]:
+    """Read the dual-bank layout in PEN_HASTA_RECEIVER_SPEC.md."""
     if len(payload) < DFT_HEADER_BYTES:
         return {}
     timestamp, bins, window, status, meta, window_type = struct.unpack_from(
         "<IBBHBB", payload,
     )
-    bank_bytes = bins * DFT_BIN_BYTES
-    if len(payload) != DFT_HEADER_BYTES + 2 * bank_bytes:
+    bank_bytes = bins * DFT_BIN.size
+    if bins > MAX_DFT_BINS or len(payload) != DFT_HEADER_BYTES + 2 * bank_bytes:
         return {}
-    return dict(
-        timestamp=timestamp, frequency_bins=bins, window=window,
-        status=status, meta=meta, window_type=window_type,
-        bank0_power=[struct.unpack_from("<I", payload, pos + 4)[0] for pos in
-                     range(DFT_HEADER_BYTES, DFT_HEADER_BYTES + bank_bytes, DFT_BIN_BYTES)],
-        bank1_power=[struct.unpack_from("<I", payload, pos + 4)[0] for pos in
-                     range(DFT_HEADER_BYTES + bank_bytes, len(payload), DFT_BIN_BYTES)],
-    )
+    fields: dict[str, object] = dict(timestamp=timestamp, frequency_bins=bins,
+                                     window=window, status=status, meta=meta,
+                                     window_type=window_type)
+    for bank in range(2):
+        start = DFT_HEADER_BYTES + bank * bank_bytes
+        end = start + bank_bytes
+        fields[f"bank{bank}_power"] = [
+            struct.unpack_from("<I", payload, pos + 4)[0]
+            for pos in range(start, end, DFT_BIN.size)
+        ]
+        if include_bins:
+            fields[f"bank{bank}_bins"] = [
+                dict(frequency=row[0], power=row[1], real=row[2:11],
+                     imaginary=row[11:20], antenna_indices=row[20:24])
+                for row in DFT_BIN.iter_unpack(payload[start:end])
+            ]
+    return fields
 
 
-def parse_vendor(data: bytes) -> list[Record]:
+def parse_vendor(data: bytes, *, include_dft_bins: bool = False) -> list[Record]:
     """Parse a vendor payload after its seven-byte CapImg section header.
 
     Offset/size checks precede every field access. Unknown records and flags
@@ -96,6 +107,9 @@ def parse_vendor(data: bytes) -> list[Record]:
                 raise ValueError("unsupported pen general payload size")
             frame, timestamp, cycle, lf, hf = struct.unpack_from("<IIHBB", data, start)
             fields = dict(frame=frame, timestamp=timestamp, cycle=cycle, lf_gain=lf, hf_gain=hf)
+        elif kind == 0x5A and size == 0x94:
+            selection, window_type, window = struct.unpack_from("<BBB", data, start + 144)
+            fields = dict(selection=selection, window=window, window_type=window_type)
         elif kind == 0x5B:
             try:
                 magnitude = parse_ccp_magnitude_section(data[offset:end])
@@ -106,7 +120,7 @@ def parse_vendor(data: bytes) -> list[Record]:
                               short_axis=magnitude.short_axis,
                               long_axis=magnitude.long_axis)
         elif kind == 0x5C:
-            fields = dft_fields(data[start:end])
+            fields = dft_fields(data[start:end], include_bins=include_dft_bins)
         elif kind == 0x5F and size == 0x10:
             meta, window, window_type, aux0, aux1 = struct.unpack_from("<IBBBB", data, start)
             fields = dict(meta=meta, window=window, window_type=window_type,
@@ -127,7 +141,7 @@ def parse_vendor(data: bytes) -> list[Record]:
     return records
 
 
-def inspect_report(data: bytes) -> dict:
+def inspect_report(data: bytes, *, include_dft_bins: bool = False) -> dict:
     """Inspect one report ID + scan time + CapImg container.
 
     Transfer padding after the declared container is counted, never parsed.
@@ -154,12 +168,80 @@ def inspect_report(data: bytes) -> dict:
             raise ValueError("invalid CapImg section length")
         section_end = offset + size
         item = dict(kind=section_kind, version=section_version, size=size)
+        if include_dft_bins:
+            item["offset"] = offset
         if section_kind == 0xFF00:
-            item["records"] = [asdict(r) for r in parse_vendor(data[offset + 7:section_end])]
+            records = parse_vendor(data[offset + 7:section_end], include_dft_bins=include_dft_bins)
+            item["records"] = [asdict(record) for record in records]
         sections.append(item)
         offset = section_end
     return dict(report_id=data[0], scan_time=scan_time, sections=sections,
                 trailing_bytes=len(data) - end, pen_receiver_implemented=False)
+
+
+def iter_spb_heat(buffers: Iterable[tuple[int, str, bytes]]) -> Iterator[tuple[int, bytes | None]]:
+    """Yield Col02 data bodies and the offsets of empty panel reset responses."""
+    for line, direction, body in buffers:
+        if direction != "rx":
+            continue
+        if body[:3] == b"\x03\x00\x00":
+            yield line, None
+        elif len(body) >= 4 and body[0] == 1 and body[3] in HEAT_REPORT_IDS:
+            yield line, body
+
+
+def inspect_spb_body(body: bytes, *, include_dft_bins: bool = False) -> dict:
+    end = 4 + struct.unpack_from("<H", body, 1)[0]
+    if end > len(body) or len(body) > MAX_BYTES:
+        raise ValueError("invalid HID-over-SPI body length")
+    return inspect_report(body[3:end], include_dft_bins=include_dft_bins)
+
+
+def route_windows(report: dict, slots: SlotAllocator) -> list[dict]:
+    """Route in wire order. A capture can begin partway through a pen cycle."""
+    windows = []
+    for section in report["sections"]:
+        for record in section.get("records", []):
+            kind = record["kind"]
+            if kind == 0x63:
+                slots.reset()
+            if kind not in ROUTED_RECORDS:
+                continue
+            fields = record["fields"]
+            if not fields:
+                slots.reset()
+                continue
+            slot = slots.slot_for(fields["window_type"], fields["window"])
+            if kind == 0x5C:
+                windows.append(dict(slot=slot if slot != 7 else None,
+                                    section_offset=section["offset"], record_offset=record["offset"],
+                                    **fields))
+    return windows
+
+
+def replay_windows(buffers: Iterable[tuple[int, str, bytes]]) -> Iterator[dict]:
+    """Return native DFT windows with their capture location and routing state."""
+    slots = SlotAllocator()
+    for line, body in iter_spb_heat(buffers):
+        if body is None:
+            slots.reset()
+            yield dict(line=line, reset=True)
+            continue
+        try:
+            report = inspect_spb_body(body, include_dft_bins=True)
+        except ValueError as exc:
+            slots.reset()
+            yield dict(line=line, error=str(exc))
+            continue
+        windows = route_windows(report, slots)
+        if windows:
+            frame_counter = next((record["fields"]["frame"] for section in report["sections"]
+                                  for record in section.get("records", [])
+                                  if record["kind"] == 0x57), None)
+            yield dict(line=line, scan_time=report["scan_time"], report_id=report["report_id"],
+                       frame_counter=frame_counter,
+                       finger_section=any(s["kind"] == 0x0100 for s in report["sections"]),
+                       windows=windows)
 
 
 def summarize_spb(buffers: Iterable[tuple[int, str, bytes]]) -> dict:
@@ -171,15 +253,11 @@ def summarize_spb(buffers: Iterable[tuple[int, str, bytes]]) -> dict:
     errors: Counter[str] = Counter()
     first_error_line = None
     finger_sections = pen_records = shared_reports = 0
-    for line, direction, body in buffers:
-        if (direction != "rx" or len(body) < 4 or body[0] != 1
-                or body[3] not in HEAT_REPORT_IDS):
+    for line, body in iter_spb_heat(buffers):
+        if body is None:
             continue
-        end = 4 + struct.unpack_from("<H", body, 1)[0]
         try:
-            if end > len(body) or len(body) > MAX_BYTES:
-                raise ValueError("invalid HID-over-SPI body length")
-            report = inspect_report(body[3:end])
+            report = inspect_spb_body(body)
         except ValueError as exc:
             errors[str(exc)] += 1
             if first_error_line is None:
@@ -197,7 +275,7 @@ def summarize_spb(buffers: Iterable[tuple[int, str, bytes]]) -> dict:
                 has_pen_record = True
                 records[f"0x{kind:02x}"] += 1
                 fields = item["fields"]
-                if kind in (0x5B, 0x5C, 0x5F) and not fields:
+                if kind in (0x5A, 0x5B, 0x5C, 0x5F) and not fields:
                     unfamiliar_layouts[f"0x{kind:02x}/{item['size']}"] += 1
                 if "window_type" in fields:
                     window_types[f"0x{kind:02x}/{fields['window_type']}"] += 1
@@ -220,9 +298,17 @@ def summarize_spb(buffers: Iterable[tuple[int, str, bytes]]) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="local binary or WPA SPB export")
-    parser.add_argument("--format", choices=("report", "vendor", "spb-csv"), default="report")
+    parser.add_argument("--format", choices=("report", "vendor", "spb-csv", "spb-windows"),
+                        default="report")
     args = parser.parse_args()
     try:
+        if args.format == "spb-windows":
+            windows_found = errors_found = False
+            for entry in replay_windows(iter_buffers(args.input)):
+                windows_found |= "windows" in entry
+                errors_found |= "error" in entry
+                print(json.dumps(entry))
+            return 1 if errors_found or not windows_found else 0
         if args.format == "spb-csv":
             result = summarize_spb(iter_buffers(args.input))
             print(json.dumps(result, indent=2))

@@ -80,11 +80,16 @@ def pen_model_class(model_id: int) -> int:
 class SlotAllocator:
     """Maps (window_type, window_id) into the 7 per-frame pen window slots."""
 
-    def __init__(self) -> None:
-        self._expect_first_type10 = True
-        self._first_type10_id = 0
+    def __init__(self, initial_type10_id: int | None = None) -> None:
+        self._expect_first_type10 = False
+        self._first_type10_id = initial_type10_id
 
-    def slot_for(self, window_type: int, window_id: int) -> int:
+    def reset(self) -> None:
+        """Forget the latch when starting a capture or encountering a gap."""
+        self._expect_first_type10 = False
+        self._first_type10_id = None
+
+    def slot_for(self, window_type: int, window_id: int) -> int | None:
         if window_type == 6:
             self._expect_first_type10 = True
             return 0
@@ -97,6 +102,8 @@ class SlotAllocator:
                 self._first_type10_id = window_id
                 self._expect_first_type10 = False
                 return 3
+            if self._first_type10_id is None:
+                return None
             return 3 if window_id == self._first_type10_id else 4
         if window_type == 11:
             return 5
