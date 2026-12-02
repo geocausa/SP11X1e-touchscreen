@@ -21,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import struct
-from typing import Iterable, Sequence
+from typing import Iterable, Literal, Sequence
 
 # SP11 OLED physical geometry (from Feature 0x06: 46x68, 27389x18259 HIMETRIC)
 SP11_SHORT_ANTENNAS = 46
@@ -463,6 +463,30 @@ def deinterleave_downlink_windows(
         word[11 - i] = win7_bits[i] & 1
         word[3 - i] = win7_bits[4 + i] & 1
     return word
+
+
+def count_weak_downlink_bits(
+    word: Sequence[int], strengths: Sequence[int], one_power: int, zero_power: int
+) -> tuple[int, int]:
+    """Count weak bits in the whole word and in indices 8 through 15."""
+    if len(word) != 16 or len(strengths) != 16:
+        raise ValueError("a downlink word needs 16 bits and 16 strengths")
+    thresholds = math.isqrt(zero_power), math.isqrt(one_power)
+    weak = [strength == -(2**31) or abs(strength) < thresholds[bit & 1]
+            for bit, strength in zip(word, strengths)]
+    return sum(weak), sum(weak[8:])
+
+
+def classify_downlink_word(
+    word: Sequence[int], strengths: Sequence[int], one_power: int, zero_power: int
+) -> Literal["full", "upper", "invalid"]:
+    """Classify which part of a downlink word is usable for message dispatch."""
+    weak, upper_weak = count_weak_downlink_bits(word, strengths, one_power, zero_power)
+    if weak <= 3 and verify_hamming16_11_odd(word, require_overall=False):
+        return "full"
+    if upper_weak == 0 and (weak > 3 or sum(word[8:]) % 2 == 1):
+        return "upper"
+    return "invalid"
 
 
 def encode_hamming16_11_odd(msg_type: int, payload_bits: Sequence[int]) -> list[int]:

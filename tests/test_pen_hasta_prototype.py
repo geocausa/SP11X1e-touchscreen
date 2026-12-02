@@ -243,6 +243,16 @@ class PenHastaPrototypeTests(unittest.TestCase):
             self.assertEqual(assembler.feed(kind, chunk, cycle),
                              pen_id if index == len(events) - 1 else None)
 
+    def test_downlink_confidence_can_preserve_the_upper_half(self) -> None:
+        word = hp.encode_hamming16_11_odd(0x06, [1, 0, 0, 0, 0, 0])
+        strengths = [-9 if bit else 11 for bit in word]
+        self.assertEqual(hp.classify_downlink_word(word, strengths, 81, 121), "full")
+        strengths[:4] = [0] * 4
+        self.assertEqual(hp.count_weak_downlink_bits(word, strengths, 81, 121), (4, 0))
+        self.assertEqual(hp.classify_downlink_word(word, strengths, 81, 121), "upper")
+        strengths[8] = 0
+        self.assertEqual(hp.classify_downlink_word(word, strengths, 81, 121), "invalid")
+
     def test_dft_peak_preserves_first_tie_and_uses_signed_components(self) -> None:
         self.assertEqual(hp.find_dft_peak([-30, 3, 4], [40, -4, 3], 1, 3), (1, 25))
         self.assertEqual(hp.find_dft_peak([-32768], [-32768], 0, 1), (0, 2**31))

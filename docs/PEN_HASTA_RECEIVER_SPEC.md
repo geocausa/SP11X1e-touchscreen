@@ -10,6 +10,14 @@
 > **No kernel driver behavior is changed by this document, and no physical pen
 > testing has been performed yet.**
 
+The Windows installation for the tested OLED unit registers the ARM64
+`TouchPenProcessor0C83.dll` version `26.6.139.0`. Its installed copy and the copy
+in the Windows research archive have identical SHA-256 hashes. The saved
+Windows `Heat\CurrentParams` registry payload also matches all 119 bytes of
+this unit’s captured Feature `0x06`. Both report 46 rows by 68 columns,
+273.89 × 182.59 mm, and orientation byte `1`. Those checks establish the unit
+and processor used for the offline comparisons below.
+
 ---
 
 ## 1. Two Pen Operating Modes
@@ -279,7 +287,14 @@ Digital downlink bits arrive across two consecutive 8-bit windows (`WindowType 6
   - Input bits `0..3` -> `word[11, 10, 9, 8]`
   - Input bits `4..7` -> `word[3, 2, 1, 0]`
 
-When both halves arrive (`mask == 0x3`), the 16-bit codeword `word[0..15]` is verified.
+When both halves arrive (`mask == 0x3`), the receiver applies the same ordering
+to the signed strengths. A bit is weak when its absolute strength is below
+the integer square root of the power threshold for its decoded value (0 or 1).
+The full-word Hamming check applies when at most three bits are weak. Windows
+can still dispatch a button message using indices `8..15` alone. This requires
+all eight upper bits to meet their thresholds and, if the Hamming check ran,
+the upper half to pass its odd-parity check. This fallback cannot recover the
+lower payload bits needed for a full pen ID.
 
 ### 6.2 Extended Hamming(16, 11) Odd-Parity Verification
 
@@ -336,12 +351,17 @@ python3 tools/check_pen_signal_oracle.py /private/TouchPenProcessor0C83.dll
 
 On the same SHA-256-pinned Windows DLL used for the pressure check, the offline
 prototype matched 5,500 complex-peak and 8,000 centroid checks, all 65,536
-Hamming words, 2,048 CRC-4 cases, 64 button payloads, and 704 pen ID sequences.
+Hamming words, 2,048 CRC-4 cases, 64 button payloads, 704 pen ID sequences,
+and 2,048 two-window cases through confidence checking and button dispatch.
 The centroid harness supplies a local implementation of the `pow` import and
 maps an invalid Windows hover result (`NaN`) to the prototype’s `-1` sentinel.
-The digital harness supplies already recovered bits. Signal recovery, range
-selection, and position and button behavior on real pen reports still need
-end-to-end validation.
+The digital harness supplies already recovered bits and synthetic strengths and
+thresholds. In this DLL, the upstream antenna processing entry at RVA `0x26910`
+produces a block of eight signed strengths followed by eight bit bytes. The
+dispatcher at RVA `0x23E08` consumes that block for each type-6 or type-7 window.
+The next step is to reconstruct the upstream choices of antenna, reference
+signal, and threshold, then compare raw window replay with Windows events from
+the same pen movement.
 
 ---
 

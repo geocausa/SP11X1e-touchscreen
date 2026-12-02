@@ -34,6 +34,10 @@ class WindowsSignalOracle(WindowsPenOracle):
         super().__init__(dll)
         pow_thunk = self.base + 0x7EB1D0
         self.cpu.hook_add(UC_HOOK_CODE, self.ucrt_pow, begin=pow_thunk, end=pow_thunk)
+        before_confidence = self.base + 0x240A4
+        self.assembled_word = b""
+        self.cpu.hook_add(UC_HOOK_CODE, self.read_downlink_word,
+                          begin=before_confidence, end=before_confidence)
 
     def read_double(self, register: int) -> float:
         return struct.unpack("<d", struct.pack("<Q", self.cpu.reg_read(register)))[0]
@@ -83,6 +87,31 @@ class WindowsSignalOracle(WindowsPenOracle):
         self.cpu.mem_write(STATE + 160, payload)
         self.call(0x22170, STATE, WINDOW, cycle, BANK)
         return struct.unpack("<II", self.cpu.mem_read(WINDOW, 8))
+
+    def read_downlink_word(self, cpu, _address, _size, _data):
+        # Validation can clear the assembled word before the original call returns.
+        self.assembled_word = bytes(cpu.mem_read(STATE + 80, 16))
+
+    def downlink_pair(
+        self, windows: list[tuple[list[int], list[int]]], one_power: int, zero_power: int
+    ) -> tuple[bytes, int, int, str]:
+        self.cpu.mem_write(STATE, bytes(512))
+        self.cpu.mem_write(STATE + 208, struct.pack("<Q", CONFIG))
+        self.cpu.mem_write(CONFIG, struct.pack("<HH60x", one_power, zero_power))
+        self.assembled_word = b""
+        for kind, (bits, strengths) in enumerate(windows, start=6):
+            self.cpu.mem_write(WINDOW, struct.pack("<8i8B", *strengths, *bits))
+            self.cpu.mem_write(WINDOW + 0x100, struct.pack(
+                "<QQBBBxIB7x", WINDOW, WINDOW + 32, 8, kind, 1, 100, 0,
+            ))
+            self.cpu.mem_write(BANK, bytes(64))
+            self.call(0x23E08, STATE, BANK, WINDOW + 0x100)
+        weak, upper_weak = self.cpu.mem_read(STATE + 195, 2)
+        full_checks, = struct.unpack("<I", self.cpu.mem_read(STATE + 12, 4))
+        validity = "invalid"
+        if self.cpu.mem_read(BANK + 34, 1)[0]:
+            validity = "full" if full_checks else "upper"
+        return self.assembled_word, weak, upper_weak, validity
 
     def pen_id(self, kind: int, payload: bytes, cycle: int) -> int | None:
         if kind == 0x06:
@@ -177,6 +206,33 @@ def check_pen_id(oracle: WindowsSignalOracle, rng: random.Random) -> None:
     print(f"Pen ID: {sequences} sequences matched")
 
 
+def check_downlink_pairs(oracle: WindowsSignalOracle, rng: random.Random) -> None:
+    for case in range(2048):
+        word = hp.encode_hamming16_11_odd(0x06, bits(case % 64, 6))
+        if case % 3:
+            word[case % 11] ^= 1
+        one_power, zero_power = (rng.randrange(65536) for _ in range(2))
+        weak_start = rng.randrange(9)
+        strengths = []
+        for index, bit in enumerate(word):
+            minimum = math.isqrt(one_power if bit else zero_power)
+            if index < weak_start or case % 2:
+                minimum += rng.choice((-1, 0, 1))
+            strengths.append(minimum * rng.choice((-1, 1)))
+        if case % 64 == 0:
+            strengths[case % 16] = -(2**31)
+
+        windows = [([word[i] for i in indices], [strengths[i] for i in indices])
+                   for indices in ((15, 14, 13, 12, 7, 6, 5, 4), (11, 10, 9, 8, 3, 2, 1, 0))]
+        assembled = hp.deinterleave_downlink_windows(windows[0][0], windows[1][0])
+        weak, upper_weak = hp.count_weak_downlink_bits(assembled, strengths, one_power, zero_power)
+        validity = hp.classify_downlink_word(assembled, strengths, one_power, zero_power)
+        native = oracle.downlink_pair(windows, one_power, zero_power)
+        compare("downlink assembly, confidence and button dispatch", native,
+                (bytes(assembled), weak, upper_weak, validity), (case, word, strengths))
+    print("Downlink: 2,048 paired windows matched through button dispatch")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
@@ -187,6 +243,7 @@ def main() -> int:
         check_position(oracle, rng)
         check_digital(oracle, rng)
         check_pen_id(oracle, rng)
+        check_downlink_pairs(oracle, rng)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0
