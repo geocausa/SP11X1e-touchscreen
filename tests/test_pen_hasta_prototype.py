@@ -139,6 +139,26 @@ class PenHastaPrototypeTests(unittest.TestCase):
         self.assertEqual(hp.apply_pressure_curve(100.0, 1, a=4, b=10), 410.0)
         self.assertEqual(hp.apply_pressure_curve(100.0, 2, a=1, b=0, c=0, d=0), 1023.0)
 
+    def test_pressure_reuses_the_bank_cache_when_a_window_loses_bins(self) -> None:
+        self.assertEqual(hp.calculate_coarse_pressure_index([0] * 6), 0)
+        self.assertEqual(hp.calculate_coarse_pressure_index([0, 150, 0, 240, 0, 0],
+                                                            previous_index=123), 123)
+        self.assertEqual(hp.calculate_coarse_pressure_index([9] * 6, valid_mask=0b000100,
+                                                            previous_index=45), 45)
+        self.assertEqual(hp.select_pressure_bins([2, 8, 2, 0, 0, 0]), (1, 0))
+
+    def test_frequency_rounds_like_the_windows_arm64_routine(self) -> None:
+        powers = [1719956368, 3361096348, 1911287632, 1401883489, 1790695720, 2808115266]
+        self.assertEqual(hp.calculate_coarse_pressure_index(powers), 184)
+
+    def test_hybrid_pressure_stops_at_first_low_confidence_bit(self) -> None:
+        self.assertEqual(hp.combine_hybrid_pressure_10bit(0, [0] * 6,
+                         [True, False, False, False, False, False]), 16)
+
+    def test_hybrid_pressure_preserves_values_above_1023_before_scaling(self) -> None:
+        self.assertEqual(hp.combine_hybrid_pressure_10bit(255, [0, 1, 1, 0, 1, 1]), 1051)
+        self.assertEqual(hp.combine_hybrid_pressure_10bit(256, [1] * 6, [False] * 6), 1027)
+
     def test_digital_deinterleave_hamming_crc4_and_messages(self) -> None:
         # Encode a barrel button message (msg_type=0x06, payload=[1, 0, 0, 0, 0, 0])
         word = hp.encode_hamming16_11_odd(0x06, [1, 0, 0, 0, 0, 0])

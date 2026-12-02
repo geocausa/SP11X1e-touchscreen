@@ -140,7 +140,10 @@ MPP 2.6 encodes coarse pressure as a resonant carrier frequency shift (~`23.3 kH
 
 ### 5.1 Stage 1 — Coarse 8-bit Frequency-to-Pressure Index (`1..256`)
 
-1. Across enabled pressure DFT bins `0..5`, select peak bin `k0 = argmax(power[b])` and stronger adjacent neighbor `k1 in {k0 - 1, k0 + 1}`.
+1. Across enabled pressure DFT bins `0..5`, select the peak and its stronger
+   enabled neighbor. Ties favor the lower bin. If either power is zero or the
+   peak has no enabled neighbor, reuse that bank’s previous index, initially zero.
+   These selected bin numbers are `k0` and `k1`.
 2. Look up `(k0, k1)` in the 10-entry calibration table:
 
 | Entry | `k0` | `k1` | `base_bin` | `norm_mode` | `c0` | `c1` | `c2` | `c3` (offset) |
@@ -160,15 +163,21 @@ MPP 2.6 encodes coarse pressure as a resonant carrier frequency shift (~`23.3 kH
    - `num = sum(c_j * m_j)`
    - `den = sum(m_j)` if `norm_mode == 1`, or `sqrt(sum(P_j))` if `norm_mode == 2`.
    - `f_est = c3 + num / den` (equivalently `ratio = den / (c3 * den + num)`)
-   - **`coarse = clamp(floor(ratio * 22054884.0 - 945.0 + 0.5), 1, 256)`**
+   - **`coarse = clamp(trunc(index + 0.5), 1, 256)`**, where `index` is the
+     single-precision fused multiply-add `ratio * 22054884.0 - 945.0`. The
+     magnitude, accumulation, and division also use single precision.
 
-### 5.2 Stage 2 — Hybrid 10-bit Digital Pressure Unwrapping (`0..1024`)
+### 5.2 Stage 2 — Hybrid Digital Pressure Unwrapping
 
 Given 6 decoded digital pressure bits `b[0..5]` (each gated by correlation magnitude `|corr_i| > sqrt(threshold)`):
 
 - **6-bit digital-only mode:** If all 6 bits pass confidence, `p10 = (b0<<9)|(b1<<8)|(b2<<7)|(b3<<6)|(b4<<5)|(b5<<4)`; otherwise invalid (`0xFFFF`).
 - **Hybrid analog+digital mode (standard MPP 2.5/2.6):**
-  - Form 4-bit fine nibble `fine4 = (b0<<3)|(b1<<2)|(b2<<1)|b3` (`0..15`) and 2-bit finest LSB `lsb2 = (b4<<1)|b5` (`0..3`). (If bit `i` in `0..3` fails confidence, substitute `1` at that bit position.)
+  - If none of the first three correlations passes confidence, keep the coarse
+    index and append the low two bits.
+  - Otherwise form the four-bit nibble `fine4 = (b0<<3)|(b1<<2)|(b2<<1)|b3`
+    and the low two bits `lsb2 = (b4<<1)|b5`. At the first low-confidence bit
+    in `0..3`, set that bit to `1` and leave the remaining nibble bits zero.
   - Full-scale saturation check: if `coarse == 256 && fine4 == 15 && b4 == 1 && b5 == 1`, return `1024`.
   - Otherwise clamp `coarse = min(coarse, 255)` and unwrap `fine4` onto the nearest 16-step bucket around `coarse`:
     1. `hi_a = coarse & 0xE0`, `hi_b = hi_a ^ 0x10`
@@ -176,7 +185,8 @@ Given 6 decoded digital pressure bits `b[0..5]` (each gated by correlation magni
     3. `cand = hi + fine4`
     4. If `cand - coarse > 7`: if `cand >= 16`, `cand -= 16`, else `cand = coarse`.
     5. Else if `cand - coarse < -7`: `cand += 16`.
-    6. **`p10 = (cand << 2) | lsb2`** (`0..1024`; scaled to HID `0..4095` via pressure curve).
+    6. **`p10 = (cand << 2) | lsb2`**. This intermediate value can exceed 1023
+       and must retain those upper bits until the later scaling/clipping stage.
 
 ### 5.3 Stage 3 — User-Defined Pressure Curve (`CurveType`)
 
@@ -184,6 +194,26 @@ Given 6 decoded digital pressure bits `b[0..5]` (each gated by correlation magni
 - `1`: Linear (`a * p + b`)
 - `2`: Rational (`max(0, (a * p + b) / trunc(c * p + d))`, returning `1023.0` if denominator truncates to `0`).
 - Final OS pressure clamped to `0..4095`.
+
+### Comparing with the installed Windows processor
+
+`tools/check_pen_pressure_oracle.py` runs the frequency, digital refinement,
+and final pressure-curve helpers from the exact ARM64 `TouchPenProcessor0C83.dll`
+version `26.6.139.0`. It checks the supplied file’s SHA-256 before using the
+reviewed entry points. The OEM DLL stays local. `pefile` and `unicorn` are optional
+and are used only by this comparison tool.
+
+```sh
+python3 tools/check_pen_pressure_oracle.py /private/TouchPenProcessor0C83.dll
+```
+
+Synthetic cases exercise both frequency banks, every six-bin mask, the cached
+index, all decoded bit patterns and confidence combinations at selected coarse
+indices, and six example curve settings. The installed DLL matched 33,536
+frequency, 61,440 hybrid/digital, and 6,150 curve cases. The harness supplies prepared windows
+and a synthetic confidence threshold. Full HEAT-to-pen replay still needs
+matching raw reports and Windows events to verify window selection, the panel’s
+runtime settings, and final input behavior.
 
 ---
 

@@ -276,59 +276,54 @@ def enforce_monotonic_scantime(new_scantime: int, last_scantime: int) -> int:
 
 def select_pressure_bins(
     bin_powers: Sequence[int], valid_mask: int = 0x3F
-) -> tuple[int, int]:
-    """Select primary peak bin k0 and stronger adjacent neighbor k1 in 0..5."""
-    k0 = 0
-    best = -1
-    for b in range(6):
-        if (valid_mask >> b) & 1:
-            if bin_powers[b] > best:
-                best = bin_powers[b]
-                k0 = b
-    if k0 == 0:
-        return (0, 1)
-    if k0 == 5:
-        return (5, 4)
-    left_ok = bool((valid_mask >> (k0 - 1)) & 1)
-    right_ok = bool((valid_mask >> (k0 + 1)) & 1)
-    if left_ok and right_ok:
-        k1 = (k0 - 1) if bin_powers[k0 - 1] >= bin_powers[k0 + 1] else (k0 + 1)
-    elif right_ok:
-        k1 = k0 + 1
-    else:
-        k1 = k0 - 1
-    return (k0, k1)
+) -> tuple[int, int] | None:
+    """Select two nonzero adjacent bins, preferring the lower bin on ties."""
+    if len(bin_powers) != 6 or any(not 0 <= power <= 0xFFFFFFFF for power in bin_powers):
+        raise ValueError("expected six unsigned 32-bit bin powers")
+    enabled = [index for index in range(6) if (valid_mask >> index) & 1]
+    if not enabled:
+        return None
+    peak = max(enabled, key=bin_powers.__getitem__)
+    neighbors = [index for index in enabled if abs(index - peak) == 1]
+    if not neighbors:
+        return None
+    adjacent = max(neighbors, key=bin_powers.__getitem__)
+    if not bin_powers[peak] or not bin_powers[adjacent]:
+        return None
+    return peak, adjacent
+
+
+def _f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
 def calculate_coarse_pressure_index(
-    bin_powers: Sequence[int], valid_mask: int = 0x3F
+    bin_powers: Sequence[int], valid_mask: int = 0x3F, *, previous_index: int = 0
 ) -> int:
-    """Compute coarse 8-bit pressure index (1..256) from 6 DFT bin powers."""
-    k0, k1 = select_pressure_bins(bin_powers, valid_mask)
-    base_bin, norm_mode, c0, c1, c2, c3 = PRESSURE_FREQ_TABLE[(k0, k1)]
-    coeffs = (c0, c1, c2)
+    """Interpolate a six-bin DFT window, or reuse this bank's cached index."""
+    pair = select_pressure_bins(bin_powers, valid_mask)
+    if pair is None:
+        return previous_index
+    base_bin, norm_mode, c0, c1, c2, c3 = PRESSURE_FREQ_TABLE[pair]
     num = 0.0
     den = 0.0
-    for j, c in enumerate(coeffs):
-        if c == 0:
+    for j, coefficient in enumerate((c0, c1, c2)):
+        if not coefficient:
             continue
-        p = float(bin_powers[base_bin + j])
-        m = math.sqrt(p)
-        num += c * m
-        if norm_mode == 2:
-            den += p
-        else:
-            den += m
+        power = _f32(bin_powers[base_bin + j])
+        magnitude = _f32(math.sqrt(power))
+        num = _f32(math.fma(coefficient, magnitude, num))
+        den = _f32(den + (power if norm_mode == 2 else magnitude))
     if norm_mode == 2:
-        den = math.sqrt(den)
-    if den <= 0.0:
+        den = _f32(math.sqrt(den))
+    if not den:
         return 1
-    f_denom = c3 * den + num
-    if f_denom <= 0.0:
+    frequency_denominator = _f32(math.fma(c3, den, num))
+    if not frequency_denominator:
         return 256
-    ratio = den / f_denom
-    raw_idx = int(math.floor(ratio * PRESSURE_F1 - PRESSURE_F0 + 0.5))
-    return max(1, min(256, raw_idx))
+    ratio = _f32(den / frequency_denominator)
+    raw_index = _f32(math.fma(ratio, PRESSURE_F1, -PRESSURE_F0))
+    return max(1, min(256, int(raw_index + 0.5)))
 
 
 def combine_hybrid_pressure_10bit(
@@ -337,10 +332,12 @@ def combine_hybrid_pressure_10bit(
     bit_valid: Sequence[bool] | None = None,
     digital_only_6bit: bool = False,
 ) -> int:
-    """Combine coarse frequency pressure (1..256) with 6 digital bits -> 0..1024."""
+    """Refine coarse pressure before final scaling or clipping for HID."""
     if len(bits) != 6:
         raise ValueError("expected 6 digital pressure bits")
     valid = [True] * 6 if bit_valid is None else list(bit_valid)
+    if len(valid) != 6:
+        raise ValueError("expected six digital confidence flags")
     if digital_only_6bit:
         if not all(valid):
             return 0xFFFF
@@ -349,35 +346,31 @@ def combine_hybrid_pressure_10bit(
             val |= (bits[i] & 1) << (9 - i)
         return val
 
-    fine4 = 0
-    for i in range(4):
-        bit = (bits[i] & 1) if valid[i] else 1
-        fine4 |= bit << (3 - i)
-
-    b4 = bits[4] & 1
-    b5 = bits[5] & 1
+    lsb = ((bits[4] & 1) << 1) | (bits[5] & 1)
     coarse = coarse_1_to_256
-    if coarse == 256 and fine4 == 0xF and b4 == 1 and b5 == 1:
-        return 1024
+    if not any(valid[:3]):
+        return (coarse << 2) | lsb
+
+    fine = 0
+    for index in range(4):
+        shift = 3 - index
+        if not valid[index]:
+            fine |= 1 << shift
+            break
+        fine |= (bits[index] & 1) << shift
     if coarse == 256:
+        if fine == 15 and lsb == 3:
+            return 1024
         coarse = 255
 
-    if valid[0] or valid[1] or valid[2]:
-        hi_a = coarse & 0xE0
-        hi_b = hi_a ^ 0x10
-        err_a = abs((hi_a + fine4) - coarse)
-        err_b = abs((hi_b + fine4) - coarse)
-        hi = hi_b if err_b < err_a else hi_a
-        cand = hi + fine4
-        delta = cand - coarse
-        if delta > 7:
-            coarse = (cand - 16) if cand >= 16 else coarse
-        elif delta < -7:
-            coarse = cand + 16
-        else:
-            coarse = cand
-
-    return ((coarse & 0xFF) << 2) | (b4 << 1) | b5
+    high = coarse & 0xE0
+    candidates = (high + fine, (high ^ 0x10) + fine)
+    candidate = min(candidates, key=lambda value: abs(value - coarse))
+    if candidate - coarse > 7:
+        candidate = candidate - 16 if candidate >= 16 else coarse
+    elif candidate - coarse < -7:
+        candidate += 16
+    return (candidate << 2) | lsb
 
 
 def apply_pressure_curve(
