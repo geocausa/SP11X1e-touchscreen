@@ -158,6 +158,20 @@ def parse_ccp_magnitude_section(
 # ---------------------------------------------------------------------------
 
 
+def find_dft_peak(
+    real: Sequence[int], imaginary: Sequence[int], start: int, stop: int
+) -> tuple[int, int]:
+    """Return the first strongest complex sample and its squared power in [start, stop)."""
+    if not 0 <= start <= stop <= min(len(real), len(imaginary)):
+        raise ValueError("DFT peak bounds exceed the supplied row")
+    peak, power = start, 0
+    for index in range(start, stop):
+        sample_power = real[index] ** 2 + imaginary[index] ** 2
+        if sample_power > power:
+            peak, power = index, sample_power
+    return peak, power
+
+
 def centroid_3pt_power(
     powers: Sequence[int], peak_idx: int, peak_ant: int, exponent_p: float = 2.0
 ) -> float:
@@ -487,8 +501,8 @@ def encode_hamming16_11_odd(msg_type: int, payload_bits: Sequence[int]) -> list[
     return word
 
 
-def verify_hamming16_11_odd(word: Sequence[int]) -> bool:
-    """Verify odd-parity Extended Hamming(16,11) codeword (0x1800217f0)."""
+def verify_hamming16_11_odd(word: Sequence[int], *, require_overall: bool = True) -> bool:
+    """Verify odd Hamming parity. Windows records overall parity for diagnostics."""
     if len(word) != 16:
         return False
     h = [0] * 16
@@ -519,7 +533,7 @@ def verify_hamming16_11_odd(word: Sequence[int]) -> bool:
                 s4 ^= bit
             if pos1 & 8:
                 s8 ^= bit
-    return (s1 | s2 | s4 | s8 | s_all) == 0
+    return (s1 | s2 | s4 | s8) == 0 and (not require_overall or s_all == 0)
 
 
 def parse_digital_word(word: Sequence[int]) -> tuple[int, list[int]]:
@@ -576,31 +590,46 @@ def decode_local_id(msg_type: int, payload_bits: Sequence[int]) -> int:
 
 @dataclass
 class PenIdAssembler:
-    """Reassemble 32-bit Pen ID from 6 consecutive 6-bit chunks (0x17 + 5x 0x16)."""
+    """Reassemble a CRC-protected 32-bit pen ID from six payloads and a marker."""
 
     chunks: list[int] = field(default_factory=list)
-    last_cycle: int | None = None
+    marker_offset: int | None = None
+    last_cycle: int = 0
+    last_button_cycle: int = 0
 
     def reset(self) -> None:
         self.chunks.clear()
-        self.last_cycle = None
+        self.marker_offset = None
+        self.last_cycle = 0
 
     def feed(self, msg_type: int, payload_bits: Sequence[int], cycle: int) -> int | None:
-        if msg_type == 0x17:
-            self.chunks = [b & 1 for b in payload_bits]
-            self.last_cycle = cycle
+        if msg_type == 0x06:
+            self.last_button_cycle = cycle
             return None
-        if msg_type != 0x16 or not self.chunks:
+        if msg_type == 0x17:
+            if self.marker_offset is None:
+                self.marker_offset = len(self.chunks)
+                self.last_cycle = cycle
+            else:
+                self.reset()
+            return None
+        if msg_type != 0x16:
+            return None
+        if len(payload_bits) != 6:
             self.reset()
             return None
-        if self.last_cycle is not None and cycle != self.last_cycle + 1:
+        if self.chunks and cycle not in (
+            (self.last_cycle + 1) & 0xFFFFFFFF,
+            (self.last_button_cycle + 1) & 0xFFFFFFFF,
+        ):
             self.reset()
             return None
         self.chunks.extend(b & 1 for b in payload_bits)
         self.last_cycle = cycle
         if len(self.chunks) < 36:
             return None
-        bits = self.chunks[:36]
+        start = self.marker_offset
+        bits = [] if start is None else self.chunks[start:] + self.chunks[:start]
         self.reset()
         if not check_crc4_itut(bits):
             return None

@@ -101,6 +101,12 @@ and the final pen event mapping to downstream validation.
 
 ## 3. Position Receiver: 1D Antenna Centroid Estimators
 
+The DFT peak helper scans a bounded range of the signed real and imaginary
+samples in a `0x5C` row. It picks the first sample with the largest `real² +
+imaginary²` and returns its index and power. An all-zero range returns the
+starting index and zero power. Selecting the row and the range for each pen
+state is a separate step.
+
 Given a peak antenna index `k_peak` and local squared-power samples `P[i]` along an axis, three baseline-subtracted centroid estimators are used depending on signal regime (tip vs. interior ring vs. wide-beam hover):
 
 1. **3-Point Power-Weighted Centroid (Tip & Near-Border Ring):**
@@ -291,7 +297,10 @@ All five parity checks use **odd parity** (initialized to `1`):
 - `s8 = 1 ^ XOR(h[i] for i in {7, 8, 9, 10, 11, 12, 13, 14})`
 - `s_all = 1 ^ XOR(h[0..15])`
 
-A codeword is **accepted only when `s1 == s2 == s4 == s8 == s_all == 0`** (pure error detection; corrupted frames are rejected to prevent phantom button presses or corrupted Pen IDs).
+Windows uses `s1 == s2 == s4 == s8 == 0` for acceptance and records the
+overall-parity failure separately. It accepts 4,096 of the 65,536 possible
+words. Use `verify_hamming16_11_odd(word, require_overall=False)` for this
+behavior. The default also checks overall parity and accepts 2,048 words.
 
 ### 6.3 11-Bit Data Field & Message Dispatch
 
@@ -305,7 +314,12 @@ From an accepted codeword:
 | `0x02` | Status / Battery / ACK | `sub = (p[0]<<2)\|(p[1]<<1)\|p[2]`; when `sub == 1` (battery): `level = (p[3]<<2)\|(p[4]<<1)\|p[5]` (`0` maps to `5`) |
 | `0x04`, `0x05` | Local ID | 3-bit ID `= ((msg_type & 1) << 2) \| (p[0] << 1) \| p[1]` |
 | `0x06` | Buttons | `code = (p[0] << 1) \| p[1]`: `0` = none, `1` = eraser/invert (`3`), `2` = barrel (`2`), `3` = invalid/both |
-| `0x16`, `0x17` | 32-bit Pen ID | 6 consecutive 6-bit chunks starting on `0x17` followed by 5x `0x16` -> 36 bits = 4-bit CRC (`bits[0..3]`) + 32-bit Pen ID (`bits[4..35]`) |
+| `0x16`, `0x17` | 32-bit Pen ID | `0x17` marks the start of the 36-bit message. Six `0x16` payloads carry the 4-bit CRC followed by the 32-bit ID. |
+
+The marker carries no ID bits. It can arrive partway through the six payloads,
+in which case the receiver rotates the assembled bits to begin at the marker.
+A duplicate marker or a gap in the payload cycles discards the collection.
+A button message can advance the cycle count while an ID is in progress.
 
 ### 6.4 ITU-T CRC-4 Verification (32-Bit Pen ID & Generic Messages)
 
@@ -313,6 +327,21 @@ From an accepted codeword:
 - Shift through `bits[4..35]` (32 data bits):
   `fb = bit ^ r3; (r3, r2, r1, r0) = (r2, r1, r0 ^ fb, fb)`
 - Valid iff `bits[0..3] == [r3, r2, r1, r0]`.
+
+### Comparing position and digital helpers with Windows
+
+```sh
+python3 tools/check_pen_signal_oracle.py /private/TouchPenProcessor0C83.dll
+```
+
+On the same SHA-256-pinned Windows DLL used for the pressure check, the offline
+prototype matched 5,500 complex-peak and 8,000 centroid checks, all 65,536
+Hamming words, 2,048 CRC-4 cases, 64 button payloads, and 704 pen ID sequences.
+The centroid harness supplies a local implementation of the `pow` import and
+maps an invalid Windows hover result (`NaN`) to the prototype’s `-1` sentinel.
+The digital harness supplies already recovered bits. Signal recovery, range
+selection, and position and button behavior on real pen reports still need
+end-to-end validation.
 
 ---
 
@@ -332,5 +361,5 @@ When a valid pen contact `(pen_x, pen_y)` is active:
 
 Before merging any pen code into `mshw0485_touch.c`:
 1. Capture paired raw `0xFF00` CCP streams + Windows OS pen reports across hover, light/heavy pressure, 4-quadrant tilt/azimuth, barrel/eraser buttons, fast strokes, and lift/suspend/resume.
-2. Verify axis sign conventions (`flip_x`, `flip_y`, `swap_xy`), `DFT` entry offsets (`0x5C` byte stride), and pressure calibration curve scaling (`0..1024` -> `0..4095`) on actual hardware.
+2. Verify axis sign conventions (`flip_x`, `flip_y`, `swap_xy`), live DFT window selection, and the mapping from internal pressure to OS pressure on actual hardware.
 3. Test `Col07` fallback behavior (`Feature 0x05 = 0`) vs. HEAT mode (`Feature 0x05 = 1`) with a physical stylus.

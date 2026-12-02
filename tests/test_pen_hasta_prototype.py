@@ -186,13 +186,17 @@ class PenHastaPrototypeTests(unittest.TestCase):
         self.assertTrue(btns["barrel"])
         self.assertFalse(btns["eraser"])
 
-        # Single-bit flip in ANY of the 16 positions must be rejected by Hamming check
+        # Windows accepts bad overall parity, while strict verification rejects it.
         for flip_pos in range(16):
             corrupted = list(word)
             corrupted[flip_pos] ^= 1
             self.assertFalse(
                 hp.verify_hamming16_11_odd(corrupted),
                 f"bit flip at {flip_pos} was not detected",
+            )
+            self.assertEqual(
+                hp.verify_hamming16_11_odd(corrupted, require_overall=False),
+                flip_pos == 0,
             )
 
         # Battery status (msg_type=0x02, sub=1, lvl=0 -> mapped to 5)
@@ -203,7 +207,7 @@ class PenHastaPrototypeTests(unittest.TestCase):
         # Local ID (msg_type=0x05 -> bit2=1, payload=[1,0,...] -> 0b110 = 6)
         self.assertEqual(hp.decode_local_id(0x05, [1, 0, 0, 0, 0, 0]), 6)
 
-        # 32-bit Pen ID + ITU-T CRC-4 reassembly across 6 consecutive cycles
+        # The marker is separate from the six CRC and ID payloads.
         pen_id = 0x1234ABCD
         id_bits = [(pen_id >> (31 - i)) & 1 for i in range(32)]
         crc = hp.compute_crc4_itut(id_bits)
@@ -211,20 +215,40 @@ class PenHastaPrototypeTests(unittest.TestCase):
         self.assertTrue(hp.check_crc4_itut(bits_36))
 
         asm = hp.PenIdAssembler()
-        result = None
+        self.assertIsNone(asm.feed(0x17, [1] * 6, cycle=99))
         for idx in range(6):
-            mt = 0x17 if idx == 0 else 0x16
             chunk = bits_36[idx * 6 : (idx + 1) * 6]
-            w = hp.encode_hamming16_11_odd(mt, chunk)
+            w = hp.encode_hamming16_11_odd(0x16, chunk)
             self.assertTrue(hp.verify_hamming16_11_odd(w))
             parsed_mt, parsed_chunk = hp.parse_digital_word(w)
             result = asm.feed(parsed_mt, parsed_chunk, cycle=100 + idx)
-        self.assertEqual(result, pen_id)
+            self.assertEqual(result, pen_id if idx == 5 else None)
 
         # Corrupted CRC-4 must be rejected
         bad_36 = list(bits_36)
         bad_36[0] ^= 1
         self.assertFalse(hp.check_crc4_itut(bad_36))
+
+    def test_pen_id_wraps_at_marker_and_tracks_button_cycle(self) -> None:
+        pen_id = 0x1234ABCD
+        payload = [(pen_id >> shift) & 1 for shift in range(31, -1, -1)]
+        bits = hp.compute_crc4_itut(payload) + payload
+        chunks = [bits[index:index + 6] for index in range(0, 36, 6)]
+        assembler = hp.PenIdAssembler()
+        events = [(0x16, chunks[4]), (0x16, chunks[5]), (0x17, [1] * 6),
+                  (0x16, chunks[0]), (0x06, [0] * 6)]
+        events += [(0x16, chunk) for chunk in chunks[1:4]]
+        for index, (kind, chunk) in enumerate(events):
+            cycle = (0xFFFFFFFC + index) & 0xFFFFFFFF
+            self.assertEqual(assembler.feed(kind, chunk, cycle),
+                             pen_id if index == len(events) - 1 else None)
+
+    def test_dft_peak_preserves_first_tie_and_uses_signed_components(self) -> None:
+        self.assertEqual(hp.find_dft_peak([-30, 3, 4], [40, -4, 3], 1, 3), (1, 25))
+        self.assertEqual(hp.find_dft_peak([-32768], [-32768], 0, 1), (0, 2**31))
+        self.assertEqual(hp.find_dft_peak([0, 0], [0, 0], 1, 2), (1, 0))
+        with self.assertRaises(ValueError):
+            hp.find_dft_peak([0], [0], 0, 2)
 
     def test_pen_azimuth_sector_radial_palm_rejection(self) -> None:
         # Pen at (100, 100) mm tilted toward azimuth=0 deg (trailing palm at +X, 0 deg)

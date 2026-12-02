@@ -66,7 +66,8 @@ class WindowsPenOracle:
     def call(self, rva: int, *args: int) -> None:
         registers = (self.reg.UC_ARM64_REG_X0, self.reg.UC_ARM64_REG_X1,
                      self.reg.UC_ARM64_REG_X2, self.reg.UC_ARM64_REG_X3,
-                     self.reg.UC_ARM64_REG_X4, self.reg.UC_ARM64_REG_X5)
+                     self.reg.UC_ARM64_REG_X4, self.reg.UC_ARM64_REG_X5,
+                     self.reg.UC_ARM64_REG_X6)
         for register, value in zip(registers, args):
             self.cpu.reg_write(register, value)
         self.cpu.reg_write(self.reg.UC_ARM64_REG_LR, STOP)
