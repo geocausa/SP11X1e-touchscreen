@@ -73,6 +73,30 @@ simultaneous firmware pen and HEAT must be demonstrated before relying on it.
   does not override the later protocol correction or turn write success into
   a device acknowledgment.
 
+## Native HEAT path
+
+The target is to keep Feature `0x05=1` and handle both data streams on the
+same MSHW0485 HID-over-SPI connection. CapImg section `0x0100` carries the
+finger heatmap. Section `0xFF00` carries vendor records, including pen antenna
+measurements. The Hasta receiver would decode those measurements and publish
+Linux pen events alongside the existing touch device. `Col07` can provide a
+fallback-mode comparison during testing. The [IPTSD project](https://github.com/linux-surface/iptsd)
+targets Intel Precise Touch and uses its own report formats. The SP11 uses its
+own panel transport and report parser.
+
+The offline inspector now understands the proposed antenna-magnitude and DFT
+power layouts and can replay a local Windows Performance Analyzer SPB export:
+
+```sh
+python3 tools/inspect_pen_ccp.py --format spb-csv /private/capture.csv
+```
+
+The output inventories report IDs, window types, unfamiliar layouts, and
+reports containing both a finger section and a pen-related record. A shared
+report establishes packet co-occurrence only. Diagnostic or idle metadata can
+be present without an active pen. Replay with labelled pen actions is required
+to validate the proposed field meanings and the receiver's output.
+
 ## Concrete work needed to finish pen
 
 1. Use a real compatible pen to obtain matched raw CCP streams and decoded

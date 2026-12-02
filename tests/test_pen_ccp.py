@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: GPL-2.0
 """Synthetic parser safety cases; these are not pen receiver acceptance."""
+import json
+from pathlib import Path
 import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 from tools.inspect_pen_ccp import HEAT_REPORT_IDS, inspect_report, parse_vendor
@@ -38,7 +43,7 @@ class PenCcpTests(unittest.TestCase):
 
     def test_padding_and_zero_terminator(self):
         self.assertEqual(parse_vendor(b"\xff"), [])
-        self.assertEqual(parse_vendor(b"\x00\x37\x00\x00garbage"), [])
+        self.assertEqual(parse_vendor(b"\x00\x00\x00\x00garbage"), [])
         self.assertEqual(len(parse_vendor(record(0x5B, b"abcd") + b"\xff")), 1)
 
     def test_rejects_truncated_header_or_payload(self):
@@ -85,6 +90,53 @@ class PenCcpTests(unittest.TestCase):
             malformed[offset] = value
             with self.assertRaises(ValueError):
                 inspect_report(bytes(malformed))
+
+    def test_empty_metadata_with_flags_does_not_hide_following_pen_records(self):
+        parsed = parse_vendor(record(0, flags=4) + record(0x63, b"\x07"))
+        self.assertEqual([(r.kind, r.flags) for r in parsed], [(0, 4), (0x63, 0)])
+
+    def test_dft_power_stays_in_its_wire_bank_and_bin(self):
+        header = struct.pack("<IBBHBBxx", 0x10203040, 2, 9, 0x1234, 8, 11)
+        bins = b"".join(struct.pack("<4xI40x", power) for power in (101, 202, 303, 404))
+        parsed = parse_vendor(record(0x5C, header + bins))[0]
+        self.assertEqual(parsed.fields, dict(timestamp=0x10203040, frequency_bins=2,
+                                             window=9, status=0x1234, meta=8, window_type=11,
+                                             bank0_power=[101, 202], bank1_power=[303, 404]))
+        self.assertEqual(parse_vendor(record(0x5C, header + bins[:-1]))[0].fields, {})
+
+    def test_magnitude_layout_keeps_sensor_axes_separate(self):
+        axes = list(range(23 + 34))
+        payload = struct.pack("<4xB3x57I", 3, *axes)
+        parsed = parse_vendor(record(0x5B, payload))[0]
+        self.assertEqual(parsed.fields, dict(mode_flags=3, short_axis=axes[:23], long_axis=axes[23:]))
+
+    def test_spb_csv_cli_replays_only_declared_device_data(self):
+        vendor = record(0, flags=4) + record(0x5F, struct.pack("<IBBBB8x", 10, 9, 11, 0, 0))
+        finger = struct.pack("<IHBB", 8, 0x0100, 1, 8)
+        raw = report(vendor, rid=0x0C) + finger
+        raw = raw[:3] + struct.pack("<I", len(raw) - 3) + raw[7:]
+        body = b"\x01" + struct.pack("<H", len(raw) - 1) + raw + b"\xff\xff"
+        truncated = b"\x01" + struct.pack("<H", len(raw)) + raw
+        rows = [
+            'IoSpbPayloadTdStart,ToDevice',
+            'IoSpbPayloadTdBuffer,0x' + body.hex(),
+            'IoSpbPayloadTdStart,FromDevice',
+            'IoSpbPayloadTdBuffer,0x' + body.hex(),
+            'IoSpbPayloadTdBuffer,0x' + truncated.hex(),
+        ]
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "capture.csv"
+            path.write_text("\n".join(rows))
+            tool = Path(__file__).resolve().parents[1] / "tools/inspect_pen_ccp.py"
+            run = subprocess.run([sys.executable, str(tool), "--format", "spb-csv", str(path)],
+                                 capture_output=True, text=True)
+        self.assertEqual(run.returncode, 1, run.stderr)
+        summary = json.loads(run.stdout)
+        self.assertEqual(summary["reports_by_id"], {"0x0c": 1})
+        self.assertEqual(summary["reports_with_both"], 1)
+        self.assertEqual(summary["pen_window_types_by_record"], {"0x5f/11": 1})
+        self.assertEqual(summary["errors"], {"invalid HID-over-SPI body length": 1})
+        self.assertEqual(summary["first_error_line"], 5)
 
     def test_pen_metadata_is_not_position_or_pressure(self):
         parsed = parse_vendor(record(0x5B, bytes(24)) + record(0x5C, bytes(32)))

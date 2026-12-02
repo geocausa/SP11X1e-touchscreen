@@ -8,14 +8,25 @@ implementation or vendor coefficients are included. Inputs stay local.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
 import struct
+import sys
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools.analyze_spb_etw_csv import iter_buffers
+from tools.pen_hasta_prototype import parse_ccp_magnitude_section
 
 HEAT_REPORT_IDS = frozenset((0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x12, 0x1A, 0x1C))
 MAX_BYTES = 8192
 MAX_RECORDS = 100
+DFT_HEADER_BYTES = 12
+DFT_BIN_BYTES = 48
 RECORD_NAMES = {
     0x57: "pen_general", 0x58: "pen_jnr", 0x59: "pen_noise",
     0x5A: "pen_selection", 0x5B: "pen_magnitude", 0x5C: "pen_dft",
@@ -31,7 +42,27 @@ class Record:
     flags: int
     size: int
     name: str
-    fields: dict[str, int]
+    fields: dict[str, int | list[int]]
+
+
+def dft_fields(payload: bytes) -> dict[str, int | list[int]]:
+    """Read the proposed dual-bank layout in PEN_HASTA_RECEIVER_SPEC.md."""
+    if len(payload) < DFT_HEADER_BYTES:
+        return {}
+    timestamp, bins, window, status, meta, window_type = struct.unpack_from(
+        "<IBBHBB", payload,
+    )
+    bank_bytes = bins * DFT_BIN_BYTES
+    if len(payload) != DFT_HEADER_BYTES + 2 * bank_bytes:
+        return {}
+    return dict(
+        timestamp=timestamp, frequency_bins=bins, window=window,
+        status=status, meta=meta, window_type=window_type,
+        bank0_power=[struct.unpack_from("<I", payload, pos + 4)[0] for pos in
+                     range(DFT_HEADER_BYTES, DFT_HEADER_BYTES + bank_bytes, DFT_BIN_BYTES)],
+        bank1_power=[struct.unpack_from("<I", payload, pos + 4)[0] for pos in
+                     range(DFT_HEADER_BYTES + bank_bytes, len(payload), DFT_BIN_BYTES)],
+    )
 
 
 def parse_vendor(data: bytes) -> list[Record]:
@@ -50,7 +81,8 @@ def parse_vendor(data: bytes) -> list[Record]:
         if len(data) - offset < 4:
             raise ValueError(f"truncated CCP header at {offset}")
         kind, flags, size = struct.unpack_from("<BBH", data, offset)
-        if kind == 0 and size == 0:
+        # Type-zero metadata may carry nonzero flags and an empty body.
+        if kind == 0 and flags == 0 and size == 0:
             return records
         if len(records) >= MAX_RECORDS:
             raise ValueError("more than 100 CCP records")
@@ -64,6 +96,21 @@ def parse_vendor(data: bytes) -> list[Record]:
                 raise ValueError("unsupported pen general payload size")
             frame, timestamp, cycle, lf, hf = struct.unpack_from("<IIHBB", data, start)
             fields = dict(frame=frame, timestamp=timestamp, cycle=cycle, lf_gain=lf, hf_gain=hf)
+        elif kind == 0x5B:
+            try:
+                magnitude = parse_ccp_magnitude_section(data[offset:end])
+            except ValueError:
+                pass  # Retain unfamiliar layouts for capture inventory.
+            else:
+                fields = dict(mode_flags=magnitude.mode_flags,
+                              short_axis=magnitude.short_axis,
+                              long_axis=magnitude.long_axis)
+        elif kind == 0x5C:
+            fields = dft_fields(data[start:end])
+        elif kind == 0x5F and size == 0x10:
+            meta, window, window_type, aux0, aux1 = struct.unpack_from("<IBBBB", data, start)
+            fields = dict(meta=meta, window=window, window_type=window_type,
+                          aux0=aux0, aux1=aux1)
         elif kind == 0x62:
             if size != 0x10:
                 raise ValueError("unsupported pen detection payload size")
@@ -115,12 +162,71 @@ def inspect_report(data: bytes) -> dict:
                 trailing_bytes=len(data) - end, pen_receiver_implemented=False)
 
 
-def main() -> None:
+def summarize_spb(buffers: Iterable[tuple[int, str, bytes]]) -> dict:
+    """Inspect complete Col02 data responses from a WPA SPB trace in order."""
+    reports: Counter[str] = Counter()
+    records: Counter[str] = Counter()
+    window_types: Counter[str] = Counter()
+    unfamiliar_layouts: Counter[str] = Counter()
+    errors: Counter[str] = Counter()
+    first_error_line = None
+    finger_sections = pen_records = shared_reports = 0
+    for line, direction, body in buffers:
+        if (direction != "rx" or len(body) < 4 or body[0] != 1
+                or body[3] not in HEAT_REPORT_IDS):
+            continue
+        end = 4 + struct.unpack_from("<H", body, 1)[0]
+        try:
+            if end > len(body) or len(body) > MAX_BYTES:
+                raise ValueError("invalid HID-over-SPI body length")
+            report = inspect_report(body[3:end])
+        except ValueError as exc:
+            errors[str(exc)] += 1
+            if first_error_line is None:
+                first_error_line = line
+            continue
+        reports[f"0x{report['report_id']:02x}"] += 1
+        has_heatmap = False
+        has_pen_record = False
+        for section in report["sections"]:
+            has_heatmap |= section["kind"] == 0x0100
+            for item in section.get("records", []):
+                kind = item["kind"]
+                if kind not in RECORD_NAMES:
+                    continue
+                has_pen_record = True
+                records[f"0x{kind:02x}"] += 1
+                fields = item["fields"]
+                if kind in (0x5B, 0x5C, 0x5F) and not fields:
+                    unfamiliar_layouts[f"0x{kind:02x}/{item['size']}"] += 1
+                if "window_type" in fields:
+                    window_types[f"0x{kind:02x}/{fields['window_type']}"] += 1
+        finger_sections += has_heatmap
+        pen_records += has_pen_record
+        shared_reports += has_heatmap and has_pen_record
+    return dict(
+        reports_by_id=dict(sorted(reports.items())),
+        reports_with_finger_section=finger_sections,
+        reports_with_pen_related_record=pen_records,
+        reports_with_both=shared_reports,
+        pen_records_by_id=dict(sorted(records.items())),
+        pen_window_types_by_record=dict(sorted(window_types.items())),
+        unfamiliar_pen_layouts_by_id_and_size=dict(sorted(unfamiliar_layouts.items())),
+        errors=dict(sorted(errors.items())), first_error_line=first_error_line,
+        pen_receiver_implemented=False,
+    )
+
+
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path, help="local binary report or vendor payload")
-    parser.add_argument("--format", choices=("report", "vendor"), default="report")
+    parser.add_argument("input", type=Path, help="local binary or WPA SPB export")
+    parser.add_argument("--format", choices=("report", "vendor", "spb-csv"), default="report")
     args = parser.parse_args()
     try:
+        if args.format == "spb-csv":
+            result = summarize_spb(iter_buffers(args.input))
+            print(json.dumps(result, indent=2))
+            return 1 if result["errors"] or not result["reports_by_id"] else 0
         with args.input.open("rb") as stream:
             data = stream.read(MAX_BYTES + 1)
         if args.format == "vendor":
@@ -131,7 +237,8 @@ def main() -> None:
     except (OSError, ValueError) as exc:
         parser.exit(2, f"{exc}\n")
     print(json.dumps(result, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
