@@ -253,6 +253,16 @@ class PenHastaPrototypeTests(unittest.TestCase):
         strengths[8] = 0
         self.assertEqual(hp.classify_downlink_word(word, strengths, 81, 121), "invalid")
 
+    def test_fsk_strength_uses_the_selected_row_origin_and_strict_lone_tone_floor(self) -> None:
+        zero_tone = hp.FskTone(40, [3, 4] + [0] * 7, [0] * 9)
+        one_tone = hp.FskTone(41, [9, 10] + [0] * 7, [0] * 9)
+        settings = dict(divisors=(1, 2), power_minima=(0, 0), lone_power_scale=9)
+        self.assertEqual(hp.fsk_symbol_strength(zero_tone, one_tone, 41, origin_tone=0, **settings), 34)
+        self.assertEqual(hp.fsk_symbol_strength(zero_tone, one_tone, 41, origin_tone=1, **settings), 31)
+        self.assertEqual(hp.fsk_symbol_strength(zero_tone, None, 40, origin_tone=1, **settings), 48879)
+        self.assertEqual(hp.fsk_symbol_strength(zero_tone, None, 41, origin_tone=1, **settings), -48879)
+        self.assertEqual(hp.fsk_symbol_strength(zero_tone, one_tone, 39, origin_tone=0, **settings), 0)
+
     def test_dft_peak_preserves_first_tie_and_uses_signed_components(self) -> None:
         self.assertEqual(hp.find_dft_peak([-30, 3, 4], [40, -4, 3], 1, 3), (1, 25))
         self.assertEqual(hp.find_dft_peak([-32768], [-32768], 0, 1), (0, 2**31))

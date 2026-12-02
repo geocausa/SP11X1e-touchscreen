@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+"""Check DFT power extraction and the selected-carrier FSK branch against Windows."""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import random
+import struct
+import sys
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools.check_pen_pressure_oracle import (
+    BANK, CONFIG, STATE, STOP, TEMP, WindowsPenOracle, compare,
+)
+from tools.check_pen_signal_oracle import WindowsSignalOracle, bits
+from tools.pen_hasta_prototype import (
+    FskTone, classify_downlink_word, count_weak_downlink_bits, deinterleave_downlink_windows,
+    encode_hamming16_11_odd, fsk_symbol_strength,
+)
+
+DESCRIPTOR = TEMP + 0x100
+CARRIERS = TEMP + 0x200
+FRAME = TEMP + 0x400
+TABLE = TEMP + 0x600
+SYMBOL = TEMP + 0x700
+
+
+class WindowsFskOracle(WindowsPenOracle):
+    def __init__(self, dll: Path):
+        from unicorn import UC_HOOK_CODE
+
+        super().__init__(dll)
+        after_power_cache = self.base + 0x26A8C
+        self.cpu.hook_add(UC_HOOK_CODE, self.stop_after_power_cache,
+                          begin=after_power_cache, end=after_power_cache)
+
+    def stop_after_power_cache(self, cpu, _address, _size, _data):
+        # Symbol selection after this boundary needs the pen state and tuning table.
+        cpu.reg_write(self.reg.UC_ARM64_REG_PC, STOP)
+
+    def cache_powers(self, banks: tuple[list[FskTone], list[FskTone]]) -> None:
+        self.cpu.mem_write(STATE, bytes(1500))
+        self.cpu.mem_write(DESCRIPTOR, struct.pack("<Q57xB22xB27x", BANK, 4, len(banks[0])))
+        for bank, tones in enumerate(banks):
+            rows = b"".join(struct.pack("<8x18hb3x", *tone.real, *tone.imaginary,
+                                        tone.first_antenna) for tone in tones)
+            self.cpu.mem_write(BANK + 768 * bank, rows.ljust(768, b"\0"))
+        self.call(0x26910, STATE, SYMBOL, DESCRIPTOR)
+
+    def cached_row(self, bank: int, row: int) -> tuple[int, ...]:
+        start = STATE + (0x124 if bank == 1 else 0x148) + 72 * row
+        return struct.unpack("<9I", self.cpu.mem_read(start, 36))
+
+    def strength(self, carriers: tuple[int, int], bank: int, antenna: int,
+                 origin_tone: int, divisors: tuple[int, int], thresholds: tuple[int, int],
+                 gain: int, lone_power_scale: int, reference_floor: int) -> int:
+        self.cpu.mem_write(STATE, struct.pack("<QQ", FRAME, CONFIG))
+        self.cpu.mem_write(STATE + 1454, bytes((gain,)))
+        self.cpu.mem_write(STATE + 1459, bytes((lone_power_scale,)))
+        self.cpu.mem_write(FRAME, bytes(96))
+        self.cpu.mem_write(CONFIG, bytes(512))
+        self.cpu.mem_write(CONFIG + 264 + 4 * (1 - bank), struct.pack("<I", reference_floor))
+        self.cpu.mem_write(CONFIG + 292, b"\x01")
+        self.cpu.mem_write(DESCRIPTOR + 65, b"\x01" if reference_floor else b"\x04")
+        self.cpu.mem_write(DESCRIPTOR + 96, struct.pack("<Q", TABLE))
+        self.cpu.mem_write(CARRIERS, struct.pack("<4xBB6x", *carriers))
+        self.cpu.mem_write(TABLE, struct.pack("<8H", *(thresholds * 4)))
+        self.cpu.mem_write(SYMBOL, struct.pack("<b3xIBB2xII", antenna, 1 - bank,
+                                               0, origin_tone, *divisors))
+        self.call(0x27620, STATE, DESCRIPTOR, SYMBOL, 0, CARRIERS, int(bool(reference_floor)))
+        bits = self.cpu.reg_read(self.reg.UC_ARM64_REG_W0)
+        return struct.unpack("<i", struct.pack("<I", bits))[0]
+
+
+def check_fsk(oracle: WindowsFskOracle) -> None:
+    rng = random.Random(0x0C83)
+    cached = symbols = 0
+    for trial in range(128):
+        banks = ([], [])
+        limit = (32, 256, 2048, 32768)[trial % 4]
+        for bank in banks:
+            for _ in range(16):
+                real = tuple(rng.randrange(-limit, limit) for _ in range(9))
+                imaginary = tuple(rng.randrange(-limit, limit) for _ in range(9))
+                bank.append(FskTone(rng.randrange(34, 37), real, imaginary))
+        banks[0][0] = FskTone(34, (-32768,) * 9, (-32768,) * 9)
+        oracle.cache_powers(banks)
+        for bank, tones in enumerate(banks):
+            for row, tone in enumerate(tones):
+                powers = tuple(tone.power_at(offset) for offset in range(9))
+                compare("DFT power cache", oracle.cached_row(bank, row), powers, (trial, bank, row))
+                cached += len(powers)
+            index = (trial + bank) % 15
+            for carriers in ((index, index + 1), (index, 255), (255, index + 1), (255, 255)):
+                for origin_tone in (0, 1):
+                    antenna = rng.randrange(33, 46)
+                    divisors = rng.randrange(32), rng.randrange(32)
+                    thresholds = rng.randrange(2, 500), rng.randrange(2, 500)
+                    gain = rng.randrange(1, 8)
+                    scale = rng.randrange(64)
+                    reference_floor = rng.choice((0, 800000, 10000)) if origin_tone else 0
+                    expected = fsk_symbol_strength(
+                        *(tones[row] if row != 255 else None for row in carriers), antenna,
+                        origin_tone=origin_tone, divisors=divisors,
+                        power_minima=tuple(2 * gain * threshold for threshold in thresholds),
+                        lone_power_scale=scale, reference_floor=reference_floor,
+                    )
+                    actual = oracle.strength(carriers, bank, antenna, origin_tone, divisors,
+                                             thresholds, gain, scale, reference_floor)
+                    compare("FSK strength", actual, expected, (trial, bank, carriers, antenna,
+                                                                origin_tone, divisors, reference_floor))
+                    symbols += 1
+    print(f"DFT power cache: {cached:,} complex samples matched")
+    print(f"FSK strength: {symbols:,} selected-carrier cases matched")
+
+
+def check_fsk_button(oracle: WindowsFskOracle, dispatcher: WindowsSignalOracle) -> None:
+    first_half = (15, 14, 13, 12, 7, 6, 5, 4)
+    second_half = (11, 10, 9, 8, 3, 2, 1, 0)
+    rng = random.Random(0x0C83)
+    for payload in range(64):
+        word = encode_hamming16_11_odd(0x06, bits(payload, 6))
+        native_windows = []
+        recovered = []
+        ordered_strengths = [0] * 16
+        for half in (first_half, second_half):
+            rows = []
+            for index in half:
+                lower, higher = rng.randrange(7, 16), rng.randrange(24, 127)
+                amplitudes = (lower, higher) if word[index] else (higher, lower)
+                rows.extend(FskTone(20, (amplitude,) * 9, (0,) * 9) for amplitude in amplitudes)
+            oracle.cache_powers((rows, rows))
+            native_bits, native_strengths, candidate_bits = [], [], []
+            for pair, index in enumerate(half):
+                offset = 2 * pair
+                native = oracle.strength((offset, offset + 1), 0, 24, 0, (2, 2), (1, 1), 1, 2, 0)
+                strength = fsk_symbol_strength(rows[offset], rows[offset + 1], 24, origin_tone=0,
+                                               divisors=(2, 2), power_minima=(2, 2), lone_power_scale=2)
+                compare("FSK button strength", native, strength, (payload, index))
+                native_bits.append(int(native > 0))
+                native_strengths.append(native)
+                candidate_bits.append(int(strength > 0))
+                ordered_strengths[index] = strength
+            native_windows.append((native_bits, native_strengths))
+            recovered.append(candidate_bits)
+        assembled = deinterleave_downlink_windows(*recovered)
+        weak, upper_weak = count_weak_downlink_bits(assembled, ordered_strengths, 100, 100)
+        validity = classify_downlink_word(assembled, ordered_strengths, 100, 100)
+        compare("synthetic FSK button word", bytes(assembled), bytes(word), (payload,))
+        compare("FSK button dispatch", dispatcher.downlink_pair(native_windows, 100, 100),
+                (bytes(assembled), weak, upper_weak, validity), (payload,))
+    print("FSK to button dispatch: all 64 synthetic payloads matched")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dll", type=Path)
+    args = parser.parse_args()
+    try:
+        oracle = WindowsFskOracle(args.dll)
+        check_fsk(oracle)
+        check_fsk_button(oracle, WindowsSignalOracle(args.dll))
+    except (ImportError, OSError, RuntimeError, ValueError) as exc:
+        parser.exit(1, f"{exc}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

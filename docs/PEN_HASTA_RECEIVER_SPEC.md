@@ -278,6 +278,25 @@ runtime settings, and final input behavior.
 
 ### 6.1 Dual-Window 16-Bit Word Assembly
 
+The selected-carrier FSK branch first computes `real² + imaginary²` for each
+sample in both DFT banks. For a symbol with two candidate carriers, it indexes
+both rows at the antenna offset relative to a selected row’s origin and computes
+`floor(one_power / one_divisor) - floor(zero_power / zero_divisor)`. It emits a
+one for a positive strength. Thresholds, missing carriers, and an optional
+reference floor affect the result. This branch expects the caller to supply
+the selected rows, antenna, and tuning parameters.
+
+```sh
+python3 tools/check_pen_fsk_oracle.py /private/TouchPenProcessor0C83.dll
+```
+
+The comparison runs the original power-cache and FSK routines against 36,864
+synthetic complex samples and 2,048 selected-carrier cases. It also starts with
+synthetic DFT rows and verifies all 64 button payloads through window assembly,
+confidence checking and dispatch. Carrier selection and the alternate
+correlation branch remain open. The synthetic fixtures supply their own tuning
+parameters and antenna choices.
+
 Digital downlink bits arrive across two consecutive 8-bit windows (`WindowType 6` and `WindowType 7`), each carrying two 4-bit nibbles stored in reversed bit order:
 
 - `WindowType 6` (sets mask bit `0x1`):

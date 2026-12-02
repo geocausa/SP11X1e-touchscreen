@@ -450,6 +450,61 @@ def scale_pressure_internal(
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class FskTone:
+    """One selected DFT row for frequency-shift keying."""
+
+    first_antenna: int
+    real: Sequence[int]
+    imaginary: Sequence[int]
+
+    def __post_init__(self) -> None:
+        if len(self.real) != 9 or len(self.imaginary) != 9:
+            raise ValueError("a DFT tone needs nine complex samples")
+
+    def power_at(self, offset: int) -> int:
+        return self.real[offset] ** 2 + self.imaginary[offset] ** 2
+
+
+def fsk_symbol_strength(
+    zero_tone: FskTone | None, one_tone: FskTone | None, antenna: int, *,
+    origin_tone: Literal[0, 1], divisors: tuple[int, int], power_minima: tuple[int, int],
+    lone_power_scale: int, reference_floor: int = 0,
+) -> int:
+    """Return the signed strength for a prepared pair of DFT carriers.
+
+    A positive strength decodes to one, a negative one to zero. The caller
+    selects the carriers, tuning parameters and reference antenna for a symbol.
+    """
+    origin = zero_tone
+    if origin is None or (origin_tone == 1 and one_tone is not None):
+        origin = one_tone
+    if origin is None:
+        return 0
+    offset = (antenna - origin.first_antenna) & 0xFF
+    if offset >= 9:
+        return 0
+
+    if zero_tone is None or one_tone is None:
+        index = int(zero_tone is None)
+        power = origin.power_at(offset)
+        threshold = (lone_power_scale * divisors[index]) & 0xFFFFFFFF
+        bit = index if power > threshold else 1 - index
+        return 48879 if bit else -48879
+
+    zero_power, one_power = zero_tone.power_at(offset), one_tone.power_at(offset)
+    if zero_power < power_minima[0] and one_power < power_minima[1]:
+        return 0
+    zero_divisor, one_divisor = divisors
+    if one_power < reference_floor:
+        strength = -(zero_power // zero_divisor) if zero_divisor else 0
+    elif zero_divisor and one_divisor:
+        strength = one_power // one_divisor - zero_power // zero_divisor
+    else:
+        return 0
+    return (strength + 2**31) % 2**32 - 2**31
+
+
 def deinterleave_downlink_windows(
     win6_bits: Sequence[int], win7_bits: Sequence[int]
 ) -> list[int]:
