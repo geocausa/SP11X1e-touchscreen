@@ -17,9 +17,9 @@ from tools.check_pen_pressure_oracle import (
 )
 from tools.check_pen_signal_oracle import WindowsSignalOracle, bits
 from tools.pen_hasta_prototype import (
-    FskTone, classify_downlink_word, coherent_carrier_strength, count_weak_downlink_bits,
+    FskReference, FskTone, classify_downlink_word, coherent_carrier_strength, count_weak_downlink_bits,
     deinterleave_downlink_windows, encode_hamming16_11_odd, fsk_symbol_strength,
-    normalised_carrier_strength,
+    normalised_carrier_strength, select_fsk_reference,
 )
 
 DESCRIPTOR = TEMP + 0x100
@@ -28,6 +28,8 @@ FRAME = TEMP + 0x400
 TABLE = TEMP + 0x600
 SYMBOL = TEMP + 0x700
 ANTENNA_MASK = TEMP + 0x800
+TONE_POWERS = TEMP + 0x900
+TONE_AMPLITUDES = TEMP + 0xA00
 
 
 class WindowsFskOracle(WindowsPenOracle):
@@ -96,6 +98,45 @@ class WindowsFskOracle(WindowsPenOracle):
         self.call(0x27998, STATE, DESCRIPTOR, SYMBOL, 0, CARRIERS, 1 - bank, int(normalised))
         value = self.cpu.reg_read(self.reg.UC_ARM64_REG_W0)
         return struct.unpack("<i", struct.pack("<I", value))[0]
+
+    def reference(self, powers, amplitudes, peaks, levels, mode: int, gain: int,
+                  role: int, row_indices: tuple[int, int]) -> tuple[FskReference, int] | None:
+        tone = FskTone(20, (0,) * 9, (0,) * 9)
+        self.cache_powers(([tone] * 16, [tone] * 16))
+        self.cpu.mem_write(STATE + 8, struct.pack("<Q", CONFIG))
+        # This case checks reference selection with the optional divisor adjustment inactive.
+        self.cpu.mem_write(STATE + 224, bytes((role,)))
+        self.cpu.mem_write(STATE + 1444, struct.pack("<I", mode))
+        self.cpu.mem_write(STATE + 1454, bytes((gain,)))
+        for offset, pointer in ((24, TONE_POWERS), (56, TONE_AMPLITUDES),
+                                (80, ANTENNA_MASK), (96, TABLE)):
+            self.cpu.mem_write(DESCRIPTOR + offset, struct.pack("<Q", pointer))
+        self.cpu.mem_write(DESCRIPTOR + 65, bytes((role,)))
+        self.cpu.mem_write(TONE_POWERS, bytes(128))
+        self.cpu.mem_write(TONE_AMPLITUDES, bytes(64))
+        self.cpu.mem_write(ANTENNA_MASK, bytes(64))
+        self.cpu.mem_write(CARRIERS, struct.pack("<4xBB6x", *row_indices))
+        self.cpu.mem_write(TABLE, struct.pack("<8H", *levels[0], *levels[1], *levels[0], *levels[1]))
+        self.cpu.mem_write(SYMBOL, bytes(32))
+        for bank in range(2):
+            for carrier, row_index in enumerate(row_indices):
+                if row_index == 255:
+                    continue
+                reference_row = row_index + {0: 8, 2: 4}.get(role, 0)
+                pos = 16 * bank + reference_row
+                self.cpu.mem_write(BANK + 768 * (1 - bank) + 48 * row_index + 46,
+                                   struct.pack("<b", peaks[bank][carrier]))
+                self.cpu.mem_write(TONE_POWERS + 4 * pos, struct.pack("<I", powers[bank][carrier]))
+                self.cpu.mem_write(TONE_AMPLITUDES + 2 * pos,
+                                   struct.pack("<H", amplitudes[bank][carrier]))
+        self.cpu.reg_write(self.reg.UC_ARM64_REG_X7, 0)
+        self.call(0x270E0, STATE, DESCRIPTOR, SYMBOL, 0, SYMBOL + 32, CARRIERS, 0)
+        if not self.cpu.reg_read(self.reg.UC_ARM64_REG_W0):
+            return None
+        antenna, bank, row, carrier, zero_divisor, one_divisor = struct.unpack(
+            "<b3xIBB2x2I", self.cpu.mem_read(SYMBOL, 20),
+        )
+        return FskReference(bank, carrier, antenna, (zero_divisor, one_divisor)), row
 
 
 def check_fsk(oracle: WindowsFskOracle) -> None:
@@ -211,6 +252,29 @@ def check_correlation(oracle: WindowsFskOracle) -> None:
     print("Alternate carrier scores: 2,048 coherent and 2,048 normalised cases matched")
 
 
+def check_reference(oracle: WindowsFskOracle) -> None:
+    rng = random.Random(0x0C83)
+
+    def tones(minimum: int, limit: int):
+        return tuple((rng.randrange(minimum, limit), rng.randrange(minimum, limit)) for _ in range(2))
+
+    for case in range(2048):
+        powers = tones(0, 5000 if case % 4 else 2**32)
+        amplitudes, peaks, levels = tones(0, 65536), tones(20, 29), tones(2, 40)
+        mode, gain, role = rng.randrange(4), rng.randrange(1, 50), rng.randrange(6)
+        rows = ((1, 2), (3, 7), (255, 1), (1, 255))[case % 4]
+        if case % 32 == 0:
+            powers, amplitudes, levels = ((4000, 4000),) * 2, ((30, 30),) * 2, ((2, 2),) * 2
+        floors = tuple((2 * gain * zero, 2 * gain * one) for zero, one in levels)
+        selected = None if 255 in rows else select_fsk_reference(
+            powers, amplitudes, peaks, floors, allowed_banks=(mode != 0, mode != 1),
+        )
+        expected = None if selected is None else (selected, rows[selected.carrier] + {0: 8, 2: 4}.get(role, 0))
+        actual = oracle.reference(powers, amplitudes, peaks, levels, mode, gain, role, rows)
+        compare("FSK reference", actual, expected, (case, mode, role, rows, powers, amplitudes))
+    print("FSK reference selection: 2,048 cases matched")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
@@ -220,6 +284,7 @@ def main() -> int:
         check_fsk(oracle)
         check_fsk_button(oracle, WindowsSignalOracle(args.dll))
         check_correlation(oracle)
+        check_reference(oracle)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0

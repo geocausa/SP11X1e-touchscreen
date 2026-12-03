@@ -470,6 +470,43 @@ def signed_32(value: int) -> int:
     return (value + 2**31) % 2**32 - 2**31
 
 
+def _single(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+@dataclass(frozen=True)
+class FskReference:
+    bank: int
+    carrier: int
+    antenna: int
+    divisors: tuple[int, int]
+
+
+def select_fsk_reference(
+    powers: tuple[tuple[int, int], tuple[int, int]],
+    amplitudes: tuple[tuple[int, int], tuple[int, int]],
+    peak_antennas: tuple[tuple[int, int], tuple[int, int]],
+    floors: tuple[tuple[int, int], tuple[int, int]],
+    *, allowed_banks: tuple[bool, bool] = (True, True),
+) -> FskReference | None:
+    """Choose the reference antenna from two prepared carriers in each bank."""
+    best_score = 0.0
+    reference = None
+    for bank, allowed in enumerate(allowed_banks):
+        if not allowed:
+            continue
+        amp0, amp1 = amplitudes[bank]
+        divisors = (((2 * amp0**2) & 0xFFFFFFFF) // 9, ((2 * amp1**2) & 0xFFFFFFFF) // 9)
+        for carrier, power in enumerate(powers[bank]):
+            if power <= floors[bank][carrier]:
+                continue
+            score = _single(_single(power) / _single(divisors[carrier] + 1))
+            if score > best_score:
+                best_score = score
+                reference = FskReference(bank, carrier, peak_antennas[bank][carrier], divisors)
+    return reference
+
+
 def fsk_symbol_strength(
     zero_tone: FskTone | None, one_tone: FskTone | None, antenna: int, *,
     origin_tone: Literal[0, 1], divisors: tuple[int, int], power_minima: tuple[int, int],
@@ -544,21 +581,18 @@ def normalised_carrier_strength(
     zero_power: int, one_power: int, thresholds: tuple[int, int], scale: int
 ) -> int:
     """Score two selected carriers at one antenna, normalised by the opposing tone."""
-    def single(value: float) -> float:
-        return struct.unpack("<f", struct.pack("<f", value))[0]
-
     zero_threshold, one_threshold = thresholds
     difference = signed_32(one_power // (2 * one_threshold) - zero_power // (2 * zero_threshold))
     other_power, other_threshold = ((zero_power, zero_threshold) if difference > 0
                                     else (one_power, one_threshold))
     if scale == 0:
         return 0
-    denominator = single(single(other_power) / single(other_threshold * scale))
+    denominator = _single(_single(other_power) / _single(other_threshold * scale))
     if denominator == 0.0:
         if difference == 0:
             return 0
         return 2**31 - 1 if difference > 0 else -(2**31)
-    quotient = single(single(difference) / denominator)
+    quotient = _single(_single(difference) / denominator)
     return int(min(2**31 - 1, max(-(2**31), quotient)))
 
 

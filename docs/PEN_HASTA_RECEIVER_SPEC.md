@@ -306,6 +306,15 @@ the neighbourhood extends past the row. Windows may access adjacent fields at
 that boundary. The selected-carrier tests supply the mode, rows, and calibration
 values. Reproducing the upstream decisions that produce them remains open.
 
+The FSK reference selector compares the two prepared carrier measurements in
+each permitted bank. A carrier must exceed its power floor. The selector ranks
+the remaining candidates by `power / (divisor + 1)` in single precision and
+keeps the first candidate on a tie. The winner’s peak antenna becomes the
+reference. The base divisor for each carrier in that bank is
+`floor((2 × amplitude² mod 2³²) / 9)`. The comparison matched 2,048 cases,
+including ties, disabled banks and missing carriers. It supplies the prepared
+measurements and leaves the optional divisor adjustment inactive.
+
 Digital downlink bits arrive across two consecutive 8-bit windows (`WindowType 6` and `WindowType 7`), each carrying two 4-bit nibbles stored in reversed bit order:
 
 - `WindowType 6` (sets mask bit `0x1`):

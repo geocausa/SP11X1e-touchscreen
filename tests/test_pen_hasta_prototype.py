@@ -278,6 +278,18 @@ class PenHastaPrototypeTests(unittest.TestCase):
         self.assertEqual(hp.normalised_carrier_strength(0, 300, (5, 5), 10), 2**31 - 1)
         self.assertEqual(hp.normalised_carrier_strength(0, 0, (5, 5), 10), 0)
 
+    def test_fsk_reference_requires_a_strict_power_floor_and_keeps_the_first_tie(self) -> None:
+        powers = ((200, 500), (500, 500))
+        amplitudes = ((30, 30), (30, 30))
+        peaks = ((10, 11), (20, 21))
+        floors = ((200, 100), (100, 100))
+        self.assertEqual(hp.select_fsk_reference(powers, amplitudes, peaks, floors),
+                         hp.FskReference(0, 1, 11, (200, 200)))
+        self.assertEqual(hp.select_fsk_reference(powers, amplitudes, peaks, floors,
+                                                 allowed_banks=(False, True)),
+                         hp.FskReference(1, 0, 20, (200, 200)))
+        self.assertIsNone(hp.select_fsk_reference(powers, amplitudes, peaks, powers))
+
     def test_dft_peak_preserves_first_tie_and_uses_signed_components(self) -> None:
         self.assertEqual(hp.find_dft_peak([-30, 3, 4], [40, -4, 3], 1, 3), (1, 25))
         self.assertEqual(hp.find_dft_peak([-32768], [-32768], 0, 1), (0, 2**31))
