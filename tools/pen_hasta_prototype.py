@@ -643,6 +643,50 @@ def fsk_symbol_strength(
     return signed_32(strength)
 
 
+def decode_pressure_fsk(
+    banks: tuple[Sequence[FskTone], Sequence[FskTone]],
+    reference_peaks: tuple[tuple[int, int], tuple[int, int]],
+    carriers: Sequence[tuple[int | None, int | None]],
+    reference_powers: Sequence[int],
+    reference_amplitudes: Sequence[int],
+    reference_thresholds: Sequence[int],
+    *,
+    gain: int,
+    lone_power_scale: int,
+) -> tuple[list[int], list[int]] | None:
+    """Decode an OLED role-5 window in FSK mode with explicit thresholds and both banks usable."""
+    if (any(len(bank) != 16 for bank in banks) or len(carriers) != 6
+            or len(reference_powers) != 32 or len(reference_amplitudes) != 32
+            or len(reference_thresholds) != 8):
+        raise ValueError("invalid OLED pressure window dimensions")
+    if any(row is not None and not 0 <= row < 16 for pair in carriers for row in pair):
+        raise ValueError("pressure carrier row is outside the DFT bank")
+    first, second = carriers[0]
+    if first is None or second is None or any(value in (0, 0xFFFF) for value in reference_thresholds[:4]):
+        return None
+
+    floors = tuple(tuple(2 * gain * value for value in reference_thresholds[start:start + 2])
+                   for start in (0, 2))
+    powers = tuple((reference_powers[start + first], reference_powers[start + second]) for start in (0, 16))
+    amplitudes = tuple((reference_amplitudes[start + first], reference_amplitudes[start + second])
+                       for start in (0, 16))
+    reference = select_fsk_reference(powers, amplitudes, reference_peaks, floors)
+    if reference is None:
+        return None
+
+    bank = banks[reference.bank]
+    strengths = [
+        fsk_symbol_strength(
+            bank[zero] if zero is not None else None,
+            bank[one] if one is not None else None,
+            reference.antenna, origin_tone=reference.carrier, divisors=reference.divisors,
+            power_minima=floors[reference.bank], lone_power_scale=lone_power_scale,
+        )
+        for zero, one in carriers
+    ]
+    return [int(strength > 0) for strength in strengths], strengths
+
+
 def coherent_carrier_strength(
     zero_tone: FskTone, one_tone: FskTone, center: int, *,
     thresholds: tuple[int, int], radius: int, reference_tone: Literal[0, 1],

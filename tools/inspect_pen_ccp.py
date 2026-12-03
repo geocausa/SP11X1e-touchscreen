@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
-"""Inventory SP11 vendor CCP records; this does not decode pen input.
+"""Inspect SP11 CCP records and replay the verified OLED pressure FSK path.
 
 Independent protocol inspection from the local SP11 research notes. No OEM
 implementation or vendor coefficients are included. Inputs stay local.
@@ -20,7 +20,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.analyze_spb_etw_csv import iter_buffers
-from tools.pen_hasta_prototype import SlotAllocator, parse_ccp_magnitude_section
+from tools.pen_hasta_prototype import FskTone, SlotAllocator, decode_pressure_fsk, parse_ccp_magnitude_section
 
 HEAT_REPORT_IDS = frozenset((0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x12, 0x1A, 0x1C))
 MAX_BYTES = 8192
@@ -49,6 +49,31 @@ class Record:
     size: int
     name: str
     fields: dict[str, object]
+
+
+@dataclass(frozen=True)
+class PressureFskTuning:
+    carriers: tuple[tuple[int | None, int | None], ...]
+    gain: int
+    lone_power_scale: int
+
+    @classmethod
+    def from_json(cls, data: object) -> PressureFskTuning:
+        if not isinstance(data, dict) or data.get("project_id") != 0x0C83:
+            raise ValueError("expected pressure tuning for OLED project 0x0C83")
+        try:
+            carriers = tuple(tuple(pair) for pair in data["carrier_pairs_by_role"]["5"])
+            settings = data["settings"]
+            gain = settings["fsk_power_gain"]
+            scale = settings["single_carrier_floor_scale"]
+        except (KeyError, TypeError) as exc:
+            raise ValueError("incomplete OLED pressure tuning") from exc
+        if (len(carriers) != 6 or any(len(pair) != 2 for pair in carriers)
+                or any(row is not None and (type(row) is not int or not 0 <= row < 16)
+                       for pair in carriers for row in pair)
+                or any(type(value) is not int or not 0 <= value <= 255 for value in (gain, scale))):
+            raise ValueError("invalid OLED pressure tuning")
+        return cls(carriers, gain, scale)
 
 
 def dft_fields(payload: bytes, *, include_bins: bool = False) -> dict[str, object]:
@@ -234,7 +259,61 @@ def route_windows(report: dict, slots: SlotAllocator) -> list[dict]:
     return windows
 
 
-def replay_windows(buffers: Iterable[tuple[int, str, bytes]]) -> Iterator[dict]:
+def decode_pressure_records(
+    records: list[dict], window: dict, tuning: PressureFskTuning,
+) -> tuple[list[int], list[int]] | None:
+    """Decode a complete, unambiguous pressure window within one CCP section."""
+    if window["window_type"] != 11 or window["frequency_bins"] != MAX_DFT_BINS:
+        return None
+    if any(record["kind"] == 0x63 for record in records):
+        return None
+    frame_fields = {}
+    for kinds in ({0x58, 0x80}, {0x59}, {0x5E}, {0x81}):
+        matching = [record for record in records if record["kind"] in kinds]
+        if len(matching) != 1:
+            return None
+        record = matching[0]
+        if record["kind"] == 0x5E:
+            if record["size"] != 28:
+                return None
+        elif not record["fields"]:
+            return None
+        frame_fields.update(record["fields"])
+    for kind in (0x5A, 0x5C, 0x5F, 0x62):
+        matching = [record["fields"] for record in records
+                    if record["kind"] == kind and record["fields"].get("window") == window["window"]
+                    and record["fields"].get("window_type") == 11]
+        if len(matching) != 1 or (kind == 0x62 and matching[0]["chip"] >= 9):
+            return None
+        if kind == 0x5A:
+            frame_fields.update(matching[0])
+
+    if frame_fields["digital_receiver_mode"] != 3:
+        return None
+    carrier_rows = {row for pair in tuning.carriers for row in pair if row is not None}
+    required = sum(1 << row for row in carrier_rows)
+    if any(frame_fields[f"bank{bank}_frequency_mask"] & required != required for bank in range(2)):
+        return None
+    first, second = tuning.carriers[0]
+    if first is None or second is None:
+        return None
+    bank0, bank1 = window["bank0_bins"], window["bank1_bins"]
+    banks = tuple([FskTone(row["antenna_indices"][0], row["real"], row["imaginary"]) for row in bank]
+                  for bank in (bank0, bank1))
+    peaks = tuple((bank[first]["antenna_indices"][2], bank[second]["antenna_indices"][2])
+                  for bank in (bank0, bank1))
+    centers = [bank[row].power_at(4) for bank in banks for row in (first, second)]
+    # Stay within the verified branch with aligned peaks and two usable carriers.
+    if any(first_peak != second_peak for first_peak, second_peak in peaks) or 4 * min(centers) < max(centers):
+        return None
+    return decode_pressure_fsk(banks, peaks, tuning.carriers, frame_fields["reference_powers"],
+                               frame_fields["reference_amplitudes"], frame_fields["reference_thresholds"],
+                               gain=tuning.gain, lone_power_scale=tuning.lone_power_scale)
+
+
+def replay_windows(
+    buffers: Iterable[tuple[int, str, bytes]], *, pressure_tuning: PressureFskTuning | None = None,
+) -> Iterator[dict]:
     """Return DFT windows and pen receiver metadata with their capture locations."""
     slots = SlotAllocator()
     for line, body in iter_spb_heat(buffers):
@@ -249,6 +328,14 @@ def replay_windows(buffers: Iterable[tuple[int, str, bytes]]) -> Iterator[dict]:
             yield dict(line=line, error=str(exc))
             continue
         windows = route_windows(report, slots)
+        if pressure_tuning is not None:
+            sections = {section["offset"]: section["records"] for section in report["sections"]
+                        if "records" in section}
+            for window in windows:
+                decoded = decode_pressure_records(sections[window["section_offset"]], window, pressure_tuning)
+                if decoded is not None:
+                    bits, strengths = decoded
+                    window["pressure_fsk"] = dict(bits=bits, strengths=strengths)
         records = [(section["offset"], record) for section in report["sections"]
                    for record in section.get("records", [])]
         jnr = [dict(kind=record["kind"], section_offset=offset, record_offset=record["offset"],
@@ -328,11 +415,18 @@ def main() -> int:
     parser.add_argument("input", type=Path, help="local binary or WPA SPB export")
     parser.add_argument("--format", choices=("report", "vendor", "spb-csv", "spb-windows"),
                         default="report")
+    parser.add_argument("--pressure-tuning", type=Path,
+                        help="add decoded pressure FSK signals to spb-windows using local OLED tuning JSON")
     args = parser.parse_args()
+    if args.pressure_tuning is not None and args.format != "spb-windows":
+        parser.error("--pressure-tuning requires --format spb-windows")
     try:
         if args.format == "spb-windows":
+            tuning = None
+            if args.pressure_tuning is not None:
+                tuning = PressureFskTuning.from_json(json.loads(args.pressure_tuning.read_text()))
             pen_data_found = errors_found = False
-            for entry in replay_windows(iter_buffers(args.input)):
+            for entry in replay_windows(iter_buffers(args.input), pressure_tuning=tuning):
                 pen_data_found |= "windows" in entry
                 errors_found |= "error" in entry
                 print(json.dumps(entry))

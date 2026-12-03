@@ -8,7 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from tools.inspect_pen_ccp import HEAT_REPORT_IDS, inspect_report, parse_vendor, replay_windows
+from tools.inspect_pen_ccp import HEAT_REPORT_IDS, PressureFskTuning, inspect_report, parse_vendor, replay_windows
 from tools.read_pen_tuning import carrier_pairs
 
 
@@ -211,6 +211,49 @@ class PenCcpTests(unittest.TestCase):
         entry = json.loads(run.stdout)
         self.assertEqual(entry["line"], 2)
         self.assertEqual([window["slot"] for window in entry["windows"]], [2, 5])
+
+    def test_pressure_replay_decodes_complete_same_section_frames(self):
+        rows = [[0, 1], [2, 3], [4, 5], [None, 6], [None, 7], [None, 8]]
+        config = {
+            "project_id": 0x0C83, "carrier_pairs_by_role": {"5": rows},
+            "settings": {"fsk_power_gain": 10, "single_carrier_floor_scale": 10},
+        }
+        tuning = PressureFskTuning.from_json(config)
+        samples = (85, 130, 130, 85, 85, 130, 80, 1, 80) + (0,) * 7
+        dft_banks = b"".join(struct.pack("<II18h4b", 0, value ** 2, *([value] * 9),
+                                         *([0] * 9), 20, 28, 24, 0) for value in samples)
+        dft = record(0x5C, struct.pack("<IBBHBB2x", 1, 16, 12, 0, 0, 11) + dft_banks * 2)
+        power = tuple(value ** 2 for value in samples) * 2
+        vendor = (
+            record(0x80, struct.pack("<52xII38xBx", 0xFFFF, 0xFFFF, 3))
+            + record(0x59, struct.pack("<32H", *([30] * 32)))
+            + record(0x5A, struct.pack("<32I16xBBBx", *power, 0, 11, 12))
+            + record(0x5E, bytes(28))
+            + record(0x5F, struct.pack("<4xBB10x", 12, 11))
+            + record(0x62, struct.pack("<12xBBBx", 0, 12, 11))
+            + dft
+        )
+        thresholds = record(0x81, struct.pack("<8H", *([1] * 8)))
+        rows_to_replay = [(1, "rx", spb_body(thresholds)), (2, "rx", spb_body(vendor)),
+                          (3, "rx", spb_body(vendor + thresholds))]
+        events = list(replay_windows(rows_to_replay, pressure_tuning=tuning))
+        self.assertNotIn("pressure_fsk", events[1]["windows"][0])
+        self.assertEqual(events[2]["windows"][0]["pressure_fsk"]["bits"], [1, 0, 1, 1, 0, 1])
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "capture.csv"
+            path.write_text("IoSpbPayloadTdStart,FromDevice\nIoSpbPayloadTdBuffer,0x" + spb_body(
+                vendor + thresholds,
+            ).hex())
+            tuning_path = Path(temp) / "pen-tuning.json"
+            tuning_path.write_text(json.dumps(config))
+            tool = Path(__file__).resolve().parents[1] / "tools/inspect_pen_ccp.py"
+            run = subprocess.run(
+                [sys.executable, str(tool), "--format", "spb-windows", "--pressure-tuning",
+                 str(tuning_path), str(path)],
+                capture_output=True, text=True, check=True,
+            )
+        self.assertEqual(json.loads(run.stdout)["windows"][0]["pressure_fsk"],
+                         events[2]["windows"][0]["pressure_fsk"])
 
     def test_dft_limit_matches_two_nonoverlapping_windows(self):
         header = struct.pack("<IBBHBBxx", 0, 17, 9, 0, 0, 11)

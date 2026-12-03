@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 from pathlib import Path
 import random
 import struct
@@ -14,12 +15,14 @@ if __package__ in (None, ""):
 
 from tools.check_pen_fsk_oracle import PressureSignal, WindowsFskOracle, check_fsk_pressure
 from tools.check_pen_pressure_oracle import SCRATCH, STOP, WindowsPenOracle, compare
-from tools.inspect_pen_ccp import DFT_BIN, JNR_RECORDS, MAX_DFT_BINS, dft_fields, parse_vendor
+from tools.inspect_pen_ccp import (
+    DFT_BIN, JNR_RECORDS, MAX_DFT_BINS, PressureFskTuning, decode_pressure_records, dft_fields, parse_vendor,
+)
 from tools.pen_hasta_prototype import (
     SlotAllocator, combine_hybrid_pressure_10bit, estimate_pressure_bank,
     scale_pressure_internal, select_pressure_refinement,
 )
-from tools.read_pen_tuning import read_pen_tuning
+from tools.read_pen_tuning import TUNING_FIELDS, carrier_pairs, read_pen_tuning
 
 ROUTE = 0x67080
 READ_DFT = 0x6A460
@@ -157,13 +160,13 @@ def decode_frame_pressure_symbols(oracle: WindowsPenOracle, signal: PressureSign
 
 
 def make_pressure_payload(powers: list[list[int]], signal: PressureSignal | None, window_id: int) -> bytes:
-    count = 6 if signal is None else len(signal.tones)
+    count = 6 if signal is None else MAX_DFT_BINS
     header = struct.pack("<IBBHBB2x", 1, count, window_id, 0, 0, 11)
     if signal is None:
         return header + b"".join(struct.pack("<4xI40x", power) for bank in powers for power in bank)
     rows = []
-    for bank in powers:
-        for index, tone in enumerate(signal.tones):
+    for bank, tones in zip(powers, signal.banks):
+        for index, tone in enumerate(tones):
             power = bank[index] if index < len(bank) else tone.power_at(4)
             rows.append(DFT_BIN.pack(
                 0, power, *tone.real, *tone.imaginary,
@@ -174,7 +177,7 @@ def make_pressure_payload(powers: list[list[int]], signal: PressureSignal | None
 
 def assemble_pressure_frame(
     oracle: WindowsPenOracle, dft_payload: bytes, signal: PressureSignal | None, case: int,
-) -> None:
+) -> list[dict]:
     cpu = oracle.cpu
     for slot in range(7):
         cpu.mem_write(REPLAY_STATE + SLOT_BASE + slot * SLOT_STRIDE, bytes(4))
@@ -184,9 +187,9 @@ def assemble_pressure_frame(
         amplitudes = [2**16 - 1 - case * 32 - row for row in range(32)]
         thresholds = [case * 8 + index for index in range(8)]
     else:
-        powers = [tone.power_at(4) for tone in signal.tones] * 2
-        amplitudes = [30] * 32
-        thresholds = [1] * 8
+        powers = signal.powers
+        amplitudes = signal.amplitudes
+        thresholds = signal.thresholds
     selection_payload = struct.pack("<32I16xBBBx", *powers, 0, 11, case)
     records = (
         (0x5A, READ_WINDOW_SELECTION, selection_payload),
@@ -198,12 +201,15 @@ def assemble_pressure_frame(
         (0x81, READ_THRESHOLDS, struct.pack("<8H", *thresholds)),
     )
     reference = {}
+    wire_records = []
     for kind, rva, payload in records:
         packet = struct.pack("<BBH", kind, 0, len(payload)) + payload
+        wire_record = parse_vendor(packet)[0]
+        wire_records.append(asdict(wire_record))
         if kind == 0x5F:
-            metadata = parse_vendor(packet)[0].fields
+            metadata = wire_record.fields
         if kind in (0x59, 0x5A, 0x81):
-            reference.update(parse_vendor(packet)[0].fields)
+            reference.update(wire_record.fields)
         cpu.mem_write(WIRE, packet)
         oracle.call(rva, REPLAY_STATE, WIRE)
     slot = REPLAY_STATE + SLOT_BASE + 5 * SLOT_STRIDE
@@ -221,6 +227,7 @@ def assemble_pressure_frame(
                                  ("reference_thresholds", 0x1300, "<8H")):
         actual = struct.unpack(layout, cpu.mem_read(FRAME_INPUT + offset, struct.calcsize(layout)))
         compare(name, actual, reference[name], (case,))
+    return wire_records
 
 
 def check_pressure_masks(
@@ -278,6 +285,10 @@ def check_pressure_masks(
                   struct.pack("<4Q", METADATA_CALLBACKS + 8, return_stub, return_stub, return_stub))
     cpu.mem_write(REPLAY_STATE + 0x666E, struct.pack("<Q", METADATA_CALLBACKS))
     cpu.mem_write(oracle.base + 0x7F6480, struct.pack("<Q", return_stub))
+    pressure_tuning = PressureFskTuning(
+        carrier_pairs(tuning, 5), tuning[TUNING_FIELDS["fsk_power_gain"]],
+        tuning[TUNING_FIELDS["single_carrier_floor_scale"]],
+    )
     count = 0
     for kind, rva in READ_JNR.items():
         size = 96 if kind == 0x58 else 100
@@ -291,7 +302,8 @@ def check_pressure_masks(
                 struct.pack_into(layout, payload, mask_offset, 0xFFFF, 0xFFFF)
                 payload[mode_offset] = 3
             packet = struct.pack("<BBH", kind, 0, len(payload)) + payload
-            fields = parse_vendor(packet)[0].fields
+            jnr = parse_vendor(packet)[0]
+            fields = jnr.fields
             expected = fields["bank0_frequency_mask"], fields["bank1_frequency_mask"]
             cpu.mem_write(REPLAY_STATE + 0x512, bytes(4))
             cpu.mem_write(WIRE, packet)
@@ -306,7 +318,7 @@ def check_pressure_masks(
 
             powers = [[rng.randrange(2**32) for _ in range(6)] for _ in range(2)]
             dft_payload = make_pressure_payload(powers, signal, count)
-            assemble_pressure_frame(oracle, dft_payload, signal, count)
+            wire_records = assemble_pressure_frame(oracle, dft_payload, signal, count)
             cpu.mem_write(PRESSURE_INPUT + 656, struct.pack("<Q", FRAME_INPUT + 0x54C))
             cpu.mem_write(PRESSURE_INPUT + 772, b"\x01")
             cpu.mem_write(PRESSURE_STATE, bytes(96))
@@ -339,7 +351,10 @@ def check_pressure_masks(
             window_present = bool((count // 21) % 2)
             if signal is not None:
                 decode_frame_pressure_symbols(oracle, signal)
-                bits, correlations = signal.bits, signal.strengths
+                decoded = decode_pressure_records([asdict(jnr), *wire_records],
+                                                  dft_fields(dft_payload, include_bins=True), pressure_tuning)
+                compare("packet-backed pressure FSK", decoded, (signal.bits, signal.strengths), (kind, count))
+                bits, correlations = decoded
             else:
                 correlations = (
                     [8, -8, 8, -8, 8, -8],

@@ -137,6 +137,25 @@ record location and the full mask width. Record timing still needs
 confirmation against a live pen recording before a replay can assign masks
 across different reports.
 
+For offline pressure FSK decoding, extract the OLED project settings once and
+pass the local JSON to the capture tool.
+
+```sh
+python3 tools/read_pen_tuning.py /private/TouchPenProcessor0C83.dll > /private/pen-tuning.json
+python3 tools/inspect_pen_ccp.py --format spb-windows --pressure-tuning /private/pen-tuning.json /private/capture.csv
+```
+
+The Python decoder writes `pressure_fsk` with six bits and their signed
+strengths on a complete type-11 window. It currently requires one unambiguous
+CCP section, explicit thresholds, and the verified FSK branch with both banks
+available. The capture tool uses the JSON during replay. The DLL is needed
+once to extract the carrier map for this OLED project.
+
+The original processor and Python agreed on all 64 six-bit patterns with
+different carrier strengths and patterns across the two banks. The checks
+varied the reference amplitudes and thresholds, and repeated the comparison on
+128 synthetic wire frames assembled through the registered record handlers.
+
 ---
 
 ## 3. Position Receiver: 1D Antenna Centroid Estimators

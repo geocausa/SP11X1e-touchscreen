@@ -19,7 +19,7 @@ from tools.check_pen_pressure_oracle import (
 from tools.check_pen_signal_oracle import WindowsSignalOracle, bits
 from tools.pen_hasta_prototype import (
     FskReference, FskTone, classify_downlink_word, coherent_carrier_strength, count_weak_downlink_bits,
-    deinterleave_downlink_windows, encode_hamming16_11_odd, fsk_symbol_strength,
+    decode_pressure_fsk, deinterleave_downlink_windows, encode_hamming16_11_odd, fsk_symbol_strength,
     normalised_carrier_strength, select_fsk_reference,
 )
 from tools.read_pen_tuning import ROLE_TABLES, TUNING_FIELDS, carrier_pairs, read_pen_tuning
@@ -93,26 +93,36 @@ class WindowsFskOracle(WindowsPenOracle):
         finally:
             self.cache_only = False
 
-    def fsk_window(self, rows: list[FskTone], tuning: bytes, *, role: int = 4) -> tuple[list[int], list[int]]:
-        self.load_banks((rows, rows))
+    def fsk_window(
+        self, banks: tuple[list[FskTone], list[FskTone]], tuning: bytes, *, pressure: PressureSignal | None = None,
+    ) -> tuple[list[int], list[int]]:
+        # The descriptor holds the second wire bank first.
+        self.load_banks((banks[1], banks[0]))
         self.cpu.mem_write(CONFIG, tuning)
         self.cpu.mem_write(FRAME, bytes(96))
         self.call(0x262C0, STATE, FRAME, CONFIG, 0, 0)
         self.cpu.mem_write(STATE + 1448, struct.pack("<I", 3))
 
+        role = 5 if pressure is not None else 4
         count = len(carrier_pairs(tuning, role))
         self.cpu.mem_write(DESCRIPTOR + 64, bytes((count, role)))
         for offset, pointer in ((24, TONE_POWERS), (40, ANTENNA_MASK), (48, ANTENNA_MASK),
                                 (56, TONE_AMPLITUDES), (80, ANTENNA_MASK), (96, TABLE)):
             self.cpu.mem_write(DESCRIPTOR + offset, struct.pack("<Q", pointer))
-        self.cpu.mem_write(TABLE, struct.pack("<8H", *(1,) * 8))
         self.cpu.mem_write(ANTENNA_MASK, bytes(128))
-        if role == 5:
+        if pressure is not None:
             # Supply the prepared JNR carrier masks and the FSK receiver mode.
             self.cpu.mem_write(ANTENNA_MASK + 52, struct.pack("<IIB", 0xFFFF, 0xFFFF, 3))
-        self.cpu.mem_write(TONE_AMPLITUDES, struct.pack("<32H", *(30,) * 32))
-        powers = [row.power_at(4) for row in rows]
-        self.cpu.mem_write(TONE_POWERS, struct.pack("<32I", *(powers * 2)))
+            thresholds = pressure.thresholds
+            amplitudes = pressure.amplitudes
+            powers = pressure.powers
+        else:
+            thresholds = [1] * 8
+            amplitudes = [30] * 32
+            powers = [row.power_at(4) for bank in banks for row in bank]
+        self.cpu.mem_write(TABLE, struct.pack("<8H", *thresholds))
+        self.cpu.mem_write(TONE_AMPLITUDES, struct.pack("<32H", *amplitudes))
+        self.cpu.mem_write(TONE_POWERS, struct.pack("<32I", *powers))
 
         self.call(0x26910, STATE, SYMBOL, DESCRIPTOR, instruction_limit=50000)
         compare("digital symbols returned", bytes(self.cpu.mem_read(SYMBOL + 40, 9)),
@@ -269,7 +279,7 @@ def check_fsk_button(oracle: WindowsFskOracle, dispatcher: WindowsSignalOracle, 
                 amplitudes = (lower, higher) if word[index] else (higher, lower)
                 for row, amplitude in zip(pair, amplitudes):
                     rows[row] = FskTone(20, (amplitude,) * 9, (0,) * 9)
-            native_bits, native_strengths = oracle.fsk_window(rows, tuning)
+            native_bits, native_strengths = oracle.fsk_window((rows, rows), tuning)
             candidate_bits, candidate_strengths = [], []
             reference = None
             for symbol, (pair, index) in enumerate(zip(pairs, half)):
@@ -303,7 +313,10 @@ def check_fsk_button(oracle: WindowsFskOracle, dispatcher: WindowsSignalOracle, 
 
 @dataclass(frozen=True)
 class PressureSignal:
-    tones: list[FskTone]
+    banks: tuple[list[FskTone], list[FskTone]]
+    powers: list[int]
+    amplitudes: list[int]
+    thresholds: list[int]
     bits: list[int]
     strengths: list[int]
 
@@ -315,36 +328,43 @@ def check_fsk_pressure(oracle: WindowsFskOracle, tuning: bytes) -> list[Pressure
         raise ValueError("expected three paired carriers at the start of the six-symbol pressure window")
     if any(zero is not None or one is None for zero, one in pairs[3:]):
         raise ValueError("expected three single carriers at the end of the pressure window")
-    minima = (2 * tuning[TUNING_FIELDS["fsk_power_gain"]],) * 2
+    gain = tuning[TUNING_FIELDS["fsk_power_gain"]]
     floor_scale = tuning[TUNING_FIELDS["single_carrier_floor_scale"]]
     rng = random.Random(0x0C83)
     signals = []
     for payload in range(64):
-        rows = [FskTone(20, (0,) * 9, (0,) * 9)] * 16
         pattern = list(bits(payload, 6))
-        for (zero, one), bit in zip(pairs, pattern):
-            if zero is None:
-                amplitude = 90 if bit else 1
-                rows[one] = FskTone(20, (amplitude,) * 9, (0,) * 9)
-            else:
-                lower, higher = rng.randrange(85, 100), rng.randrange(120, 140)
-                amplitudes = (lower, higher) if bit else (higher, lower)
-                for carrier, amplitude in zip((zero, one), amplitudes):
-                    rows[carrier] = FskTone(20, (amplitude,) * 9, (0,) * 9)
-        first_pair_power = tuple(rows[carrier].power_at(4) for carrier in pairs[0])
-        reference = select_fsk_reference((first_pair_power,) * 2, ((30, 30),) * 2,
-                                         ((24, 24),) * 2, (minima,) * 2)
-        if reference is None:
+        active_bank = payload % 2
+        starts = 16 + payload % 5, 30 - payload % 7
+        banks = ([FskTone(starts[0], (0,) * 9, (0,) * 9)] * 16,
+                 [FskTone(starts[1], (0,) * 9, (0,) * 9)] * 16)
+        for bank, rows in enumerate(banks):
+            for (zero, one), bit in zip(pairs, pattern):
+                if bank != active_bank:
+                    bit ^= 1
+                if zero is None:
+                    amplitude = 90 if bit else 1
+                    rows[one] = FskTone(starts[bank], (amplitude,) * 9, (0,) * 9)
+                else:
+                    lower, higher = rng.randrange(85, 95), rng.randrange(135, 145)
+                    amplitudes = (lower, higher) if bit else (higher, lower)
+                    for carrier, amplitude in zip((zero, one), amplitudes):
+                        rows[carrier] = FskTone(starts[bank], (amplitude,) * 9, (0,) * 9)
+        powers = [tone.power_at(4) // (1 if bank == active_bank else 8)
+                  for bank, rows in enumerate(banks) for tone in rows]
+        amplitudes = [rng.randrange(25, 36) for _ in range(32)]
+        thresholds = [rng.randrange(1, 5) for _ in range(8)]
+        peaks = (starts[0] + 4,) * 2, (starts[1] + 4,) * 2
+        decoded = decode_pressure_fsk(banks, peaks, pairs, powers, amplitudes, thresholds,
+                                      gain=gain, lone_power_scale=floor_scale)
+        if decoded is None:
             raise ValueError("the synthetic pressure window did not produce a reference signal")
-        strengths = [
-            fsk_symbol_strength(rows[zero] if zero is not None else None, rows[one], reference.antenna,
-                                origin_tone=reference.carrier, divisors=reference.divisors,
-                                power_minima=minima, lone_power_scale=floor_scale)
-            for zero, one in pairs
-        ]
-        native = oracle.fsk_window(rows, tuning, role=5)
-        compare("pressure FSK window", native, (pattern, strengths), (payload,))
-        signals.append(PressureSignal(rows, pattern, strengths))
+        decoded_bits, strengths = decoded
+        compare("synthetic pressure pattern", decoded_bits, pattern, (payload,))
+        signal = PressureSignal(banks, powers, amplitudes, thresholds, pattern, strengths)
+        native = oracle.fsk_window(banks, tuning, pressure=signal)
+        compare("pressure FSK window", native, decoded, (payload,))
+        signals.append(signal)
     print("Pressure FSK: all 64 six-bit patterns matched")
     return signals
 
