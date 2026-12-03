@@ -12,12 +12,14 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from tools.check_pen_fsk_oracle import WindowsFskOracle, check_fsk_pressure
 from tools.check_pen_pressure_oracle import SCRATCH, STOP, WindowsPenOracle, compare
 from tools.inspect_pen_ccp import DFT_BIN, MAX_DFT_BINS, dft_fields, parse_vendor
 from tools.pen_hasta_prototype import (
     SlotAllocator, combine_hybrid_pressure_10bit, estimate_pressure_bank,
     scale_pressure_internal, select_pressure_refinement,
 )
+from tools.read_pen_tuning import read_pen_tuning
 
 ROUTE = 0x67080
 READ_DFT = 0x6A460
@@ -78,7 +80,9 @@ def verify_slot(oracle: WindowsPenOracle, payload: bytes, expected_slot: int) ->
             raise ValueError(f"DFT bank {bank} mismatch in slot {expected_slot}")
 
 
-def check_pressure_masks(oracle: WindowsPenOracle, rng: random.Random) -> None:
+def check_pressure_masks(
+    oracle: WindowsPenOracle, rng: random.Random, pressure_signals: list[tuple[list[int], list[int]]],
+) -> None:
     """Check JNR extraction, coarse pressure, and refinement routing from raw DFT."""
     from unicorn import UC_HOOK_CODE
 
@@ -181,13 +185,17 @@ def check_pressure_masks(oracle: WindowsPenOracle, rng: random.Random) -> None:
             frame_kind = (0, 1, 2, 3, 4, 5, 255)[count % 7]
             mode = (count // 7) % 3
             window_present = bool((count // 21) % 2)
-            correlations = (
-                [8, -8, 8, -8, 8, -8],
-                [8, -8, 4, -8, 8, -8],
-                [0, 4, -4, 0, 4, -4],
-                [rng.randrange(-8, 9) for _ in range(6)],
-            )[count % 4]
-            bits = [rng.randrange(2) for _ in range(6)]
+            signal_index = count // 2
+            if count % 2:
+                bits, correlations = pressure_signals[signal_index % len(pressure_signals)]
+            else:
+                correlations = (
+                    [8, -8, 8, -8, 8, -8],
+                    [8, -8, 4, -8, 8, -8],
+                    [0, 4, -4, 0, 4, -4],
+                    [rng.randrange(-8, 9) for _ in range(6)],
+                )[signal_index % 4]
+                bits = [rng.randrange(2) for _ in range(6)]
             cpu.mem_write(PRESSURE_SIGNAL, struct.pack("<6i8x6B14x", *correlations, *bits))
             cpu.mem_write(PEN_STATE + 91, bytes((frame_kind,)))
             cpu.mem_write(PEN_STATE + 104, bytes((mode,)))
@@ -209,7 +217,7 @@ def check_pressure_masks(oracle: WindowsPenOracle, rng: random.Random) -> None:
             compare("final pressure", actual, scale_pressure_internal(refined), (kind, count, mode))
             count += 1
     print(f"Pressure and refinement routing: {count} synthetic JNR and DFT pairs matched in both modes")
-    print(f"Final pressure: {count} raw packet pairs matched with prepared digital correlations")
+    print(f"Final pressure: {count} raw packet pairs matched, {count // 2} with decoded FSK symbols")
 
 
 def main() -> int:
@@ -242,7 +250,8 @@ def main() -> int:
                 verify_slot(oracle, payload, slots.slot_for(kind, window))
                 packet_count += 1
         print(f"DFT header and bank extraction: {packet_count} packets matched")
-        check_pressure_masks(oracle, rng)
+        pressure_signals = check_fsk_pressure(WindowsFskOracle(args.dll), read_pen_tuning(args.dll))
+        check_pressure_masks(oracle, rng, pressure_signals)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0

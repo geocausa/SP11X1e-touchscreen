@@ -92,28 +92,32 @@ class WindowsFskOracle(WindowsPenOracle):
         finally:
             self.cache_only = False
 
-    def fsk_window(self, rows: list[FskTone], tuning: bytes) -> tuple[list[int], list[int]]:
+    def fsk_window(self, rows: list[FskTone], tuning: bytes, *, role: int = 4) -> tuple[list[int], list[int]]:
         self.load_banks((rows, rows))
         self.cpu.mem_write(CONFIG, tuning)
         self.cpu.mem_write(FRAME, bytes(96))
         self.call(0x262C0, STATE, FRAME, CONFIG, 0, 0)
         self.cpu.mem_write(STATE + 1448, struct.pack("<I", 3))
 
-        self.cpu.mem_write(DESCRIPTOR + 64, b"\x08")
+        count = len(carrier_pairs(tuning, role))
+        self.cpu.mem_write(DESCRIPTOR + 64, bytes((count, role)))
         for offset, pointer in ((24, TONE_POWERS), (40, ANTENNA_MASK), (48, ANTENNA_MASK),
                                 (56, TONE_AMPLITUDES), (80, ANTENNA_MASK), (96, TABLE)):
             self.cpu.mem_write(DESCRIPTOR + offset, struct.pack("<Q", pointer))
         self.cpu.mem_write(TABLE, struct.pack("<8H", *(1,) * 8))
         self.cpu.mem_write(ANTENNA_MASK, bytes(128))
+        if role == 5:
+            # Supply the prepared JNR carrier masks and the FSK receiver mode.
+            self.cpu.mem_write(ANTENNA_MASK + 52, struct.pack("<IIB", 0xFFFF, 0xFFFF, 3))
         self.cpu.mem_write(TONE_AMPLITUDES, struct.pack("<32H", *(30,) * 32))
         powers = [row.power_at(4) for row in rows]
         self.cpu.mem_write(TONE_POWERS, struct.pack("<32I", *(powers * 2)))
 
         self.call(0x26910, STATE, SYMBOL, DESCRIPTOR, instruction_limit=50000)
         compare("digital symbols returned", bytes(self.cpu.mem_read(SYMBOL + 40, 9)),
-                struct.pack("<B3xIB", 8, 3, 1), ())
-        strengths = list(struct.unpack("<8i", self.cpu.mem_read(SYMBOL, 32)))
-        return list(self.cpu.mem_read(SYMBOL + 32, 8)), strengths
+                struct.pack("<B3xIB", count, 3, 1), (role,))
+        strengths = list(struct.unpack(f"<{count}i", self.cpu.mem_read(SYMBOL, count * 4)))
+        return list(self.cpu.mem_read(SYMBOL + 32, count)), strengths
 
     def cached_row(self, bank: int, row: int) -> tuple[int, ...]:
         start = STATE + (0x124 if bank == 1 else 0x148) + 72 * row
@@ -296,6 +300,47 @@ def check_fsk_button(oracle: WindowsFskOracle, dispatcher: WindowsSignalOracle, 
     print("FSK to button dispatch: all 64 synthetic payloads matched using the OLED carrier map")
 
 
+def check_fsk_pressure(oracle: WindowsFskOracle, tuning: bytes) -> list[tuple[list[int], list[int]]]:
+    """Check the six-symbol pressure window and return its verified signal blocks."""
+    pairs = carrier_pairs(tuning, 5)
+    if len(pairs) != 6 or any(zero is None or one is None for zero, one in pairs[:3]):
+        raise ValueError("expected three paired carriers at the start of the six-symbol pressure window")
+    if any(zero is not None or one is None for zero, one in pairs[3:]):
+        raise ValueError("expected three single carriers at the end of the pressure window")
+    minima = (2 * tuning[TUNING_FIELDS["fsk_power_gain"]],) * 2
+    floor_scale = tuning[TUNING_FIELDS["single_carrier_floor_scale"]]
+    rng = random.Random(0x0C83)
+    signals = []
+    for payload in range(64):
+        rows = [FskTone(20, (0,) * 9, (0,) * 9)] * 16
+        pattern = list(bits(payload, 6))
+        for (zero, one), bit in zip(pairs, pattern):
+            if zero is None:
+                amplitude = 90 if bit else 1
+                rows[one] = FskTone(20, (amplitude,) * 9, (0,) * 9)
+            else:
+                lower, higher = rng.randrange(85, 100), rng.randrange(120, 140)
+                amplitudes = (lower, higher) if bit else (higher, lower)
+                for carrier, amplitude in zip((zero, one), amplitudes):
+                    rows[carrier] = FskTone(20, (amplitude,) * 9, (0,) * 9)
+        first_pair_power = tuple(rows[carrier].power_at(4) for carrier in pairs[0])
+        reference = select_fsk_reference((first_pair_power,) * 2, ((30, 30),) * 2,
+                                         ((24, 24),) * 2, (minima,) * 2)
+        if reference is None:
+            raise ValueError("the synthetic pressure window did not produce a reference signal")
+        strengths = [
+            fsk_symbol_strength(rows[zero] if zero is not None else None, rows[one], reference.antenna,
+                                origin_tone=reference.carrier, divisors=reference.divisors,
+                                power_minima=minima, lone_power_scale=floor_scale)
+            for zero, one in pairs
+        ]
+        native = oracle.fsk_window(rows, tuning, role=5)
+        compare("pressure FSK window", native, (pattern, strengths), (payload,))
+        signals.append(native)
+    print("Pressure FSK: all 64 six-bit patterns matched")
+    return signals
+
+
 def check_correlation(oracle: WindowsFskOracle) -> None:
     rng = random.Random(0x0C83)
     for case in range(2048):
@@ -362,6 +407,7 @@ def main() -> int:
         oracle.project_tuning(tuning)
         check_fsk(oracle)
         check_fsk_button(oracle, WindowsSignalOracle(args.dll), tuning)
+        check_fsk_pressure(oracle, tuning)
         check_correlation(oracle)
         check_reference(oracle)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:

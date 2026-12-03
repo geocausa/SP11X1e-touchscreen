@@ -111,9 +111,10 @@ pressure estimates, the merged result, and the selected digital refinement bin.
 The routing comparison supplies frame-readiness and the pressure mode, then
 intercepts the digital receiver call to check its input. A second pass runs the
 original pressure entry point and matches the final internal pressure on all
-256 packet pairs using prepared digital bits, signed correlations, and state.
-Replay preserves each
-JNR record location and the full mask width. Record timing still needs
+256 packet pairs. Half of those cases use bits and signed correlations decoded
+from separate synthetic FSK windows. The other cases use prepared correlations
+to test confidence boundaries. Replay preserves each JNR record location and
+the full mask width. Record timing still needs
 confirmation against a live pen recording before a replay can assign masks
 across different reports.
 
@@ -341,6 +342,12 @@ The button fixture uses the OLED carrier map and gain with synthetic upstream
 amplitudes, available antennas, and per-frame thresholds. It exercises the
 selected FSK path. Real recordings are needed to establish how often that path
 and the alternate paths are used on the panel.
+
+The OLED pressure role carries six symbols. The first three compare paired
+carriers and the last three use one carrier each. The same checker matches
+the bits and signed strengths on all 64 synthetic pressure words. Its selected
+FSK path uses the OLED tuning and prepared masks, both banks available,
+and synthetic reference amplitudes and thresholds.
 
 The DLL’s version-4 project block for `0x0C83` contains the pen tuning data
 at project offset `0x20f0`. The local extractor reads that block and reports
