@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from tools.inspect_pen_ccp import HEAT_REPORT_IDS, PressureFskTuning, inspect_report, parse_vendor, replay_windows
-from tools.read_pen_tuning import carrier_pairs
+from tools.read_pen_tuning import carrier_pairs, position_panel_geometry
 
 
 def record(kind, data=b"", flags=0):
@@ -33,6 +33,24 @@ def spb_body(vendor):
 
 
 class PenCcpTests(unittest.TestCase):
+    def test_single_panel_geometry_keeps_axes_and_trim_separate(self):
+        config = bytearray(0x77A)
+        config[0x38] = 1
+        struct.pack_into("<H", config, 60, 9)
+        struct.pack_into("<2I", config, 84, 640, 100)
+        struct.pack_into("<H", config, 0xDA, 8)
+        struct.pack_into("<I", config, 0x100, 1)
+        config[0x109] = 4
+        config[0x779] = 1
+        geometry = position_panel_geometry(config)
+        self.assertEqual(geometry.antenna_counts, (5, 9))
+        self.assertEqual(geometry.logical_extents, (100, 640))
+        self.assertEqual(geometry.edge_trim, (8, 0))
+        self.assertEqual(geometry.scales(), (23.0, 80.0))
+        struct.pack_into("<I", config, 0x100, 2)
+        with self.assertRaisesRegex(ValueError, "single-panel"):
+            position_panel_geometry(config)
+
     def test_tuning_keeps_role_row_order_and_missing_carrier(self):
         tuning = bytearray(298)
         tuning[8:10] = bytes((15, 2))

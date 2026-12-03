@@ -187,9 +187,14 @@ OLED project block in the hash-checked local Windows DLL.
 
 The unit conversion rounds each centroid using the bank's single-precision
 scale, a fused multiply-add with a 0.5 offset, and truncation to an integer.
-The oracle supplies scales derived from Feature 06 geometry as test inputs.
-Full position replay still needs the runtime scales, branch selection and
-final orientation.
+The Windows initializer selects the active panel geometry from the OLED
+project block. For a single panel, each scale is its usable logical span
+divided by its antenna count minus one. The oracle executes the original
+geometry selection and initializer, matches both installed scales bit for
+bit, and uses them for the interior frame checks. The scale and its
+geometry inputs can be read locally with `tools/read_pen_tuning.py`.
+Full position replay still needs automatic branch selection, edge centroid
+handling and final orientation.
 
 For rows crossing an antenna boundary, Windows estimates the missing powers
 from a reference sample adjacent to the boundary. It uses the mode-specific

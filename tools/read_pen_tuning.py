@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -15,6 +16,7 @@ if __package__ in (None, ""):
 
 from tools.check_pen_pressure_oracle import DLL_SHA256
 from tools.extract_windows_classifier import find_project_blob
+from tools.pen_hasta_prototype import single_panel_position_scales
 
 PROJECT = 0x0C83
 TUNING_OFFSET = 0x20F0
@@ -64,6 +66,35 @@ def read_position_edge_gains(dll: Path) -> tuple[tuple[tuple[float, float], tupl
                  for low0, high0, low1, high1 in struct.iter_unpack("<4f", fields))
 
 
+@dataclass(frozen=True)
+class PositionPanelGeometry:
+    antenna_counts: tuple[int, int]
+    logical_extents: tuple[int, int]
+    edge_trim: tuple[int, int]
+
+    def scales(self) -> tuple[float, float]:
+        return single_panel_position_scales(self.antenna_counts, self.logical_extents, self.edge_trim)
+
+
+def read_position_panel_config(dll: Path) -> bytes:
+    """Read the panel initialization inputs from the verified local OLED project."""
+    return _read_project_fields(dll, 0, 0x77A)
+
+
+def position_panel_geometry(config: bytes) -> PositionPanelGeometry:
+    """Resolve logical coordinate spans and antenna counts in native axis order."""
+    if len(config) < 0x77A or struct.unpack_from("<I", config, 0x100)[0] != 1 or config[0x38] == 0:
+        raise ValueError("expected an initialized single-panel OLED geometry")
+    panel = (config[0x38] - 1) * 52
+    if panel + 92 > len(config):
+        raise ValueError("the selected OLED panel geometry is missing")
+    counts = (config[0x109] + 1, struct.unpack_from("<H", config, panel + 60)[0])
+    extent1, extent0 = struct.unpack_from("<2I", config, panel + 84)
+    trim, = struct.unpack_from("<H", config, 0xDA)
+    return PositionPanelGeometry(counts, (extent0, extent1),
+                                 (0 if config[0x778] else trim, 0 if config[0x779] else trim))
+
+
 def carrier_pairs(tuning: bytes, role: int) -> tuple[tuple[int | None, int | None], ...]:
     if role not in ROLE_TABLES:
         return ()
@@ -86,11 +117,13 @@ def main() -> int:
     args = parser.parse_args()
     try:
         tuning = read_pen_tuning(args.dll)
+        geometry = position_panel_geometry(read_position_panel_config(args.dll))
         result = {"project_id": PROJECT, "carrier_pairs_by_role": {
             role: carrier_pairs(tuning, role) for role in ROLE_TABLES
         }, "settings": {name: tuning[offset] for name, offset in TUNING_FIELDS.items()},
             "standard_position_exponents_by_mode": dict(enumerate(read_standard_position_exponents(args.dll))),
-            "position_edge_gains_by_mode": dict(enumerate(read_position_edge_gains(args.dll)))}
+            "position_edge_gains_by_mode": dict(enumerate(read_position_edge_gains(args.dll))),
+            "position_panel_geometry": {**asdict(geometry), "scales": geometry.scales()}}
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     print(json.dumps(result, indent=2))

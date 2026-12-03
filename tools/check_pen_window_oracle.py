@@ -22,13 +22,12 @@ from tools.inspect_pen_ccp import (
     position_inputs_from_records,
 )
 from tools.pen_hasta_prototype import (
-    SP11_PITCH_X_MM, SP11_PITCH_Y_MM, SlotAllocator, combine_hybrid_pressure_10bit,
-    estimate_pressure_bank, scale_pressure_internal, select_pressure_refinement,
-    standard_tip_position,
+    SlotAllocator, combine_hybrid_pressure_10bit, estimate_pressure_bank,
+    scale_pressure_internal, select_pressure_refinement, standard_tip_position,
 )
 from tools.read_pen_tuning import (
-    TUNING_FIELDS, carrier_pairs, read_pen_tuning, read_position_edge_gains,
-    read_standard_position_exponents,
+    TUNING_FIELDS, carrier_pairs, position_panel_geometry, read_pen_tuning,
+    read_position_edge_gains, read_position_panel_config, read_standard_position_exponents,
 )
 
 ROUTE = 0x67080
@@ -261,22 +260,27 @@ def check_position_rows(
     oracle: WindowsPenOracle, signal: WindowsSignalOracle, rng: random.Random,
     exponents: tuple[tuple[float, float], tuple[float, float]],
     edge_gains: tuple[tuple[tuple[float, float], tuple[float, float]], ...],
+    panel_config: bytes,
 ) -> None:
     """Trace wire rows through native power preparation and interior position math."""
     cpu = oracle.cpu
     gain_table = struct.pack("<320x16f", *(gain for mode in edge_gains for pair in mode for gain in pair))
     cpu.mem_write(SCRATCH + 0x2400, gain_table)
     oracle.call(0x21578, SCRATCH + 0x2600, SCRATCH + 0x2400)
-    cpu.mem_write(PEN_STATE + 5556, struct.pack("<HH", 46, 68))
-    # Synthetic scale factors derived from panel geometry, in wire-bank order.
-    scales = (100 * SP11_PITCH_Y_MM, 100 * SP11_PITCH_X_MM)
+    geometry = position_panel_geometry(panel_config)
+    scales = geometry.scales()
+    native_scales = signal.init_panel_position_scales(panel_config)
+    compare("installed OLED position scales", native_scales, scales, ())
+    print("Position scale initialization: both installed OLED scales matched exactly")
+    antenna_end0, antenna_end1 = (count - 1 for count in geometry.antenna_counts)
+    cpu.mem_write(PEN_STATE + 5556, struct.pack("<2H", *geometry.antenna_counts))
     for case in range(256):
         clipped = case >= 128
         edge_mode = (case // 2) % len(edge_gains)
         cpu.mem_write(oracle.base + 0x9090D0, bytes((edge_mode,)))
         window_type = 7 + case % 2
         selection = rng.sample(range(16), 4)
-        ranges = (case % 4, 45 - case % 5, case % 6, 67 - case % 7)
+        ranges = (case % 4, antenna_end0 - case % 5, case % 6, antenna_end1 - case % 7)
         rows = []
         for bank in range(2):
             low, high = ranges[2 * bank:2 * bank + 2]
@@ -343,7 +347,7 @@ def check_position_rows(
             if not math.isclose(native_centroids[axis], centroid, abs_tol=2e-12, rel_tol=1e-12):
                 compare("standard tip centroid", native_centroids[axis], centroid, (case, axis, mode))
             compare("single-panel position scaling",
-                    signal.scale_panel_position(native_centroids[axis], axis, scales[axis]),
+                    signal.scale_panel_position(native_centroids[axis], axis, native_scales[axis]),
                     units, (case, axis, mode))
     print("Position preparation: both banks and both groups matched on 128 interior and 128 edge wire frames")
     print("Interior tip position: both centroids and single-panel unit conversion matched on 128 wire frames")
@@ -545,7 +549,8 @@ def main() -> int:
         pressure_signals = check_fsk_pressure(WindowsFskOracle(args.dll), tuning)
         check_pressure_masks(oracle, rng, pressure_signals, tuning)
         check_position_rows(oracle, WindowsSignalOracle(args.dll), rng,
-                            read_standard_position_exponents(args.dll), read_position_edge_gains(args.dll))
+                            read_standard_position_exponents(args.dll), read_position_edge_gains(args.dll),
+                            read_position_panel_config(args.dll))
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0

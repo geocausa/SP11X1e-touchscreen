@@ -91,6 +91,28 @@ class WindowsSignalOracle(WindowsPenOracle):
         self.call(0x2E1C8, STATE, axis, 1, WINDOW, 0)
         return hp.signed_32(self.cpu.reg_read(self.reg.UC_ARM64_REG_W0))
 
+    def init_panel_position_scales(self, project_config: bytes) -> tuple[float, float]:
+        # Supply the project pointer and an initialized Windows TLS slot.
+        project = SCRATCH + 0x3000
+        self.cpu.mem_write(project, project_config)
+        self.cpu.mem_write(self.base + 0x909648, struct.pack("<Q", project))
+        thread_environment = SCRATCH + 0x1100
+        tls_vector = SCRATCH + 0x1200
+        tls_slot = SCRATCH + 0x1300
+        tls_index, = struct.unpack("<I", self.cpu.mem_read(self.base + 0x9160B8, 4))
+        self.cpu.reg_write(self.reg.UC_ARM64_REG_X18, thread_environment)
+        self.cpu.mem_write(thread_environment + 88, struct.pack("<Q", tls_vector))
+        self.cpu.mem_write(tls_vector + tls_index * 8, struct.pack("<Q", tls_slot))
+
+        self.cpu.reg_write(self.reg.UC_ARM64_REG_X19, STATE)
+        self.cpu.reg_write(self.reg.UC_ARM64_REG_X21, self.base + 0x909000)
+        before_geometry_init = self.base + 0x6D190
+        self.cpu.emu_start(self.base + 0x6D158, before_geometry_init, count=60)
+        if self.cpu.reg_read(self.reg.UC_ARM64_REG_PC) != before_geometry_init:
+            raise RuntimeError("DLL routine did not select the panel geometry")
+        self.call(0x6C6A0, STATE)
+        return struct.unpack("<2f", self.cpu.mem_read(STATE + 464, 8))
+
     def centroid_ring(self, amplitudes: list[float], center: int, antenna: int) -> float:
         self.cpu.mem_write(WINDOW, struct.pack("<9d", *amplitudes))
         self.call(0x2A708, STATE, WINDOW, center, antenna)

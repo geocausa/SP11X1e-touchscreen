@@ -195,6 +195,18 @@ def scale_pen_antenna_centroid(centroid: float, units_per_antenna: float) -> int
     return int(math.fma(centroid, _f32(units_per_antenna), 0.5))
 
 
+def single_panel_position_scales(
+    antenna_counts: tuple[int, int], logical_extents: tuple[int, int], edge_trim: tuple[int, int],
+) -> tuple[float, float]:
+    """Convert usable logical extents to logical units per antenna interval."""
+    scales = []
+    for count, extent, trim in zip(antenna_counts, logical_extents, edge_trim):
+        if count < 2 or not 0 <= trim < extent:
+            raise ValueError("invalid single-panel pen geometry")
+        scales.append(_f32(_f32(extent - trim) / _f32(count - 1)))
+    return scales[0], scales[1]
+
+
 def position_row_powers(
     real: Sequence[int], imaginary: Sequence[int], first: int, peak: int,
     low: int, high: int, edge_gains: tuple[float, float] | None = None,
