@@ -269,17 +269,12 @@ def polar_to_cartesian_tilt_centideg(
     if tilt_centideg == 0xFFFF or azimuth_centideg == 0xFFFF:
         return 0, 0
     clamped = min(tilt_centideg, 8999)
-    t = math.tan(math.radians(clamped / 100.0))
-    az_hid = math.radians((36000.0 - azimuth_centideg) / 100.0)
-    s_az = math.sin(az_hid)
-    c_az = math.cos(az_hid)
-    if swap_xy:
-        a = math.degrees(math.atan(s_az * t))
-        b = math.degrees(math.atan(c_az * t))
-    else:
-        a = math.degrees(math.atan(c_az * t))
-        b = math.degrees(math.atan(s_az * t))
-    return int(b * 100.0), int(a * 100.0)
+    t = math.tan(_single(clamped / 100.0) * math.pi / 180.0)
+    az_hid = _single((36000.0 - azimuth_centideg) / 100.0) * math.pi / 180.0
+    sine, cosine = math.sin(az_hid), math.cos(az_hid)
+    xt, yt = (cosine, sine) if swap_xy else (sine, cosine)
+    return (int((math.atan(xt * t) * 180.0 / math.pi) * 100.0),
+            int((math.atan(yt * t) * 180.0 / math.pi) * 100.0))
 
 
 def enforce_monotonic_scantime(new_scantime: int, last_scantime: int) -> int:
@@ -288,6 +283,41 @@ def enforce_monotonic_scantime(new_scantime: int, last_scantime: int) -> int:
     if new_u16 <= last_scantime and (last_scantime - new_u16) < 150:
         return (last_scantime + 1) & 0xFFFF
     return new_u16
+
+
+@dataclass(frozen=True)
+class PenReport:
+    flags: int
+    x: int
+    y: int
+    pressure: int
+    x_tilt: int
+    y_tilt: int
+    scan_time: int
+
+    @property
+    def next_scan_time(self) -> int:
+        return self.scan_time if self.flags else 0
+
+
+def prepare_pen_report(
+    coordinates: tuple[int, int], pressure: int, polar_tilt: tuple[int, int],
+    flags: int, scan_time: int, previous_scan_time: int, *, swap_tilt_axes: bool = False,
+    orientation: tuple[bool, bool, bool] | None = None, axis_maxima: tuple[int, int] = (0, 0),
+) -> PenReport:
+    """Prepare the Windows host pen report fields from an already decoded sample."""
+    x, y = coordinates
+    if orientation is not None and 0xFFFF not in polar_tilt:
+        flip_x, flip_y, swap_position = orientation
+        if flip_x:
+            x = (axis_maxima[0] - x) & 0xFFFFFFFF
+        if flip_y:
+            y = (axis_maxima[1] - y) & 0xFFFFFFFF
+        if swap_position:
+            x, y = y, x
+    x_tilt, y_tilt = polar_to_cartesian_tilt_centideg(*polar_tilt, swap_xy=swap_tilt_axes)
+    return PenReport(flags, x, y, min(pressure, 4095), x_tilt, y_tilt,
+                     enforce_monotonic_scantime(scan_time, previous_scan_time))
 
 
 # ---------------------------------------------------------------------------

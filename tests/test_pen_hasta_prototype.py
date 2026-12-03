@@ -290,6 +290,16 @@ class PenHastaPrototypeTests(unittest.TestCase):
                          hp.FskReference(1, 0, 20, (200, 200)))
         self.assertIsNone(hp.select_fsk_reference(powers, amplitudes, peaks, powers))
 
+    def test_output_pen_report_handles_rounding_orientation_and_scan_reset(self) -> None:
+        self.assertEqual(hp.polar_to_cartesian_tilt_centideg(6484, 16050), (-3539, -6351))
+        settings = dict(orientation=(True, False, True), axis_maxima=(9600, 7200))
+        flags_set = hp.prepare_pen_report((250, 400), 4096, (0, 0), 1, 130, 135, **settings)
+        self.assertEqual(flags_set, hp.PenReport(1, 400, 9350, 4095, 0, 0, 136))
+        self.assertEqual(flags_set.next_scan_time, 136)
+        flags_clear = hp.prepare_pen_report((250, 400), 0, (0xFFFF, 0), 0, 65535, 65535, **settings)
+        self.assertEqual(flags_clear, hp.PenReport(0, 250, 400, 0, 0, 0, 0))
+        self.assertEqual(flags_clear.next_scan_time, 0)
+
     def test_dft_peak_preserves_first_tie_and_uses_signed_components(self) -> None:
         self.assertEqual(hp.find_dft_peak([-30, 3, 4], [40, -4, 3], 1, 3), (1, 25))
         self.assertEqual(hp.find_dft_peak([-32768], [-32768], 0, 1), (0, 2**31))

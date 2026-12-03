@@ -172,15 +172,27 @@ Tilt and azimuth are recovered from the horizontal displacement between the **ti
 
 ### 4.3 Polar to HID / Linux Cartesian Tilt Projection
 
-When formatting OS reports:
-- Clamp `tilt_centideg <= 8999` (`89.99 deg`).
-- Convert azimuth convention: `az_hid_rad = ((36000 - az_centideg) / 100.0) * (pi / 180.0)`.
-- `t = tan(tilt_rad)`
-- Standard (non-swapped) axes:
-  - `x_tilt_deg = atan(cos(az_hid_rad) * t) * (180 / pi)` (or `sin`/`cos` swapped when `swap_xy == 1`)
-  - `y_tilt_deg = atan(sin(az_hid_rad) * t) * (180 / pi)`
-- Linux `evdev` reports `ABS_TILT_X` and `ABS_TILT_Y` in degrees (`-90..+90`, resolution `1` unit/deg or `57` units/rad); HID centidegrees scale by `100`.
-- Enforce monotonic 16-bit `ScanTime`: if `new <= last` and `(last - new) < 150`, emit `(last + 1) & 0xFFFF`.
+Windows clamps polar tilt to 8,999 centidegrees and reverses azimuth by
+subtracting it from 36,000. The degree conversions use single precision
+before double-precision trigonometry. With `t = tan(tilt_rad)`, its default
+X tilt is `atan(sin(azimuth_rad) × t)` and Y tilt is
+`atan(cos(azimuth_rad) × t)`. A project flag exchanges these axes. The result is
+truncated to signed centidegrees. An input angle of `0xffff` yields zero for
+both tilts and bypasses the optional X/Y position orientation transform.
+
+The host report caps pressure at 4,095. For a scan time at most 149 ticks
+behind or equal to the previous value, it reports `(last + 1) & 0xffff`.
+A report with zero flags clears the saved scan time for the next report.
+
+```sh
+python3 tools/check_pen_report_oracle.py /private/TouchPenProcessor0C83.dll
+```
+
+The offline formatter matched 20,000 synthetic Windows reports, covering
+axis flips and swaps, pressure saturation, invalid tilt, and scan-time reset
+and wrap. The comparison supplies local trigonometric imports and project
+flags. It starts with already decoded samples. Linux event mapping and the
+accuracy of the decoded tilt on physical hardware remain open.
 
 ---
 
