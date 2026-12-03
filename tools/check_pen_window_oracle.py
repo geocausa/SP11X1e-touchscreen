@@ -12,9 +12,9 @@ import sys
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.check_pen_fsk_oracle import WindowsFskOracle, check_fsk_pressure
+from tools.check_pen_fsk_oracle import PressureSignal, WindowsFskOracle, check_fsk_pressure
 from tools.check_pen_pressure_oracle import SCRATCH, STOP, WindowsPenOracle, compare
-from tools.inspect_pen_ccp import DFT_BIN, MAX_DFT_BINS, dft_fields, parse_vendor
+from tools.inspect_pen_ccp import DFT_BIN, JNR_RECORDS, MAX_DFT_BINS, dft_fields, parse_vendor
 from tools.pen_hasta_prototype import (
     SlotAllocator, combine_hybrid_pressure_10bit, estimate_pressure_bank,
     scale_pressure_internal, select_pressure_refinement,
@@ -39,6 +39,9 @@ PRESSURE_REPORT = SCRATCH + 0x7100
 PRESSURE_SIGNAL = SCRATCH + 0x7200
 HOST_PRESSURE_STATE = PEN_STATE + 0x1320
 PRESSURE_THRESHOLD = 16.0
+FSK_CONFIG = SCRATCH + 0x4500
+FSK_DESCRIPTOR = SCRATCH + 0x3800
+FSK_FRAME = SCRATCH + 0x3A00
 
 
 def make_payload(random_source: random.Random, window_type: int, window: int, bins: int) -> bytes:
@@ -80,8 +83,42 @@ def verify_slot(oracle: WindowsPenOracle, payload: bytes, expected_slot: int) ->
             raise ValueError(f"DFT bank {bank} mismatch in slot {expected_slot}")
 
 
+def decode_frame_pressure_symbols(oracle: WindowsPenOracle, signal: PressureSignal) -> None:
+    """Run the original descriptor builder and digital receiver on the assembled DFT rows."""
+    cpu = oracle.cpu
+    # Supply the pressure role and measurements from upstream stages.
+    cpu.mem_write(FRAME_INPUT + 24, b"\x05")
+    cpu.mem_write(FRAME_INPUT + 0x30, struct.pack("<32H", *(30,) * 32))
+    powers = [tone.power_at(4) for tone in signal.tones]
+    cpu.mem_write(FRAME_INPUT + 0xB4C, struct.pack("<32I", *(powers * 2)))
+    cpu.mem_write(FRAME_INPUT + 0x1300, struct.pack("<8H", *(1,) * 8))
+    cpu.mem_write(SCRATCH, bytes(1500))
+    oracle.call(0x262C0, SCRATCH, FSK_FRAME, FSK_CONFIG, 0, 0)
+    oracle.call(0x26830, SCRATCH, FRAME_INPUT, FSK_FRAME, FSK_DESCRIPTOR)
+    oracle.call(0x26910, SCRATCH, PRESSURE_SIGNAL, FSK_DESCRIPTOR, instruction_limit=50000)
+    compare("wire pressure FSK bits", list(cpu.mem_read(PRESSURE_SIGNAL + 32, 6)), signal.bits, ())
+    compare("wire pressure FSK strengths", list(struct.unpack("<6i", cpu.mem_read(PRESSURE_SIGNAL, 24))),
+            signal.strengths, ())
+
+
+def make_pressure_payload(powers: list[list[int]], signal: PressureSignal | None) -> bytes:
+    count = 6 if signal is None else len(signal.tones)
+    header = struct.pack("<IBBHBB2x", 1, count, 0, 0, 0, 11)
+    if signal is None:
+        return header + b"".join(struct.pack("<4xI40x", power) for bank in powers for power in bank)
+    rows = []
+    for bank in powers:
+        for index, tone in enumerate(signal.tones):
+            power = bank[index] if index < len(bank) else tone.power_at(4)
+            rows.append(DFT_BIN.pack(
+                0, power, *tone.real, *tone.imaginary,
+                tone.first_antenna, tone.first_antenna + 8, tone.first_antenna + 4, 0,
+            ))
+    return header + b"".join(rows)
+
+
 def check_pressure_masks(
-    oracle: WindowsPenOracle, rng: random.Random, pressure_signals: list[tuple[list[int], list[int]]],
+    oracle: WindowsPenOracle, rng: random.Random, pressure_signals: list[PressureSignal], tuning: bytes,
 ) -> None:
     """Check JNR extraction, coarse pressure, and refinement routing from raw DFT."""
     from unicorn import UC_HOOK_CODE
@@ -125,6 +162,7 @@ def check_pressure_masks(
     cpu.mem_write(PANEL, struct.pack("<HH76x", 46, 68))
     cpu.mem_write(PANEL + 0x100, struct.pack("<fBB", PRESSURE_THRESHOLD, 0, 5))
     cpu.mem_write(PEN_STATE + 8, struct.pack("<Q", PANEL))
+    cpu.mem_write(FSK_CONFIG, tuning)
     cpu.mem_write(REPLAY_STATE + 35, struct.pack("<Q", SCRATCH))
     cpu.mem_write(REPLAY_STATE + 59, struct.pack("<Q", PANEL))
     count = 0
@@ -132,6 +170,13 @@ def check_pressure_masks(
         size = 96 if kind == 0x58 else 100
         for payload in (bytes(size), b"\xff" * size, *(rng.randbytes(size) for _ in range(126))):
             full_pressure = False
+            signal_index = count // 2
+            signal = pressure_signals[signal_index % len(pressure_signals)] if count % 2 else None
+            if signal is not None:
+                _, layout, mask_offset, mode_offset = JNR_RECORDS[kind]
+                payload = bytearray(size)
+                struct.pack_into(layout, payload, mask_offset, 0xFFFF, 0xFFFF)
+                payload[mode_offset] = 3
             packet = struct.pack("<BBH", kind, 0, len(payload)) + payload
             fields = parse_vendor(packet)[0].fields
             expected = fields["bank0_frequency_mask"], fields["bank1_frequency_mask"]
@@ -139,13 +184,14 @@ def check_pressure_masks(
             oracle.call(rva, REPLAY_STATE, WIRE)
             masks = struct.unpack("<II", cpu.mem_read(FRAME_INPUT + 0xA4, 8))
             compare("JNR frequency masks", masks, expected, (kind, count))
+            receiver_mode = cpu.mem_read(FRAME_INPUT + 172, 1)[0]
+            compare("JNR digital receiver mode", receiver_mode, fields["digital_receiver_mode"], (kind, count))
             oracle.call(0x36A58, PEN_STATE, PANEL, PANEL, PRESSURE_INPUT, FRAME_INPUT)
             pressure_masks = struct.unpack("<II", cpu.mem_read(PRESSURE_INPUT + 52, 8))
             compare("pressure receiver masks", pressure_masks, expected, (kind, count))
 
-            powers = [rng.randrange(2**32) for _ in range(12)]
-            dft_payload = struct.pack("<IBBHBB2x", 1, 6, 0, 0, 0, 11)
-            dft_payload += b"".join(struct.pack("<4xI40x", power) for power in powers)
+            powers = [[rng.randrange(2**32) for _ in range(6)] for _ in range(2)]
+            dft_payload = make_pressure_payload(powers, signal)
             cpu.mem_write(WIRE, struct.pack("<BBH", 0x5C, 0, len(dft_payload)) + dft_payload)
             for slot in range(7):
                 cpu.mem_write(REPLAY_STATE + SLOT_BASE + slot * SLOT_STRIDE, bytes(4))
@@ -163,7 +209,7 @@ def check_pressure_masks(
             cpu.mem_write(PRESSURE_STATE + 64, struct.pack("<Q", PANEL + 0x100))
             raw_dft = dft_fields(dft_payload)
             expected_banks = tuple(
-                estimate_pressure_bank(raw_dft[f"bank{bank}_power"], mask,
+                estimate_pressure_bank(raw_dft[f"bank{bank}_power"][:6], mask,
                                        previous_index=previous[bank]) if mask & 0x7F else None
                 for bank, mask in enumerate(expected)
             )
@@ -185,9 +231,9 @@ def check_pressure_masks(
             frame_kind = (0, 1, 2, 3, 4, 5, 255)[count % 7]
             mode = (count // 7) % 3
             window_present = bool((count // 21) % 2)
-            signal_index = count // 2
-            if count % 2:
-                bits, correlations = pressure_signals[signal_index % len(pressure_signals)]
+            if signal is not None:
+                decode_frame_pressure_symbols(oracle, signal)
+                bits, correlations = signal.bits, signal.strengths
             else:
                 correlations = (
                     [8, -8, 8, -8, 8, -8],
@@ -196,7 +242,7 @@ def check_pressure_masks(
                     [rng.randrange(-8, 9) for _ in range(6)],
                 )[signal_index % 4]
                 bits = [rng.randrange(2) for _ in range(6)]
-            cpu.mem_write(PRESSURE_SIGNAL, struct.pack("<6i8x6B14x", *correlations, *bits))
+                cpu.mem_write(PRESSURE_SIGNAL, struct.pack("<6i8x6B14x", *correlations, *bits))
             cpu.mem_write(PEN_STATE + 91, bytes((frame_kind,)))
             cpu.mem_write(PEN_STATE + 104, bytes((mode,)))
             cpu.mem_write(PEN_STATE + 5560, bytes((window_present,)))
@@ -217,7 +263,7 @@ def check_pressure_masks(
             compare("final pressure", actual, scale_pressure_internal(refined), (kind, count, mode))
             count += 1
     print(f"Pressure and refinement routing: {count} synthetic JNR and DFT pairs matched in both modes")
-    print(f"Final pressure: {count} raw packet pairs matched, {count // 2} with decoded FSK symbols")
+    print(f"Final pressure: {count} raw packet pairs matched, {count // 2} with FSK decoded from the same DFT frame")
 
 
 def main() -> int:
@@ -250,8 +296,9 @@ def main() -> int:
                 verify_slot(oracle, payload, slots.slot_for(kind, window))
                 packet_count += 1
         print(f"DFT header and bank extraction: {packet_count} packets matched")
-        pressure_signals = check_fsk_pressure(WindowsFskOracle(args.dll), read_pen_tuning(args.dll))
-        check_pressure_masks(oracle, rng, pressure_signals)
+        tuning = read_pen_tuning(args.dll)
+        pressure_signals = check_fsk_pressure(WindowsFskOracle(args.dll), tuning)
+        check_pressure_masks(oracle, rng, pressure_signals, tuning)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0

@@ -29,7 +29,7 @@ DFT_HEADER_BYTES = 12
 DFT_BIN = struct.Struct("<II18h4b")
 MAX_DFT_BINS = 16
 ROUTED_RECORDS = frozenset((0x5A, 0x5C, 0x5F, 0x62))
-JNR_RECORDS = {0x58: (0x60, "<HH", 50), 0x80: (0x64, "<II", 52)}
+JNR_RECORDS = {0x58: (0x60, "<HH", 50, 92), 0x80: (0x64, "<II", 52, 98)}
 RECORD_NAMES = {
     0x57: "pen_general", 0x58: "pen_jnr", 0x59: "pen_noise",
     0x5A: "pen_selection", 0x5B: "pen_magnitude", 0x5C: "pen_dft",
@@ -109,10 +109,11 @@ def parse_vendor(data: bytes, *, include_dft_bins: bool = False) -> list[Record]
             frame, timestamp, cycle, lf, hf = struct.unpack_from("<IIHBB", data, start)
             fields = dict(frame=frame, timestamp=timestamp, cycle=cycle, lf_gain=lf, hf_gain=hf)
         elif kind in JNR_RECORDS:
-            supported_size, layout, mask_offset = JNR_RECORDS[kind]
+            supported_size, layout, mask_offset, mode_offset = JNR_RECORDS[kind]
             if size == supported_size:
                 bank0, bank1 = struct.unpack_from(layout, data, start + mask_offset)
-                fields = dict(bank0_frequency_mask=bank0, bank1_frequency_mask=bank1)
+                fields = dict(bank0_frequency_mask=bank0, bank1_frequency_mask=bank1,
+                              digital_receiver_mode=data[start + mode_offset])
         elif kind == 0x5A and size == 0x94:
             selection, window_type, window = struct.unpack_from("<BBB", data, start + 144)
             fields = dict(selection=selection, window=window, window_type=window_type)

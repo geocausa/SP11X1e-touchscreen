@@ -90,7 +90,11 @@ The packet envelope and slot state here come from the MSHW0485 driver. Replay
 limits each bank to 16 bins and preserves the 16-bit window status as a raw
 value. The pressure decoder gets its per-bank frequency masks from the JNR
 metadata. Windows’ JNR handlers place the masks in the prepared frame, and
-the pressure input builder copies them to its two bank fields.
+the pressure input builder copies them to its two bank fields. Replay also
+keeps the raw digital receiver mode byte from JNR payload offset 92 in
+`0x58` and offset 98 in `0x80`. The Windows pressure symbol receiver
+uses this field to select its demodulation path. The FSK comparison uses
+mode 3.
 
 ```sh
 python3 tools/inspect_pen_ccp.py --format spb-windows /private/capture.csv
@@ -111,10 +115,12 @@ pressure estimates, the merged result, and the selected digital refinement bin.
 The routing comparison supplies frame-readiness and the pressure mode, then
 intercepts the digital receiver call to check its input. A second pass runs the
 original pressure entry point and matches the final internal pressure on all
-256 packet pairs. Half of those cases use bits and signed correlations decoded
-from separate synthetic FSK windows. The other cases use prepared correlations
-to test confidence boundaries. Replay preserves each JNR record location and
-the full mask width. Record timing still needs
+256 packet pairs. In 128 cases the original descriptor builder and FSK
+receiver decode bits and signed correlations from the same assembled DFT rows
+that supply coarse pressure. The fixture supplies the pressure role, frame
+readiness, and upstream reference measurements. The other 128 cases use
+prepared correlations to test confidence boundaries. Replay preserves each JNR
+record location and the full mask width. Record timing still needs
 confirmation against a live pen recording before a replay can assign masks
 across different reports.
 

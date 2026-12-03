@@ -128,16 +128,18 @@ class PenCcpTests(unittest.TestCase):
                                              bank0_power=[101, 202], bank1_power=[303, 404]))
         self.assertEqual(parse_vendor(record(0x5C, header + bins[:-1]))[0].fields, {})
 
-    def test_jnr_frequency_masks_keep_their_size_and_bank_order(self):
-        legacy = struct.pack("<50xHH42x", 0x9234, 0x5678)
-        current = struct.pack("<52xII40x", 0xA1234567, 0xB9876543)
+    def test_jnr_retains_full_frequency_masks_and_the_digital_receiver_mode(self):
+        legacy = struct.pack("<50xHH38xB3x", 0x9234, 0x5678, 3)
+        current = struct.pack("<52xII38xBx", 0xA1234567, 0xB9876543, 2)
         parsed = parse_vendor(record(0x58, legacy) + record(0x80, current))
-        self.assertEqual(parsed[0].fields, dict(bank0_frequency_mask=0x9234, bank1_frequency_mask=0x5678))
-        self.assertEqual(parsed[1].fields, dict(bank0_frequency_mask=0xA1234567, bank1_frequency_mask=0xB9876543))
+        self.assertEqual(parsed[0].fields, dict(bank0_frequency_mask=0x9234, bank1_frequency_mask=0x5678,
+                                               digital_receiver_mode=3))
+        self.assertEqual(parsed[1].fields, dict(bank0_frequency_mask=0xA1234567, bank1_frequency_mask=0xB9876543,
+                                               digital_receiver_mode=2))
         self.assertEqual(parse_vendor(record(0x80, legacy))[0].fields, {})
 
     def test_replay_preserves_jnr_metadata_at_its_source_report(self):
-        jnr = record(0x58, struct.pack("<50xHH42x", 0b001101, 0b110010))
+        jnr = record(0x58, struct.pack("<50xHH38xB3x", 0b001101, 0b110010, 3))
         events = list(replay_windows([
             (1, "rx", spb_body(jnr)),
             (2, "rx", spb_body(dft_record(11, 1))),
@@ -148,6 +150,7 @@ class PenCcpTests(unittest.TestCase):
         self.assertNotIn("jnr", events[1])
         self.assertEqual(events[2]["jnr"][0]["record_offset"], len(dft_record(11, 1)))
         self.assertEqual(events[2]["jnr"][0]["bank0_frequency_mask"], 0b001101)
+        self.assertEqual(events[2]["jnr"][0]["digital_receiver_mode"], 3)
 
     def test_replay_ties_windows_to_wire_order_and_drops_latch_on_resets(self):
         selection = record(0x5A, bytes(144) + bytes((0, 6, 5, 0)))

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 from pathlib import Path
 import random
 import struct
@@ -300,7 +301,14 @@ def check_fsk_button(oracle: WindowsFskOracle, dispatcher: WindowsSignalOracle, 
     print("FSK to button dispatch: all 64 synthetic payloads matched using the OLED carrier map")
 
 
-def check_fsk_pressure(oracle: WindowsFskOracle, tuning: bytes) -> list[tuple[list[int], list[int]]]:
+@dataclass(frozen=True)
+class PressureSignal:
+    tones: list[FskTone]
+    bits: list[int]
+    strengths: list[int]
+
+
+def check_fsk_pressure(oracle: WindowsFskOracle, tuning: bytes) -> list[PressureSignal]:
     """Check the six-symbol pressure window and return its verified signal blocks."""
     pairs = carrier_pairs(tuning, 5)
     if len(pairs) != 6 or any(zero is None or one is None for zero, one in pairs[:3]):
@@ -336,7 +344,7 @@ def check_fsk_pressure(oracle: WindowsFskOracle, tuning: bytes) -> list[tuple[li
         ]
         native = oracle.fsk_window(rows, tuning, role=5)
         compare("pressure FSK window", native, (pattern, strengths), (payload,))
-        signals.append(native)
+        signals.append(PressureSignal(rows, pattern, strengths))
     print("Pressure FSK: all 64 six-bit patterns matched")
     return signals
 
