@@ -147,6 +147,24 @@ class PenHastaPrototypeTests(unittest.TestCase):
                                                             previous_index=45), 45)
         self.assertEqual(hp.select_pressure_bins([2, 8, 2, 0, 0, 0]), (1, 0))
 
+    def test_pressure_refinement_requires_the_banks_to_agree(self) -> None:
+        bank0 = hp.PressureBank(74, 2)
+        bank1 = hp.PressureBank(219, 2)
+        self.assertEqual(hp.select_pressure_refinement(bank0, bank1), (74, 2))
+        self.assertEqual(hp.select_pressure_refinement(bank0, hp.PressureBank(120, 3)), (74, None))
+        self.assertEqual(hp.select_pressure_refinement(bank0, hp.PressureBank(120, 4)), (0, None))
+        self.assertEqual(hp.select_pressure_refinement(bank0, None), (74, None))
+        self.assertEqual(hp.select_pressure_refinement(None, bank1), (219, None))
+        self.assertEqual(hp.select_pressure_refinement(None, None), (0, None))
+        self.assertEqual(hp.select_pressure_refinement(hp.PressureBank(0, 2), bank1), (0, None))
+
+    def test_digital_only_pressure_dispatch_uses_bin_six(self) -> None:
+        bank0 = hp.PressureBank(0, 0)
+        bank1 = hp.PressureBank(219, 5)
+        self.assertEqual(hp.select_pressure_refinement(bank0, bank1, digital_only=True), (0, 6))
+        self.assertEqual(hp.select_pressure_refinement(bank0, None, digital_only=True), (0, None))
+        self.assertEqual(hp.select_pressure_refinement(None, bank1, digital_only=True), (0, None))
+
     def test_frequency_rounds_like_the_windows_arm64_routine(self) -> None:
         powers = [1719956368, 3361096348, 1911287632, 1401883489, 1790695720, 2808115266]
         self.assertEqual(hp.calculate_coarse_pressure_index(powers), 184)

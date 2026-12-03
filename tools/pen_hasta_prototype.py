@@ -382,13 +382,19 @@ def _f32(value: float) -> float:
     return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
-def calculate_coarse_pressure_index(
+@dataclass(frozen=True)
+class PressureBank:
+    index: int
+    peak_bin: int = 0
+
+
+def estimate_pressure_bank(
     bin_powers: Sequence[int], valid_mask: int = 0x3F, *, previous_index: int = 0
-) -> int:
-    """Interpolate a six-bin DFT window, or reuse this bank's cached index."""
+) -> PressureBank:
+    """Estimate pressure and retain the peak bin for the bank agreement check."""
     pair = select_pressure_bins(bin_powers, valid_mask)
     if pair is None:
-        return previous_index
+        return PressureBank(previous_index)
     base_bin, norm_mode, c0, c1, c2, c3 = PRESSURE_FREQ_TABLE[pair]
     num = 0.0
     den = 0.0
@@ -402,13 +408,36 @@ def calculate_coarse_pressure_index(
     if norm_mode == 2:
         den = _f32(math.sqrt(den))
     if not den:
-        return 1
+        return PressureBank(1, pair[0])
     frequency_denominator = _f32(math.fma(c3, den, num))
     if not frequency_denominator:
-        return 256
+        return PressureBank(256, pair[0])
     ratio = _f32(den / frequency_denominator)
     raw_index = _f32(math.fma(ratio, PRESSURE_F1, -PRESSURE_F0))
-    return max(1, min(256, int(raw_index + 0.5)))
+    return PressureBank(max(1, min(256, int(raw_index + 0.5))), pair[0])
+
+
+def calculate_coarse_pressure_index(
+    bin_powers: Sequence[int], valid_mask: int = 0x3F, *, previous_index: int = 0
+) -> int:
+    """Interpolate a six-bin DFT window, or reuse this bank's cached index."""
+    return estimate_pressure_bank(bin_powers, valid_mask, previous_index=previous_index).index
+
+
+def select_pressure_refinement(
+    bank0: PressureBank | None, bank1: PressureBank | None, *, digital_only: bool = False,
+) -> tuple[int, int | None]:
+    """Return the coarse index and the shared bin for digital refinement, if requested."""
+    if digital_only:
+        return 0, 6 if bank0 is not None and bank1 is not None else None
+    if bank0 is None:
+        return (bank1.index if bank1 is not None else 0), None
+    if bank1 is None:
+        return bank0.index, None
+    difference = abs(bank0.peak_bin - bank1.peak_bin)
+    if difference > 1:
+        return 0, None
+    return bank0.index, bank0.peak_bin if difference == 0 and bank0.index else None
 
 
 def combine_hybrid_pressure_10bit(

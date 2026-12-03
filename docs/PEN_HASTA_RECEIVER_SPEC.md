@@ -106,9 +106,10 @@ pressure tests. It matched 518 synthetic routing calls and 187 synthetic DFT
 packets, including zero and 16 bins per bank, routed bank contents, and
 unrecognized window types. This test establishes the bytes the Windows handler
 copies and the slots it selects. Another 256 synthetic JNR and DFT packet
-pairs matched from the original wire handlers through both per-bank coarse
-pressure calculations. The comparison supplies the frame-readiness state and
-stops before the two pressure estimates are combined. Replay preserves each
+pairs matched from the original wire handlers through the per-bank coarse
+pressure estimates, the merged result, and the selected digital refinement bin.
+The comparison supplies frame-readiness and the pressure mode, then intercepts
+the digital receiver call to check its input. Replay preserves each
 JNR record location and the full mask width. Record timing still needs
 confirmation against a live pen recording before a replay can assign masks
 across different reports.
@@ -243,6 +244,14 @@ MPP 2.6 encodes coarse pressure as a resonant carrier frequency shift (~`23.3 kH
    - **`coarse = clamp(trunc(index + 0.5), 1, 256)`**, where `index` is the
      single-precision fused multiply-add `ratio * 22054884.0 - 945.0`. The
      magnitude, accumulation, and division also use single precision.
+
+The bank merge uses either bank's coarse estimate when it is the only one
+available. When both are available, it uses the first wire bank's estimate if
+the peaks are at most one bin apart. It requests digital refinement only
+when both peaks are in the same bin and the chosen coarse index is nonzero.
+A difference of two or more bins leaves the coarse result at zero. A bank
+using its cached estimate enters the merge with peak bin zero. In digital-only
+mode, both banks must be available and the receiver uses bin 6 for both.
 
 ### 5.2 Stage 2 — Hybrid Digital Pressure Unwrapping
 

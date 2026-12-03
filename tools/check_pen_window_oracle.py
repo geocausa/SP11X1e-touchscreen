@@ -14,7 +14,7 @@ if __package__ in (None, ""):
 
 from tools.check_pen_pressure_oracle import SCRATCH, STOP, WindowsPenOracle, compare
 from tools.inspect_pen_ccp import DFT_BIN, MAX_DFT_BINS, dft_fields, parse_vendor
-from tools.pen_hasta_prototype import SlotAllocator, calculate_coarse_pressure_index
+from tools.pen_hasta_prototype import SlotAllocator, estimate_pressure_bank, select_pressure_refinement
 
 ROUTE = 0x67080
 READ_DFT = 0x6A460
@@ -72,10 +72,11 @@ def verify_slot(oracle: WindowsPenOracle, payload: bytes, expected_slot: int) ->
 
 
 def check_pressure_masks(oracle: WindowsPenOracle, rng: random.Random) -> None:
-    """Check JNR extraction and the coarse pressure branches on raw DFT packets."""
+    """Check JNR extraction, coarse pressure, and refinement routing from raw DFT."""
     from unicorn import UC_HOOK_CODE
 
-    indices = ()
+    bank_values = ()
+    digital_bins = None
 
     def memset(cpu, _address, _size, _data):
         address = cpu.reg_read(oracle.reg.UC_ARM64_REG_X0)
@@ -90,12 +91,19 @@ def check_pressure_masks(oracle: WindowsPenOracle, rng: random.Random) -> None:
         cpu.reg_write(oracle.reg.UC_ARM64_REG_PC, STOP)
 
     def before_pressure_merge(cpu, _address, _size, _data):
-        nonlocal indices
+        nonlocal bank_values
         stack = cpu.reg_read(oracle.reg.UC_ARM64_REG_SP)
-        indices = struct.unpack("<H2xH", cpu.mem_read(stack + 8, 6))
-        cpu.reg_write(oracle.reg.UC_ARM64_REG_PC, STOP)
+        bank_values = struct.unpack("<HBxHB", cpu.mem_read(stack + 8, 7))
 
-    hooks = ((0x7EB158, memset), (0x36AB0, after_pressure_copy), (0x35B28, before_pressure_merge))
+    def digital_receiver(cpu, _address, _size, _data):
+        nonlocal digital_bins
+        window = cpu.reg_read(oracle.reg.UC_ARM64_REG_X2)
+        digital_bins = tuple(cpu.mem_read(window + 689, 2))
+        # Record dispatch while leaving the separate digital demodulator unexecuted.
+        cpu.reg_write(oracle.reg.UC_ARM64_REG_PC, cpu.reg_read(oracle.reg.UC_ARM64_REG_LR))
+
+    hooks = ((0x7EB158, memset), (0x36AB0, after_pressure_copy),
+             (0x35B28, before_pressure_merge), (0x2F078, digital_receiver))
     for rva, callback in hooks:
         address = oracle.base + rva
         oracle.cpu.hook_add(UC_HOOK_CODE, callback, begin=address, end=address)
@@ -139,17 +147,28 @@ def check_pressure_masks(oracle: WindowsPenOracle, rng: random.Random) -> None:
             previous = rng.randrange(257), rng.randrange(257)
             cpu.mem_write(PRESSURE_STATE + 52, struct.pack("<HH", *previous))
             cpu.mem_write(PRESSURE_STATE + 64, struct.pack("<Q", PANEL + 0x100))
-            indices = ()
-            oracle.call(0x359C0, PRESSURE_STATE, PRESSURE_RESULT, PRESSURE_INPUT)
             raw_dft = dft_fields(dft_payload)
-            expected_indices = tuple(
-                calculate_coarse_pressure_index(raw_dft[f"bank{bank}_power"], mask,
-                                                previous_index=previous[bank]) if mask & 0x7F else 0
+            expected_banks = tuple(
+                estimate_pressure_bank(raw_dft[f"bank{bank}_power"], mask,
+                                       previous_index=previous[bank]) if mask & 0x7F else None
                 for bank, mask in enumerate(expected)
             )
-            compare("per-bank coarse pressure from wire", indices, expected_indices, (kind, count))
+            expected_values = tuple(
+                value for bank in expected_banks for value in ((bank.index, bank.peak_bin) if bank else (0, 0))
+            )
+            for digital_only in (False, True):
+                cpu.mem_write(PRESSURE_INPUT + 774, bytes((digital_only,)))
+                bank_values = ()
+                digital_bins = None
+                oracle.call(0x359C0, PRESSURE_STATE, PRESSURE_RESULT, PRESSURE_INPUT)
+                compare("per-bank pressure from wire", bank_values, expected_values, (kind, count))
+                index, = struct.unpack("<H", cpu.mem_read(PRESSURE_RESULT, 2))
+                expected_index, selected_bin = select_pressure_refinement(*expected_banks, digital_only=digital_only)
+                compare("merged pressure index", index, expected_index, (kind, count, digital_only))
+                expected_bins = (selected_bin, selected_bin) if selected_bin is not None else None
+                compare("digital pressure dispatch", digital_bins, expected_bins, (kind, count, digital_only))
             count += 1
-    print(f"Pressure masks and coarse indices: {count} synthetic JNR and DFT pairs matched")
+    print(f"Pressure and refinement routing: {count} synthetic JNR and DFT pairs matched in both modes")
 
 
 def main() -> int:
