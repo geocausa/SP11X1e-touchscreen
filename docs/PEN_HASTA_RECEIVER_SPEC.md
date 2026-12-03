@@ -170,6 +170,13 @@ Tilt and azimuth are recovered from the horizontal displacement between the **ti
    - `az_deg = atan2(py, px) * (180 / pi)`; if `az_deg < 0`, add `360.0`.
    - `az_centideg = round(az_deg * 100)`
 
+The standard ring path instead truncates polar tilt and uses a fast,
+single-precision azimuth approximation. It can report 36,000 centidegrees
+on the positive X axis. The offline standard-path helper matched the Windows
+routine on 8,192 prepared tip-to-ring offsets across four model classes and
+all four axis flip combinations. This check supplies the centroids, so it
+leaves the choice between ring paths and the live rejection gates open.
+
 ### 4.3 Polar to HID / Linux Cartesian Tilt Projection
 
 Windows clamps polar tilt to 8,999 centidegrees and reverses azimuth by

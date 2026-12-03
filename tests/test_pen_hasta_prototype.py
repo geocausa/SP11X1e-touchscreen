@@ -300,6 +300,13 @@ class PenHastaPrototypeTests(unittest.TestCase):
         self.assertEqual(flags_clear, hp.PenReport(0, 250, 400, 0, 0, 0, 0))
         self.assertEqual(flags_clear.next_scan_time, 0)
 
+    def test_standard_ring_path_preserves_the_windows_azimuth_boundary(self) -> None:
+        tilt, azimuth = hp.calculate_standard_polar_tilt_azimuth(1.0, 0.0)
+        self.assertGreater(tilt, 0)
+        self.assertEqual(azimuth, 36000)
+        self.assertEqual(hp.calculate_standard_polar_tilt_azimuth(1.0, 0.0, flip_x=True),
+                         (tilt, 18000))
+
     def test_dft_peak_preserves_first_tie_and_uses_signed_components(self) -> None:
         self.assertEqual(hp.find_dft_peak([-30, 3, 4], [40, -4, 3], 1, 3), (1, 25))
         self.assertEqual(hp.find_dft_peak([-32768], [-32768], 0, 1), (0, 2**31))

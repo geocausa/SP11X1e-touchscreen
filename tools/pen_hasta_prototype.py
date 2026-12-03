@@ -260,6 +260,40 @@ def calculate_polar_tilt_azimuth(
     return tilt_cdeg, az_cdeg
 
 
+def _standard_azimuth_degrees(x: float, y: float) -> float:
+    """Approximate atan2 in the standard ring path with its original precision."""
+    pi = _single(math.pi)
+    ax, ay = abs(x), abs(y)
+    if ax == ay:
+        angle = 45.0
+    else:
+        ratio = _single(min(ax, ay) / max(ax, ay))
+        linear = _single(ratio * _single(math.pi / 4.0))
+        remainder = _single(ratio * _single(ratio - 1.0))
+        radians = linear - remainder * (0.2447 + 0.0663 * ratio)
+        degrees = radians * 180.0 / pi
+        angle = _single(90.0 - degrees if ay > ax else degrees)
+    if x <= 0.0:
+        return _single(180.0 + angle if y < 0.0 else 180.0 - angle)
+    return angle if y > 0.0 else _single(360.0 - angle)
+
+
+def calculate_standard_polar_tilt_azimuth(
+    dx_ant: float, dy_ant: float, model_id: int = 0,
+    pitch_x_mm: float = SP11_PITCH_X_MM, pitch_y_mm: float = SP11_PITCH_Y_MM,
+    flip_x: bool = False, flip_y: bool = False,
+) -> tuple[int, int]:
+    """Calculate the two angles after the standard ring centroid passes validation."""
+    inverse_length = _single(PEN_MODEL_GEOMETRY[pen_model_class(model_id)][0])
+    x = dx_ant * _single(pitch_x_mm)
+    y = dy_ant * _single(pitch_y_mm)
+    sin_tilt = max(TILT_DIST_MIN_MM, math.sqrt(x * x + y * y)) * inverse_length
+    tilt = (TILT_MAX_DEG if sin_tilt > 1.0
+            else min(TILT_MAX_DEG, max(0.0, math.asin(sin_tilt) * (180.0 / math.pi))))
+    azimuth = _standard_azimuth_degrees(_single(-x if flip_x else x), _single(y if flip_y else -y))
+    return int(tilt * 100.0), int(_single(azimuth * 100.0))
+
+
 def polar_to_cartesian_tilt_centideg(
     tilt_centideg: int,
     azimuth_centideg: int,
