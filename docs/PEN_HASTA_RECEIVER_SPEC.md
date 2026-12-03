@@ -188,8 +188,27 @@ OLED project block in the hash-checked local Windows DLL.
 The unit conversion rounds each centroid using the bank's single-precision
 scale, a fused multiply-add with a 0.5 offset, and truncation to an integer.
 The oracle supplies scales derived from Feature 06 geometry as test inputs.
-Full position replay still needs the runtime scales, branch selection,
-antenna boundary correction and final orientation.
+Full position replay still needs the runtime scales, branch selection and
+final orientation.
+
+For rows crossing an antenna boundary, Windows estimates the missing powers
+from a reference sample adjacent to the boundary. It uses the mode-specific
+gain for the low or high edge of that bank. The lower edge decreases from
+the usable boundary, and the upper edge decreases from the reported peak.
+The independent replay matched both the corrected and measured arrays on
+128 additional synthetic wire frames, across both edges and all four gain
+table modes. The measured array is zero outside the usable range.
+
+To enable edge correction in capture replay, extract tuning JSON with
+`tools/read_pen_tuning.py` and supply the known Windows edge mode for the
+capture. Edge mode is a Windows setting and must be supplied explicitly.
+It is independent of the JNR digital receiver mode and the interior centroid
+mode. Corrected rows contain `powers` and `measured_powers`.
+
+```sh
+python3 tools/inspect_pen_ccp.py --format spb-windows /private/capture.csv \
+  --position-edge-tuning /private/pen-tuning.json --position-edge-mode 0
+```
 
 The DFT peak helper scans a bounded range of the signed real and imaginary
 samples in a `0x5C` row. It picks the first sample with the largest `real² +

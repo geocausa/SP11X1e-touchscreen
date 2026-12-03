@@ -195,6 +195,41 @@ def scale_pen_antenna_centroid(centroid: float, units_per_antenna: float) -> int
     return int(math.fma(centroid, _f32(units_per_antenna), 0.5))
 
 
+def position_row_powers(
+    real: Sequence[int], imaginary: Sequence[int], first: int, peak: int,
+    low: int, high: int, edge_gains: tuple[float, float] | None = None,
+) -> tuple[list[int], list[int]] | None:
+    """Return the corrected and measured power of a complete nine-antenna row."""
+    last = first + 8
+    if (len(real) != 9 or len(imaginary) != 9 or
+            not (first <= peak <= last and low <= peak <= high)):
+        return None
+    powers = [r * r + i * i for r, i in zip(real, imaginary)]
+    if low <= first and last <= high:
+        return powers, powers.copy()
+    if edge_gains is None:
+        return None
+
+    edge = low if first < low else high
+    # The native reference sample uses a row index relative to the reported peak.
+    reference_index = edge - peak + 4
+    if not 0 <= reference_index < len(powers):
+        return None
+    reference = _f32(powers[reference_index])
+    low_gain, high_gain = map(_f32, edge_gains)
+    measured = powers.copy()
+    for index, antenna in enumerate(range(first, last + 1)):
+        if low <= antenna <= high:
+            continue
+        if antenna < low:
+            gain, shift = low_gain, low - antenna - 1
+        else:
+            gain, shift = high_gain, antenna - peak - 1
+        powers[index] = min(0xFFFFFFFF, int(_f32(_f32(gain / (1 << shift)) * reference)))
+        measured[index] = 0
+    return powers, measured
+
+
 def standard_tip_position(
     powers: Sequence[int], first_antenna: int, peak_antenna: int,
     exponent: float, units_per_antenna: float,

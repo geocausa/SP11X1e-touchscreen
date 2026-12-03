@@ -234,6 +234,35 @@ class PenCcpTests(unittest.TestCase):
         self.assertEqual(entry["line"], 2)
         self.assertEqual([window["slot"] for window in entry["windows"]], [2, 5])
 
+    def test_spb_windows_cli_replays_low_and_high_position_edges(self):
+        regions = record(0x5D, struct.pack("<4x4B4x", 0, 45, 0, 67))
+        selection = record(0x5A, struct.pack("<136x4B4xBBBx", 0, 0, 1, 1, 0, 7, 9))
+        low = struct.pack("<II18h4b", 0, 0, *range(5, 14), *([0] * 9), -2, 6, 2, 0)
+        high = struct.pack("<II18h4b", 0, 0, *range(1, 10), *([0] * 9), 63, 71, 67, 0)
+        dft = record(0x5C, struct.pack("<IBBHBB2x", 1, 2, 9, 0, 0, 7) + low * 2 + high * 2)
+        body = spb_body(regions + selection + dft)
+        config = {"project_id": 0x0C83, "position_edge_gains_by_mode": {"2": [[1.0, 0.0], [0.0, 0.5]]}}
+        default = next(replay_windows([(1, "rx", body)]))
+        self.assertNotIn("position_inputs", default["windows"][0])
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "capture.csv"
+            path.write_text("IoSpbPayloadTdStart,FromDevice\nIoSpbPayloadTdBuffer,0x" + body.hex())
+            tuning_path = Path(temp) / "pen-tuning.json"
+            tuning_path.write_text(json.dumps(config))
+            tool = Path(__file__).resolve().parents[1] / "tools/inspect_pen_ccp.py"
+            command = [sys.executable, str(tool), "--format", "spb-windows", "--position-edge-tuning",
+                       str(tuning_path), str(path)]
+            missing = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(missing.returncode, 2)
+            self.assertIn("must be used together", missing.stderr)
+            run = subprocess.run(command + ["--position-edge-mode", "2"],
+                                 capture_output=True, text=True, check=True)
+        low_row, high_row, _, _ = json.loads(run.stdout)["windows"][0]["position_inputs"]
+        self.assertEqual(low_row["powers"][:3], [24, 49, 49])
+        self.assertEqual(low_row["measured_powers"][:3], [0, 0, 49])
+        self.assertEqual(high_row["powers"][4:], [25, 12, 6, 3, 1])
+        self.assertEqual(high_row["measured_powers"][4:], [25, 0, 0, 0, 0])
+
     def test_pressure_replay_decodes_complete_same_section_frames(self):
         rows = [[0, 1], [2, 3], [4, 5], [None, 6], [None, 7], [None, 8]]
         config = {

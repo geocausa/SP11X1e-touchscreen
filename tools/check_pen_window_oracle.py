@@ -27,7 +27,8 @@ from tools.pen_hasta_prototype import (
     standard_tip_position,
 )
 from tools.read_pen_tuning import (
-    TUNING_FIELDS, carrier_pairs, read_pen_tuning, read_standard_position_exponents,
+    TUNING_FIELDS, carrier_pairs, read_pen_tuning, read_position_edge_gains,
+    read_standard_position_exponents,
 )
 
 ROUTE = 0x67080
@@ -259,25 +260,34 @@ def check_pressure_block_boundaries(oracle: WindowsPenOracle, packets: list[byte
 def check_position_rows(
     oracle: WindowsPenOracle, signal: WindowsSignalOracle, rng: random.Random,
     exponents: tuple[tuple[float, float], tuple[float, float]],
+    edge_gains: tuple[tuple[tuple[float, float], tuple[float, float]], ...],
 ) -> None:
-    """Trace selected complex rows from wire records through interior position math."""
+    """Trace wire rows through native power preparation and interior position math."""
     cpu = oracle.cpu
-    # The correction coefficients are read at entry. Fully in-range rows use their raw powers.
-    cpu.mem_write(oracle.base + 0x9090C0, struct.pack("<Q", SCRATCH + 0x2400))
-    cpu.mem_write(SCRATCH + 0x2400, bytes(400))
+    gain_table = struct.pack("<320x16f", *(gain for mode in edge_gains for pair in mode for gain in pair))
+    cpu.mem_write(SCRATCH + 0x2400, gain_table)
+    oracle.call(0x21578, SCRATCH + 0x2600, SCRATCH + 0x2400)
     cpu.mem_write(PEN_STATE + 5556, struct.pack("<HH", 46, 68))
     # Synthetic scale factors derived from panel geometry, in wire-bank order.
     scales = (100 * SP11_PITCH_Y_MM, 100 * SP11_PITCH_X_MM)
-    for case in range(128):
+    for case in range(256):
+        clipped = case >= 128
+        edge_mode = (case // 2) % len(edge_gains)
+        cpu.mem_write(oracle.base + 0x9090D0, bytes((edge_mode,)))
         window_type = 7 + case % 2
         selection = rng.sample(range(16), 4)
         ranges = (case % 4, 45 - case % 5, case % 6, 67 - case % 7)
         rows = []
         for bank in range(2):
             low, high = ranges[2 * bank:2 * bank + 2]
-            for _ in range(16):
-                first = rng.randrange(low, high - 7)
-                peak = rng.randrange(1, 8)
+            for row in range(16):
+                if clipped:
+                    outside = 1 + (case // 8 + row) % 4
+                    first = high - 8 + outside if (row + bank + case // 32) % 2 else low - outside
+                    peak = 4
+                else:
+                    first = rng.randrange(low, high - 7)
+                    peak = rng.randrange(1, 8)
                 real = [rng.randrange(-500, 501) for _ in range(9)]
                 imaginary = [rng.randrange(-500, 501) for _ in range(9)]
                 real[peak] = 1000 + rng.randrange(2000)
@@ -297,17 +307,22 @@ def check_position_rows(
         compare("position frame ready", cpu.reg_read(oracle.reg.UC_ARM64_REG_W0), 1, (case,))
         compare("position row selectors", tuple(cpu.mem_read(FRAME_INPUT + 0x12D8, 4)), tuple(selection), (case,))
         compare("position antenna limits", tuple(cpu.mem_read(FRAME_INPUT + 7, 4)), ranges, (case,))
-        expected = position_inputs_from_records([asdict(record) for record in parse_vendor(block)],
-                                               dft_fields(payload, include_bins=True))
+        expected = position_inputs_from_records(
+            [asdict(record) for record in parse_vendor(block)], dft_fields(payload, include_bins=True),
+            edge_gains[edge_mode] if clipped else None,
+        )
         if expected is None:
-            raise ValueError("synthetic position frame did not provide all four in-range rows")
+            raise ValueError(f"synthetic position frame {case} did not provide all four complete rows")
         oracle.call(0x35F28, PEN_STATE, PRESSURE_REPORT, FRAME_INPUT, instruction_limit=50000)
         compare("position peaks", list(cpu.mem_read(PEN_STATE + 5552, 4)),
                 [axis["peak_antenna"] for axis in expected], (case,))
-        for offset in (5264, 5408):
+        for offset, key in ((5264, "powers"), (5408, "measured_powers")):
             actual = struct.unpack("<36I", cpu.mem_read(PEN_STATE + offset, 144))
-            compare("position powers from wire", actual, tuple(power for row in expected for power in row["powers"]),
+            compare("position powers from wire", actual,
+                    tuple(power for row in expected for power in row.get(key, row["powers"])),
                     (case, offset))
+        if clipped:
+            continue
         primary = expected[:2]
         mode = (case // 2) % 2
         native_powers = struct.unpack("<18I", cpu.mem_read(PEN_STATE + 5264, 72))
@@ -330,7 +345,7 @@ def check_position_rows(
             compare("single-panel position scaling",
                     signal.scale_panel_position(native_centroids[axis], axis, scales[axis]),
                     units, (case, axis, mode))
-    print("Position preparation: both banks and both selected groups matched on 128 wire frames")
+    print("Position preparation: both banks and both groups matched on 128 interior and 128 edge wire frames")
     print("Interior tip position: both centroids and single-panel unit conversion matched on 128 wire frames")
 
 
@@ -530,7 +545,7 @@ def main() -> int:
         pressure_signals = check_fsk_pressure(WindowsFskOracle(args.dll), tuning)
         check_pressure_masks(oracle, rng, pressure_signals, tuning)
         check_position_rows(oracle, WindowsSignalOracle(args.dll), rng,
-                            read_standard_position_exponents(args.dll))
+                            read_standard_position_exponents(args.dll), read_position_edge_gains(args.dll))
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0

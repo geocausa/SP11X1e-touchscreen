@@ -20,6 +20,7 @@ PROJECT = 0x0C83
 TUNING_OFFSET = 0x20F0
 TUNING_LENGTH = 298
 STANDARD_POSITION_EXPONENTS = 0x2340
+POSITION_EDGE_GAINS = 0x5D0
 ROLE_TABLES = {0: (0xEC, 1), 1: (0xB4, 2), 2: (0xD0, 2), 4: (0x04, 8), 5: (0x68, 6)}
 TUNING_FIELDS = {
     "fsk_power_gain": 248,
@@ -56,6 +57,13 @@ def read_standard_position_exponents(dll: Path) -> tuple[tuple[float, float], tu
     return (bank0_mode0, bank1_mode0), (bank0_mode1, bank1_mode1)
 
 
+def read_position_edge_gains(dll: Path) -> tuple[tuple[tuple[float, float], tuple[float, float]], ...]:
+    """Read low/high gain pairs for both banks of position edge modes 0 through 3."""
+    fields = _read_project_fields(dll, POSITION_EDGE_GAINS, 64)
+    return tuple(((low0, high0), (low1, high1))
+                 for low0, high0, low1, high1 in struct.iter_unpack("<4f", fields))
+
+
 def carrier_pairs(tuning: bytes, role: int) -> tuple[tuple[int | None, int | None], ...]:
     if role not in ROLE_TABLES:
         return ()
@@ -81,7 +89,8 @@ def main() -> int:
         result = {"project_id": PROJECT, "carrier_pairs_by_role": {
             role: carrier_pairs(tuning, role) for role in ROLE_TABLES
         }, "settings": {name: tuning[offset] for name, offset in TUNING_FIELDS.items()},
-            "standard_position_exponents_by_mode": dict(enumerate(read_standard_position_exponents(args.dll)))}
+            "standard_position_exponents_by_mode": dict(enumerate(read_standard_position_exponents(args.dll))),
+            "position_edge_gains_by_mode": dict(enumerate(read_position_edge_gains(args.dll)))}
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     print(json.dumps(result, indent=2))

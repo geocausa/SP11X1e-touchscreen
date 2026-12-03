@@ -20,7 +20,9 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.analyze_spb_etw_csv import iter_buffers
-from tools.pen_hasta_prototype import FskTone, SlotAllocator, decode_pressure_fsk, parse_ccp_magnitude_section
+from tools.pen_hasta_prototype import (
+    FskTone, SlotAllocator, decode_pressure_fsk, parse_ccp_magnitude_section, position_row_powers,
+)
 
 HEAT_REPORT_IDS = frozenset((0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x12, 0x1A, 0x1C))
 MAX_BYTES = 8192
@@ -315,8 +317,25 @@ def decode_pressure_records(
                                gain=tuning.gain, lone_power_scale=tuning.lone_power_scale)
 
 
-def position_inputs_from_records(records: list[dict], window: dict) -> list[dict] | None:
-    """Extract the two selected position rows per bank when all samples are in range."""
+def position_edge_gains_from_json(data: object, mode: int) -> tuple[tuple[float, float], tuple[float, float]]:
+    if not isinstance(data, dict) or data.get("project_id") != 0x0C83:
+        raise ValueError("expected position edge tuning for OLED project 0x0C83")
+    try:
+        banks = tuple(tuple(bank) for bank in data["position_edge_gains_by_mode"][str(mode)])
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"missing OLED position edge gains for mode {mode}") from exc
+    if (len(banks) != 2 or any(len(bank) != 2 for bank in banks)
+            or any(type(gain) not in (int, float) or not 0 <= gain <= 2**32
+                   for bank in banks for gain in bank)):
+        raise ValueError("invalid OLED position edge gains")
+    return banks[0], banks[1]
+
+
+def position_inputs_from_records(
+    records: list[dict], window: dict,
+    edge_gains: tuple[tuple[float, float], tuple[float, float]] | None = None,
+) -> list[dict] | None:
+    """Extract both selected position rows per bank, with optional edge correction."""
     if window["window_type"] not in (7, 8) or any(record["kind"] == 0x63 for record in records):
         return None
     selection = [record["fields"] for record in records if record["kind"] == 0x5A
@@ -335,17 +354,24 @@ def position_inputs_from_records(records: list[dict], window: dict) -> list[dict
         row = bank_rows[frequency]
         first, last, peak, _ = row["antenna_indices"]
         low, high = ranges[bank]
-        if not (low <= first <= peak <= last <= high and last - first == 8):
+        if last - first != 8:
             return None
-        powers = [real * real + imaginary * imaginary
-                  for real, imaginary in zip(row["real"], row["imaginary"])]
-        inputs.append(dict(bank=bank, frequency_row=frequency, first_antenna=first,
-                           peak_antenna=peak, powers=powers))
+        row_powers = position_row_powers(row["real"], row["imaginary"], first, peak, low, high,
+                                         None if edge_gains is None else edge_gains[bank])
+        if row_powers is None:
+            return None
+        powers, measured = row_powers
+        entry = dict(bank=bank, frequency_row=frequency, first_antenna=first,
+                     peak_antenna=peak, powers=powers)
+        if first < low or last > high:
+            entry["measured_powers"] = measured
+        inputs.append(entry)
     return inputs
 
 
 def replay_windows(
     buffers: Iterable[tuple[int, str, bytes]], *, pressure_tuning: PressureFskTuning | None = None,
+    position_edge_gains: tuple[tuple[float, float], tuple[float, float]] | None = None,
 ) -> Iterator[dict]:
     """Return DFT windows and pen receiver metadata with their capture locations."""
     slots = SlotAllocator()
@@ -365,7 +391,7 @@ def replay_windows(
                     if "records" in section}
         for window in windows:
             records_in_section = sections[window["section_offset"]]
-            position = position_inputs_from_records(records_in_section, window)
+            position = position_inputs_from_records(records_in_section, window, position_edge_gains)
             if position is not None:
                 window["position_inputs"] = position
             if pressure_tuning is not None:
@@ -459,16 +485,29 @@ def main() -> int:
                         default="report")
     parser.add_argument("--pressure-tuning", type=Path,
                         help="add decoded pressure FSK signals to spb-windows using local OLED tuning JSON")
+    parser.add_argument("--position-edge-tuning", type=Path,
+                        help="correct edge rows in spb-windows using local OLED tuning JSON")
+    parser.add_argument("--position-edge-mode", type=int, choices=range(4),
+                        help="select the recorded Windows edge tuning mode (0–3)")
     args = parser.parse_args()
     if args.pressure_tuning is not None and args.format != "spb-windows":
         parser.error("--pressure-tuning requires --format spb-windows")
+    if (args.position_edge_tuning is None) != (args.position_edge_mode is None):
+        parser.error("--position-edge-tuning and --position-edge-mode must be used together")
+    if args.position_edge_tuning is not None and args.format != "spb-windows":
+        parser.error("--position-edge-tuning requires --format spb-windows")
     try:
         if args.format == "spb-windows":
             tuning = None
             if args.pressure_tuning is not None:
                 tuning = PressureFskTuning.from_json(json.loads(args.pressure_tuning.read_text()))
+            gains = None
+            if args.position_edge_tuning is not None:
+                gains = position_edge_gains_from_json(json.loads(args.position_edge_tuning.read_text()),
+                                                     args.position_edge_mode)
             pen_data_found = errors_found = False
-            for entry in replay_windows(iter_buffers(args.input), pressure_tuning=tuning):
+            for entry in replay_windows(iter_buffers(args.input), pressure_tuning=tuning,
+                                        position_edge_gains=gains):
                 pen_data_found |= "windows" in entry
                 errors_found |= "error" in entry
                 print(json.dumps(entry))
