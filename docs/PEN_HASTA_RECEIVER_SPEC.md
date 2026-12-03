@@ -51,12 +51,15 @@ Offset  Size  Field
 | :---: | --- | --- |
 | `0x57` | General pen frame metadata | **64 bytes (`0x40`)**: `+0x04 u32 FrameCounter`, `+0x08 u32 Timestamp`, `+0x0C u16 CycleMode`, `+0x0E u8 LfGain`, `+0x0F u8 HfGain`. |
 | `0x58` | Pen JNR metadata | **96-byte payload**. Frequency masks are little-endian `u16` values at payload offsets 50 and 52 in DFT wire-bank order. |
+| `0x59` | Noise and reference amplitudes | **64-byte payload** containing 32 little-endian `u16` values. |
+| `0x5A` | Window selection and reference powers | **148-byte payload** beginning with 32 little-endian `u32` values. Window type and ID are at payload offsets 145 and 146. |
 | `0x5B` | Antenna magnitude arrays | **`(shortAnt + longAnt + 2) * 4` bytes** (or half-resolution `((short>>1) + (long>>1) + 2) * 4`). On SP11 OLED (`46x68`): 8-byte prefix (`+0x08 u8` mode/flags) followed by `u32[46]` short-axis (row) magnitudes and `u32[68]` long-axis (column) magnitudes. |
 | `0x5C` | Complex DFT window | **`12 + 96 * NumOfFreq` bytes**: `+0x04 u32 Timestamp`, `+0x08 u8 NumOfFreq`, `+0x09 u8 WindowId`, `+0x0A u16 Status`, `+0x0C u8 Meta`, `+0x0D u8 WindowType`, followed at `+0x10` by two axis banks of `48 * NumOfFreq` bytes each (`48` bytes per frequency bin; `u32` squared power at entry `+0x04`). |
 | `0x5F` | Window metadata | **16-byte payload**. Window ID and type at payload offsets 4 and 5. Two auxiliary bytes follow. |
 | `0x62` | Pen detection | **16-byte payload**. Chip index, window ID, and window type at payload offsets 12, 13, and 14. |
 | `0x63` | Pen lift notification | `+0x04` lift reason code (triggers state-machine reset to `WaitForPen`). |
 | `0x80` | Pen JNR metadata v2 | **100-byte payload**. Frequency masks are little-endian `u32` values at payload offsets 52 and 56 in DFT wire-bank order. |
+| `0x81` | Digital reference thresholds | **16-byte payload** containing eight little-endian `u16` values. |
 
 ### 2.2 `WindowType` to Role & Slot Allocation
 
@@ -85,7 +88,7 @@ pen-lift record, or a malformed routing record until another type 6 is seen.
 The frame builder accepts a pressure slot once the four routed records have
 set its readiness bits. JNR, `0x59` noise data, and `0x5E` antenna data set
 the three required frame-level bits. The `0x5F` handler provides the role that
-the digital pressure receiver uses. The verifier first checks eight record
+the digital pressure receiver uses. The verifier first checks nine record
 handlers against the original Windows dispatch table, then compares 256
 `0x62` packets and feeds all required records through the pressure frame builder.
 
@@ -108,8 +111,9 @@ python3 tools/inspect_pen_ccp.py --format spb-windows /private/capture.csv
 python3 tools/check_pen_window_oracle.py /private/TouchPenProcessor0C83.dll
 ```
 
-The first command emits one JSON line per HEAT report carrying a DFT window or
-JNR metadata, plus stream reset and parse-error markers. Each window includes its source CSV
+The first command emits one JSON line per HEAT report carrying a DFT window,
+JNR metadata, or reference measurements, plus stream reset and parse-error markers.
+Each window includes its source CSV
 line through the enclosing report, wire slot if known, scan time, optional frame
 counter, and raw measurements. The second command verifies the candidate slot
 router and wire extraction against the same hash-checked OEM DLL used by the
@@ -124,8 +128,10 @@ digital receiver call to check its input. A second pass runs the
 original pressure entry point and matches the final internal pressure on all
 256 packet pairs. In 128 cases the original descriptor builder and FSK
 receiver decode bits and signed correlations from the same assembled DFT rows
-that supply coarse pressure. The fixture supplies the upstream reference
-measurements. The other 128 cases use
+that supply coarse pressure. In those cases the original handlers also read
+the amplitudes, powers, and thresholds from `0x59`, `0x5A`, and `0x81` records.
+Replay preserves these arrays under `reference` at their source records.
+The other 128 cases use
 prepared correlations to test confidence boundaries. Replay preserves each JNR
 record location and the full mask width. Record timing still needs
 confirmation against a live pen recording before a replay can assign masks

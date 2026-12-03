@@ -28,6 +28,7 @@ READ_WINDOW_META = 0x6B0D0
 READ_DETECTION = 0x6A090
 READ_NOISE = 0x6B4B0
 READ_ANTENNAS = 0x6B630
+READ_THRESHOLDS = 0x6AEC0
 REPLAY_STATE = SCRATCH + 0xA000
 WIRE = SCRATCH + 0x3200
 SLOT_STRIDE = 3560
@@ -97,7 +98,7 @@ def check_registered_handlers(oracle: WindowsPenOracle) -> None:
     def stop_after_registration(cpu, _address, _size, _data):
         cpu.reg_write(oracle.reg.UC_ARM64_REG_PC, STOP)
 
-    stop_address = oracle.base + 0x674DC
+    stop_address = oracle.base + 0x6750C
     hook = oracle.cpu.hook_add(UC_HOOK_CODE, stop_after_registration, begin=stop_address, end=stop_address)
     try:
         oracle.cpu.reg_write(oracle.reg.UC_ARM64_REG_X19, REPLAY_STATE)
@@ -106,7 +107,7 @@ def check_registered_handlers(oracle: WindowsPenOracle) -> None:
         oracle.cpu.hook_del(hook)
     handlers = {
         **READ_JNR, 0x59: READ_NOISE, 0x5A: READ_WINDOW_SELECTION, 0x5C: READ_DFT,
-        0x5E: READ_ANTENNAS, 0x5F: READ_WINDOW_META, 0x62: READ_DETECTION,
+        0x5E: READ_ANTENNAS, 0x5F: READ_WINDOW_META, 0x62: READ_DETECTION, 0x81: READ_THRESHOLDS,
     }
     for kind, rva in handlers.items():
         address, = struct.unpack("<Q", oracle.cpu.mem_read(REPLAY_STATE + 0x5A + kind * 8, 8))
@@ -146,11 +147,6 @@ def check_detection_routing(oracle: WindowsPenOracle, rng: random.Random) -> Non
 def decode_frame_pressure_symbols(oracle: WindowsPenOracle, signal: PressureSignal) -> None:
     """Run the original descriptor builder and digital receiver on the assembled DFT rows."""
     cpu = oracle.cpu
-    # Supply measurements from the upstream reference stages.
-    cpu.mem_write(FRAME_INPUT + 0x30, struct.pack("<32H", *(30,) * 32))
-    powers = [tone.power_at(4) for tone in signal.tones]
-    cpu.mem_write(FRAME_INPUT + 0xB4C, struct.pack("<32I", *(powers * 2)))
-    cpu.mem_write(FRAME_INPUT + 0x1300, struct.pack("<8H", *(1,) * 8))
     cpu.mem_write(SCRATCH, bytes(1500))
     oracle.call(0x262C0, SCRATCH, FSK_FRAME, FSK_CONFIG, 0, 0)
     oracle.call(0x26830, SCRATCH, FRAME_INPUT, FSK_FRAME, FSK_DESCRIPTOR)
@@ -176,23 +172,38 @@ def make_pressure_payload(powers: list[list[int]], signal: PressureSignal | None
     return header + b"".join(rows)
 
 
-def assemble_pressure_frame(oracle: WindowsPenOracle, dft_payload: bytes, case: int) -> None:
+def assemble_pressure_frame(
+    oracle: WindowsPenOracle, dft_payload: bytes, signal: PressureSignal | None, case: int,
+) -> None:
     cpu = oracle.cpu
     for slot in range(7):
         cpu.mem_write(REPLAY_STATE + SLOT_BASE + slot * SLOT_STRIDE, bytes(4))
     chip = case % 9
+    if signal is None:
+        powers = [2**32 - 1 - case * 32 - row for row in range(32)]
+        amplitudes = [2**16 - 1 - case * 32 - row for row in range(32)]
+        thresholds = [case * 8 + index for index in range(8)]
+    else:
+        powers = [tone.power_at(4) for tone in signal.tones] * 2
+        amplitudes = [30] * 32
+        thresholds = [1] * 8
+    selection_payload = struct.pack("<32I16xBBBx", *powers, 0, 11, case)
     records = (
-        (0x5A, READ_WINDOW_SELECTION, bytes(145) + bytes((11, case, 0))),
+        (0x5A, READ_WINDOW_SELECTION, selection_payload),
         (0x5C, READ_DFT, dft_payload),
         (0x62, READ_DETECTION, struct.pack("<12xBBBx", chip, case, 11)),
         (0x5F, READ_WINDOW_META, struct.pack("<4xBBB9x", case, 11, chip)),
-        (0x59, READ_NOISE, bytes(64)),
+        (0x59, READ_NOISE, struct.pack("<32H", *amplitudes)),
         (0x5E, READ_ANTENNAS, bytes(28)),
+        (0x81, READ_THRESHOLDS, struct.pack("<8H", *thresholds)),
     )
+    reference = {}
     for kind, rva, payload in records:
         packet = struct.pack("<BBH", kind, 0, len(payload)) + payload
         if kind == 0x5F:
             metadata = parse_vendor(packet)[0].fields
+        if kind in (0x59, 0x5A, 0x81):
+            reference.update(parse_vendor(packet)[0].fields)
         cpu.mem_write(WIRE, packet)
         oracle.call(rva, REPLAY_STATE, WIRE)
     slot = REPLAY_STATE + SLOT_BASE + 5 * SLOT_STRIDE
@@ -205,6 +216,11 @@ def assemble_pressure_frame(oracle: WindowsPenOracle, dft_payload: bytes, case: 
     oracle.call(0x67730, REPLAY_STATE)
     compare("pressure frame ready", cpu.reg_read(oracle.reg.UC_ARM64_REG_W0), 1, (case,))
     compare("pressure role from metadata", cpu.mem_read(FRAME_INPUT + 24, 1)[0], 5, (case,))
+    for name, offset, layout in (("reference_amplitudes", 0x30, "<32H"),
+                                 ("reference_powers", 0xB4C, "<32I"),
+                                 ("reference_thresholds", 0x1300, "<8H")):
+        actual = struct.unpack(layout, cpu.mem_read(FRAME_INPUT + offset, struct.calcsize(layout)))
+        compare(name, actual, reference[name], (case,))
 
 
 def check_pressure_masks(
@@ -290,7 +306,7 @@ def check_pressure_masks(
 
             powers = [[rng.randrange(2**32) for _ in range(6)] for _ in range(2)]
             dft_payload = make_pressure_payload(powers, signal, count)
-            assemble_pressure_frame(oracle, dft_payload, count)
+            assemble_pressure_frame(oracle, dft_payload, signal, count)
             cpu.mem_write(PRESSURE_INPUT + 656, struct.pack("<Q", FRAME_INPUT + 0x54C))
             cpu.mem_write(PRESSURE_INPUT + 772, b"\x01")
             cpu.mem_write(PRESSURE_STATE, bytes(96))
@@ -352,8 +368,8 @@ def check_pressure_masks(
             )
             compare("final pressure", actual, scale_pressure_internal(refined), (kind, count, mode))
             count += 1
-    print(f"Pressure and refinement routing: {count} synthetic JNR and DFT pairs matched in both modes")
-    print(f"Final pressure: {count} raw packet pairs matched, {count // 2} with FSK decoded from the same DFT frame")
+    print(f"Pressure and refinement routing: {count} synthetic wire frames matched in both modes")
+    print(f"Final pressure: {count} wire frames matched, {count // 2} with FSK decoded from the same DFT frame")
 
 
 def main() -> int:

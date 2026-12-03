@@ -30,11 +30,14 @@ DFT_BIN = struct.Struct("<II18h4b")
 MAX_DFT_BINS = 16
 ROUTED_RECORDS = frozenset((0x5A, 0x5C, 0x5F, 0x62))
 JNR_RECORDS = {0x58: (0x60, "<HH", 50, 92), 0x80: (0x64, "<II", 52, 98)}
+REFERENCE_ARRAYS = {0x59: ("reference_amplitudes", struct.Struct("<32H")),
+                    0x81: ("reference_thresholds", struct.Struct("<8H"))}
+REFERENCE_RECORDS = REFERENCE_ARRAYS.keys() | {0x5A}
 RECORD_NAMES = {
     0x57: "pen_general", 0x58: "pen_jnr", 0x59: "pen_noise",
     0x5A: "pen_selection", 0x5B: "pen_magnitude", 0x5C: "pen_dft",
     0x5D: "pen_regions", 0x5E: "pen_antennas", 0x5F: "pen_window",
-    0x62: "pen_detection", 0x63: "pen_lift", 0x80: "pen_jnr_v2",
+    0x62: "pen_detection", 0x63: "pen_lift", 0x80: "pen_jnr_v2", 0x81: "pen_thresholds",
 }
 
 
@@ -114,9 +117,14 @@ def parse_vendor(data: bytes, *, include_dft_bins: bool = False) -> list[Record]
                 bank0, bank1 = struct.unpack_from(layout, data, start + mask_offset)
                 fields = dict(bank0_frequency_mask=bank0, bank1_frequency_mask=bank1,
                               digital_receiver_mode=data[start + mode_offset])
+        elif kind in REFERENCE_ARRAYS:
+            name, layout = REFERENCE_ARRAYS[kind]
+            if size == layout.size:
+                fields = {name: layout.unpack_from(data, start)}
         elif kind == 0x5A and size == 0x94:
             selection, window_type, window = struct.unpack_from("<BBB", data, start + 144)
-            fields = dict(selection=selection, window=window, window_type=window_type)
+            fields = dict(selection=selection, window=window, window_type=window_type,
+                          reference_powers=struct.unpack_from("<32I", data, start))
         elif kind == 0x5B:
             try:
                 magnitude = parse_ccp_magnitude_section(data[offset:end])
@@ -227,7 +235,7 @@ def route_windows(report: dict, slots: SlotAllocator) -> list[dict]:
 
 
 def replay_windows(buffers: Iterable[tuple[int, str, bytes]]) -> Iterator[dict]:
-    """Return DFT windows and JNR metadata with their capture locations."""
+    """Return DFT windows and pen receiver metadata with their capture locations."""
     slots = SlotAllocator()
     for line, body in iter_spb_heat(buffers):
         if body is None:
@@ -246,7 +254,10 @@ def replay_windows(buffers: Iterable[tuple[int, str, bytes]]) -> Iterator[dict]:
         jnr = [dict(kind=record["kind"], section_offset=offset, record_offset=record["offset"],
                     **record["fields"])
                for offset, record in records if record["kind"] in JNR_RECORDS and record["fields"]]
-        if not (windows or jnr):
+        reference = [dict(kind=record["kind"], section_offset=offset, record_offset=record["offset"],
+                          **record["fields"])
+                     for offset, record in records if record["kind"] in REFERENCE_RECORDS and record["fields"]]
+        if not (windows or jnr or reference):
             continue
         frame_counter = next((record["fields"]["frame"] for _, record in records
                               if record["kind"] == 0x57), None)
@@ -256,6 +267,8 @@ def replay_windows(buffers: Iterable[tuple[int, str, bytes]]) -> Iterator[dict]:
                      windows=windows)
         if jnr:
             event["jnr"] = jnr
+        if reference:
+            event["reference"] = reference
         yield event
 
 
@@ -290,7 +303,7 @@ def summarize_spb(buffers: Iterable[tuple[int, str, bytes]]) -> dict:
                 has_pen_record = True
                 records[f"0x{kind:02x}"] += 1
                 fields = item["fields"]
-                if (kind in (0x5A, 0x5B, 0x5C, 0x5F) or kind in JNR_RECORDS) and not fields:
+                if (kind in (0x5B, 0x5C, 0x5F) or kind in JNR_RECORDS or kind in REFERENCE_RECORDS) and not fields:
                     unfamiliar_layouts[f"0x{kind:02x}/{item['size']}"] += 1
                 if "window_type" in fields:
                     window_types[f"0x{kind:02x}/{fields['window_type']}"] += 1

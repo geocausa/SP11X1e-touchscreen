@@ -152,6 +152,28 @@ class PenCcpTests(unittest.TestCase):
         self.assertEqual(events[2]["jnr"][0]["bank0_frequency_mask"], 0b001101)
         self.assertEqual(events[2]["jnr"][0]["digital_receiver_mode"], 3)
 
+    def test_replay_preserves_reference_tables_at_their_source_records(self):
+        amplitudes = tuple(range(0xFFE0, 0x10000))
+        powers = tuple(range(0xFFFF_FFE0, 0x1_0000_0000))
+        thresholds = (1, 4096, 0xFFFF, 32768, 255, 256, 128, 0)
+        noise = record(0x59, struct.pack("<32H", *amplitudes))
+        selection = record(0x5A, struct.pack("<32I16xBBBx", *powers, 7, 11, 12))
+        limits = record(0x81, struct.pack("<8H", *thresholds))
+        before, after = replay_windows([
+            (1, "rx", spb_body(noise + limits)),
+            (2, "rx", spb_body(selection + dft_record(11, 12))),
+        ])
+        self.assertEqual(before["windows"], [])
+        self.assertEqual(before["reference"][0]["reference_amplitudes"], amplitudes)
+        self.assertEqual(before["reference"][1]["record_offset"], len(noise))
+        self.assertEqual(before["reference"][1]["reference_thresholds"], thresholds)
+        self.assertEqual(len(after["reference"]), 1)
+        self.assertEqual(after["reference"][0]["reference_powers"], powers)
+        self.assertEqual(after["reference"][0]["window"], 12)
+        self.assertEqual(after["windows"][0]["slot"], 5)
+        for kind, size in ((0x59, 64), (0x5A, 148), (0x81, 16)):
+            self.assertEqual(parse_vendor(record(kind, bytes(size - 1)))[0].fields, {})
+
     def test_replay_ties_windows_to_wire_order_and_drops_latch_on_resets(self):
         selection = record(0x5A, bytes(144) + bytes((0, 6, 5, 0)))
         meta = record(0x5F, struct.pack("<IBBBB4xBBBx", 10, 44, 10, 2, 0, 8, 99, 8))
