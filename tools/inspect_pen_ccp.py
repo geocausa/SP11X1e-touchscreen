@@ -29,6 +29,7 @@ DFT_HEADER_BYTES = 12
 DFT_BIN = struct.Struct("<II18h4b")
 MAX_DFT_BINS = 16
 ROUTED_RECORDS = frozenset((0x5A, 0x5C, 0x5F, 0x62))
+JNR_RECORDS = {0x58: (0x60, "<HH", 50), 0x80: (0x64, "<II", 52)}
 RECORD_NAMES = {
     0x57: "pen_general", 0x58: "pen_jnr", 0x59: "pen_noise",
     0x5A: "pen_selection", 0x5B: "pen_magnitude", 0x5C: "pen_dft",
@@ -107,6 +108,11 @@ def parse_vendor(data: bytes, *, include_dft_bins: bool = False) -> list[Record]
                 raise ValueError("unsupported pen general payload size")
             frame, timestamp, cycle, lf, hf = struct.unpack_from("<IIHBB", data, start)
             fields = dict(frame=frame, timestamp=timestamp, cycle=cycle, lf_gain=lf, hf_gain=hf)
+        elif kind in JNR_RECORDS:
+            supported_size, layout, mask_offset = JNR_RECORDS[kind]
+            if size == supported_size:
+                bank0, bank1 = struct.unpack_from(layout, data, start + mask_offset)
+                fields = dict(bank0_frequency_mask=bank0, bank1_frequency_mask=bank1)
         elif kind == 0x5A and size == 0x94:
             selection, window_type, window = struct.unpack_from("<BBB", data, start + 144)
             fields = dict(selection=selection, window=window, window_type=window_type)
@@ -220,7 +226,7 @@ def route_windows(report: dict, slots: SlotAllocator) -> list[dict]:
 
 
 def replay_windows(buffers: Iterable[tuple[int, str, bytes]]) -> Iterator[dict]:
-    """Return native DFT windows with their capture location and routing state."""
+    """Return DFT windows and JNR metadata with their capture locations."""
     slots = SlotAllocator()
     for line, body in iter_spb_heat(buffers):
         if body is None:
@@ -234,14 +240,22 @@ def replay_windows(buffers: Iterable[tuple[int, str, bytes]]) -> Iterator[dict]:
             yield dict(line=line, error=str(exc))
             continue
         windows = route_windows(report, slots)
-        if windows:
-            frame_counter = next((record["fields"]["frame"] for section in report["sections"]
-                                  for record in section.get("records", [])
-                                  if record["kind"] == 0x57), None)
-            yield dict(line=line, scan_time=report["scan_time"], report_id=report["report_id"],
-                       frame_counter=frame_counter,
-                       finger_section=any(s["kind"] == 0x0100 for s in report["sections"]),
-                       windows=windows)
+        records = [(section["offset"], record) for section in report["sections"]
+                   for record in section.get("records", [])]
+        jnr = [dict(kind=record["kind"], section_offset=offset, record_offset=record["offset"],
+                    **record["fields"])
+               for offset, record in records if record["kind"] in JNR_RECORDS and record["fields"]]
+        if not (windows or jnr):
+            continue
+        frame_counter = next((record["fields"]["frame"] for _, record in records
+                              if record["kind"] == 0x57), None)
+        event = dict(line=line, scan_time=report["scan_time"], report_id=report["report_id"],
+                     frame_counter=frame_counter,
+                     finger_section=any(s["kind"] == 0x0100 for s in report["sections"]),
+                     windows=windows)
+        if jnr:
+            event["jnr"] = jnr
+        yield event
 
 
 def summarize_spb(buffers: Iterable[tuple[int, str, bytes]]) -> dict:
@@ -275,7 +289,7 @@ def summarize_spb(buffers: Iterable[tuple[int, str, bytes]]) -> dict:
                 has_pen_record = True
                 records[f"0x{kind:02x}"] += 1
                 fields = item["fields"]
-                if kind in (0x5A, 0x5B, 0x5C, 0x5F) and not fields:
+                if (kind in (0x5A, 0x5B, 0x5C, 0x5F) or kind in JNR_RECORDS) and not fields:
                     unfamiliar_layouts[f"0x{kind:02x}/{item['size']}"] += 1
                 if "window_type" in fields:
                     window_types[f"0x{kind:02x}/{fields['window_type']}"] += 1
@@ -303,12 +317,12 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.format == "spb-windows":
-            windows_found = errors_found = False
+            pen_data_found = errors_found = False
             for entry in replay_windows(iter_buffers(args.input)):
-                windows_found |= "windows" in entry
+                pen_data_found |= "windows" in entry
                 errors_found |= "error" in entry
                 print(json.dumps(entry))
-            return 1 if errors_found or not windows_found else 0
+            return 1 if errors_found or not pen_data_found else 0
         if args.format == "spb-csv":
             result = summarize_spb(iter_buffers(args.input))
             print(json.dumps(result, indent=2))

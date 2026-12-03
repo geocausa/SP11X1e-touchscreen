@@ -50,11 +50,13 @@ Offset  Size  Field
 | `SectionId` | Role | Exact Payload Size / Layout |
 | :---: | --- | --- |
 | `0x57` | General pen frame metadata | **64 bytes (`0x40`)**: `+0x04 u32 FrameCounter`, `+0x08 u32 Timestamp`, `+0x0C u16 CycleMode`, `+0x0E u8 LfGain`, `+0x0F u8 HfGain`. |
+| `0x58` | Pen JNR metadata | **96-byte payload**. Frequency masks are little-endian `u16` values at payload offsets 50 and 52 in DFT wire-bank order. |
 | `0x5B` | Antenna magnitude arrays | **`(shortAnt + longAnt + 2) * 4` bytes** (or half-resolution `((short>>1) + (long>>1) + 2) * 4`). On SP11 OLED (`46x68`): 8-byte prefix (`+0x08 u8` mode/flags) followed by `u32[46]` short-axis (row) magnitudes and `u32[68]` long-axis (column) magnitudes. |
-| `0x5C` | Complex DFT window | **`12 + 96 * NumOfFreq` bytes**: `+0x04 u32 Timestamp`, `+0x08 u8 NumOfFreq`, `+0x09 u8 WindowId`, `+0x0A u16 Status/Mask`, `+0x0C u8 Meta`, `+0x0D u8 WindowType`, followed at `+0x10` by two axis banks of `48 * NumOfFreq` bytes each (`48` bytes per frequency bin; `u32` squared power at entry `+0x04`). |
+| `0x5C` | Complex DFT window | **`12 + 96 * NumOfFreq` bytes**: `+0x04 u32 Timestamp`, `+0x08 u8 NumOfFreq`, `+0x09 u8 WindowId`, `+0x0A u16 Status`, `+0x0C u8 Meta`, `+0x0D u8 WindowType`, followed at `+0x10` by two axis banks of `48 * NumOfFreq` bytes each (`48` bytes per frequency bin; `u32` squared power at entry `+0x04`). |
 | `0x5F` | Window metadata | **16 bytes (`0x10`)**: `+0x04 u32 Meta`, `+0x08 u8 WindowId`, `+0x09 u8 WindowType`, `+0x0A u8 Aux0`, `+0x0B u8 Aux1`. |
 | `0x62` | Pen detection | **16 bytes (`0x10`)**: `+0x04..+0x0F` detection metrics, `+0x10 u8 ChipIdx (<9)`, `+0x11 u8 WindowId`, `+0x12 u8 WindowType (<17)`. |
 | `0x63` | Pen lift notification | `+0x04` lift reason code (triggers state-machine reset to `WaitForPen`). |
+| `0x80` | Pen JNR metadata v2 | **100-byte payload**. Frequency masks are little-endian `u32` values at payload offsets 52 and 56 in DFT wire-bank order. |
 
 ### 2.2 `WindowType` to Role & Slot Allocation
 
@@ -86,24 +88,28 @@ and four signed antenna bytes. The row shape also appears in the
 [IPTSD DFT protocol description](https://github.com/linux-surface/iptsd/blob/master/src/ipts/protocol/dft.hpp).
 The packet envelope and slot state here come from the MSHW0485 driver. Replay
 limits each bank to 16 bins and preserves the 16-bit window status as a raw
-value. The mapping from that state to the pressure algorithm’s per-bank valid
-masks still needs verification.
+value. The pressure decoder gets its per-bank frequency masks from the JNR
+metadata. Windows’ JNR handlers place the masks in the prepared frame, and
+the pressure input builder copies them to its two bank fields.
 
 ```sh
 python3 tools/inspect_pen_ccp.py --format spb-windows /private/capture.csv
 python3 tools/check_pen_window_oracle.py /private/TouchPenProcessor0C83.dll
 ```
 
-The first command emits one JSON line per HEAT report carrying a DFT window,
-plus stream reset and parse-error markers. Each window includes its source CSV
+The first command emits one JSON line per HEAT report carrying a DFT window or
+JNR metadata, plus stream reset and parse-error markers. Each window includes its source CSV
 line through the enclosing report, wire slot if known, scan time, optional frame
 counter, and raw measurements. The second command verifies the candidate slot
 router and wire extraction against the same hash-checked OEM DLL used by the
 pressure tests. It matched 518 synthetic routing calls and 187 synthetic DFT
 packets, including zero and 16 bins per bank, routed bank contents, and
 unrecognized window types. This test establishes the bytes the Windows handler
-copies and the slots it selects. It leaves the meaning of live antenna signals
-and the final pen event mapping to downstream validation.
+copies and the slots it selects. Another 256 synthetic JNR packets matched
+from the original wire handlers through the pressure input builder. Replay
+preserves the JNR record location and the full mask width. Record timing still
+needs confirmation against a live pen recording before a replay can assign
+masks across different reports.
 
 ---
 
