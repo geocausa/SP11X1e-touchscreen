@@ -129,13 +129,13 @@ def parse_vendor(data: bytes, *, include_dft_bins: bool = False) -> list[Record]
         elif kind == 0x5C:
             fields = dft_fields(data[start:end], include_bins=include_dft_bins)
         elif kind == 0x5F and size == 0x10:
-            meta, window, window_type, aux0, aux1 = struct.unpack_from("<IBBBB", data, start)
-            fields = dict(meta=meta, window=window, window_type=window_type,
-                          aux0=aux0, aux1=aux1)
+            meta, = struct.unpack_from("<I", data, start)
+            chip, window, window_type = struct.unpack_from("<BBB", data, start + 12)
+            fields = dict(meta=meta, window=window, window_type=window_type, chip=chip)
         elif kind == 0x62:
             if size != 0x10:
                 raise ValueError("unsupported pen detection payload size")
-            chip, window, window_type = struct.unpack_from("<BBB", data, start + 12)
+            window, window_type, chip = struct.unpack_from("<BBB", data, start + 4)
             # Preserve raw metadata; these ranges are hypotheses to check on
             # real captures, not a reason to manufacture or emit a pen event.
             fields = dict(chip=chip, window=window, window_type=window_type)
