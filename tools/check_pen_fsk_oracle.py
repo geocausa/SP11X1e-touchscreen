@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0
-"""Check DFT power extraction and the selected-carrier FSK branch against Windows."""
+"""Check DFT power extraction and selected-carrier signal scores against Windows."""
 from __future__ import annotations
 
 import argparse
@@ -13,12 +13,13 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.check_pen_pressure_oracle import (
-    BANK, CONFIG, STATE, STOP, TEMP, WindowsPenOracle, compare,
+    BANK, CONFIG, SCRATCH, STATE, STOP, TEMP, WindowsPenOracle, compare,
 )
 from tools.check_pen_signal_oracle import WindowsSignalOracle, bits
 from tools.pen_hasta_prototype import (
-    FskTone, classify_downlink_word, count_weak_downlink_bits, deinterleave_downlink_windows,
-    encode_hamming16_11_odd, fsk_symbol_strength,
+    FskTone, classify_downlink_word, coherent_carrier_strength, count_weak_downlink_bits,
+    deinterleave_downlink_windows, encode_hamming16_11_odd, fsk_symbol_strength,
+    normalised_carrier_strength,
 )
 
 DESCRIPTOR = TEMP + 0x100
@@ -26,6 +27,7 @@ CARRIERS = TEMP + 0x200
 FRAME = TEMP + 0x400
 TABLE = TEMP + 0x600
 SYMBOL = TEMP + 0x700
+ANTENNA_MASK = TEMP + 0x800
 
 
 class WindowsFskOracle(WindowsPenOracle):
@@ -73,6 +75,27 @@ class WindowsFskOracle(WindowsPenOracle):
         self.call(0x27620, STATE, DESCRIPTOR, SYMBOL, 0, CARRIERS, int(bool(reference_floor)))
         bits = self.cpu.reg_read(self.reg.UC_ARM64_REG_W0)
         return struct.unpack("<i", struct.pack("<I", bits))[0]
+
+    def correlation(self, bank: int, antenna: int, origin: int,
+                    thresholds: tuple[int, int], radius: int, *, normalised: bool,
+                    scale: int, prefer_origin: bool, blocked: set[int]) -> int:
+        self.cpu.mem_write(STATE, struct.pack("<QQ", FRAME, CONFIG))
+        self.cpu.mem_write(STATE + 1453, b"\0")
+        self.cpu.mem_write(STATE + 1458, bytes((scale, 4, 2, 1)))
+        self.cpu.mem_write(FRAME, bytes(96))
+        self.cpu.mem_write(CONFIG, bytes(512))
+        self.cpu.mem_write(CONFIG + 294, bytes((radius, radius)))
+        self.cpu.mem_write(DESCRIPTOR + 40, struct.pack("<QQ", ANTENNA_MASK, ANTENNA_MASK))
+        self.cpu.mem_write(DESCRIPTOR + 96, struct.pack("<Q", TABLE))
+        self.cpu.mem_write(ANTENNA_MASK, bytes(int(index - 6 in blocked) for index in range(128)))
+        self.cpu.mem_write(CARRIERS, struct.pack("<4xBB6x", 0, 1))
+        self.cpu.mem_write(TABLE, struct.pack("<8H", *(thresholds * 4)))
+        self.cpu.mem_write(SYMBOL, struct.pack("<b3xIBB10x", antenna, 1 - bank, 0, origin))
+        self.cpu.mem_write(SCRATCH + 0x8000, bytes((prefer_origin,)))
+        self.cpu.reg_write(self.reg.UC_ARM64_REG_X7, 0)
+        self.call(0x27998, STATE, DESCRIPTOR, SYMBOL, 0, CARRIERS, 1 - bank, int(normalised))
+        value = self.cpu.reg_read(self.reg.UC_ARM64_REG_W0)
+        return struct.unpack("<i", struct.pack("<I", value))[0]
 
 
 def check_fsk(oracle: WindowsFskOracle) -> None:
@@ -155,6 +178,39 @@ def check_fsk_button(oracle: WindowsFskOracle, dispatcher: WindowsSignalOracle) 
     print("FSK to button dispatch: all 64 synthetic payloads matched")
 
 
+def check_correlation(oracle: WindowsFskOracle) -> None:
+    rng = random.Random(0x0C83)
+    for case in range(2048):
+        limit = (8, 30, 500, 32768)[case % 4]
+        tones = [FskTone(rng.randrange(20, 23), tuple(rng.randrange(-limit, limit) for _ in range(9)),
+                         tuple(rng.randrange(-limit, limit) for _ in range(9))) for _ in range(2)]
+        if case % 16 == 0:
+            tones[case % 3 % 2] = FskTone(20, (0,) * 9, (0,) * 9)
+        oracle.cache_powers((tones, tones))
+        radius, origin = rng.randrange(5), rng.randrange(2)
+        center = rng.randrange(-1, 9 - radius)
+        antenna = tones[origin].first_antenna + center
+        thresholds = rng.randrange(2, 500), rng.randrange(2, 500)
+        scale, prefer_origin = rng.randrange(256), bool(rng.randrange(2))
+        blocked = set(rng.sample(range(20, 32), rng.randrange(8)))
+        wanted_coherent = wanted_normalised = 0
+        if center >= 0:
+            zero_power, one_power = (tone.power_at(center) for tone in tones)
+            wanted_normalised = normalised_carrier_strength(zero_power, one_power, thresholds, scale)
+            if zero_power >= 4 * thresholds[0] or one_power >= 4 * thresholds[1]:
+                reference = origin if prefer_origin else int(one_power >= zero_power)
+                wanted_coherent = coherent_carrier_strength(
+                    *tones, center, thresholds=thresholds, radius=radius, reference_tone=reference,
+                    blocked_antennas=blocked,
+                )
+        for mode, expected in ((False, wanted_coherent), (True, wanted_normalised)):
+            actual = oracle.correlation(case % 2, antenna, origin, thresholds, radius,
+                                        normalised=mode, scale=scale,
+                                        prefer_origin=prefer_origin, blocked=blocked)
+            compare("alternate carrier score", actual, expected, (case, mode, center, thresholds, scale))
+    print("Alternate carrier scores: 2,048 coherent and 2,048 normalised cases matched")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
@@ -163,6 +219,7 @@ def main() -> int:
         oracle = WindowsFskOracle(args.dll)
         check_fsk(oracle)
         check_fsk_button(oracle, WindowsSignalOracle(args.dll))
+        check_correlation(oracle)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0

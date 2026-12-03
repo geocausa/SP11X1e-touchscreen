@@ -466,6 +466,10 @@ class FskTone:
         return self.real[offset] ** 2 + self.imaginary[offset] ** 2
 
 
+def signed_32(value: int) -> int:
+    return (value + 2**31) % 2**32 - 2**31
+
+
 def fsk_symbol_strength(
     zero_tone: FskTone | None, one_tone: FskTone | None, antenna: int, *,
     origin_tone: Literal[0, 1], divisors: tuple[int, int], power_minima: tuple[int, int],
@@ -502,7 +506,60 @@ def fsk_symbol_strength(
         strength = one_power // one_divisor - zero_power // zero_divisor
     else:
         return 0
-    return (strength + 2**31) % 2**32 - 2**31
+    return signed_32(strength)
+
+
+def coherent_carrier_strength(
+    zero_tone: FskTone, one_tone: FskTone, center: int, *,
+    thresholds: tuple[int, int], radius: int, reference_tone: Literal[0, 1],
+    blocked_antennas: Iterable[int] = (),
+) -> int | None:
+    """Score a selected pair by summing the complex samples before squaring.
+
+    Return None if the requested neighbourhood extends beyond the end of the
+    nine-sample DFT row. Windows' adjacent-row behaviour is outside this helper.
+    """
+    if not 0 <= center < 9 or radius < 0:
+        raise ValueError("invalid centre or radius for a DFT row")
+    if center + radius >= 9:
+        return None
+    tones = zero_tone, one_tone
+    reference = tones[reference_tone]
+    quarter_power = reference.power_at(center) // 4
+    blocked = set(blocked_antennas)
+    samples = [index for index in range(max(0, center - radius), center + radius + 1)
+               if reference.first_antenna + index not in blocked
+               and (index == center or reference.power_at(index) > quarter_power)]
+    estimates = []
+    for tone, level in zip(tones, thresholds):
+        real = sum(tone.real[index] for index in samples)
+        imaginary = sum(tone.imaginary[index] for index in samples)
+        power = signed_32(real * real + imaginary * imaginary)
+        magnitude = abs(power) // (2 * len(samples) * level + 1)
+        estimates.append(-magnitude if power < 0 else magnitude)
+    return signed_32(estimates[1] - estimates[0])
+
+
+def normalised_carrier_strength(
+    zero_power: int, one_power: int, thresholds: tuple[int, int], scale: int
+) -> int:
+    """Score two selected carriers at one antenna, normalised by the opposing tone."""
+    def single(value: float) -> float:
+        return struct.unpack("<f", struct.pack("<f", value))[0]
+
+    zero_threshold, one_threshold = thresholds
+    difference = signed_32(one_power // (2 * one_threshold) - zero_power // (2 * zero_threshold))
+    other_power, other_threshold = ((zero_power, zero_threshold) if difference > 0
+                                    else (one_power, one_threshold))
+    if scale == 0:
+        return 0
+    denominator = single(single(other_power) / single(other_threshold * scale))
+    if denominator == 0.0:
+        if difference == 0:
+            return 0
+        return 2**31 - 1 if difference > 0 else -(2**31)
+    quotient = single(single(difference) / denominator)
+    return int(min(2**31 - 1, max(-(2**31), quotient)))
 
 
 def deinterleave_downlink_windows(

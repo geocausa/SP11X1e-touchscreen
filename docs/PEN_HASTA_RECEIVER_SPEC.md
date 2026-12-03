@@ -293,9 +293,18 @@ python3 tools/check_pen_fsk_oracle.py /private/TouchPenProcessor0C83.dll
 The comparison runs the original power-cache and FSK routines against 36,864
 synthetic complex samples and 2,048 selected-carrier cases. It also starts with
 synthetic DFT rows and verifies all 64 button payloads through window assembly,
-confidence checking and dispatch. Carrier selection and the alternate
-correlation branch remain open. The synthetic fixtures supply their own tuning
-parameters and antenna choices.
+confidence checking and dispatch. The synthetic fixtures supply their own
+tuning parameters and antenna choices.
+
+An alternate carrier routine scores either a coherent neighbourhood or just
+the selected antenna. In the coherent case it selects a reference row, rejects
+masked samples and samples below the reference power cutoff, then sums each
+row’s complex values before squaring. In the single-antenna case it normalises
+the power difference using the opposing carrier. The comparison matches 2,048
+cases for each score. The coherent prototype reports an unsupported result when
+the neighbourhood extends past the row. Windows may access adjacent fields at
+that boundary. The selected-carrier tests supply the mode, rows, and calibration
+values. Reproducing the upstream decisions that produce them remains open.
 
 Digital downlink bits arrive across two consecutive 8-bit windows (`WindowType 6` and `WindowType 7`), each carrying two 4-bit nibbles stored in reversed bit order:
 

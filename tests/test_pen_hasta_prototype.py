@@ -263,6 +263,21 @@ class PenHastaPrototypeTests(unittest.TestCase):
         self.assertEqual(hp.fsk_symbol_strength(zero_tone, None, 41, origin_tone=1, **settings), -48879)
         self.assertEqual(hp.fsk_symbol_strength(zero_tone, one_tone, 39, origin_tone=0, **settings), 0)
 
+    def test_coherent_strength_uses_only_unblocked_samples_in_the_row(self) -> None:
+        zero_tone = hp.FskTone(20, [4] * 9, [0] * 9)
+        one_tone = hp.FskTone(20, [8] * 9, [0] * 9)
+        settings = dict(thresholds=(2, 2), radius=1, reference_tone=1)
+        self.assertEqual(hp.coherent_carrier_strength(zero_tone, one_tone, 2, **settings), 33)
+        self.assertEqual(hp.coherent_carrier_strength(zero_tone, one_tone, 2, blocked_antennas={22},
+                                                      **settings), 21)
+        self.assertIsNone(hp.coherent_carrier_strength(zero_tone, one_tone, 8, **settings))
+
+    def test_normalised_strength_scales_by_the_opposing_carrier(self) -> None:
+        self.assertEqual(hp.normalised_carrier_strength(100, 300, (5, 5), 10), 10)
+        self.assertEqual(hp.normalised_carrier_strength(300, 100, (5, 5), 10), -10)
+        self.assertEqual(hp.normalised_carrier_strength(0, 300, (5, 5), 10), 2**31 - 1)
+        self.assertEqual(hp.normalised_carrier_strength(0, 0, (5, 5), 10), 0)
+
     def test_dft_peak_preserves_first_tie_and_uses_signed_components(self) -> None:
         self.assertEqual(hp.find_dft_peak([-30, 3, 4], [40, -4, 3], 1, 3), (1, 25))
         self.assertEqual(hp.find_dft_peak([-32768], [-32768], 0, 1), (0, 2**31))
