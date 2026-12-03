@@ -52,9 +52,10 @@ Offset  Size  Field
 | `0x57` | General pen frame metadata | **64 bytes (`0x40`)**: `+0x04 u32 FrameCounter`, `+0x08 u32 Timestamp`, `+0x0C u16 CycleMode`, `+0x0E u8 LfGain`, `+0x0F u8 HfGain`. |
 | `0x58` | Pen JNR metadata | **96-byte payload**. Frequency masks are little-endian `u16` values at payload offsets 50 and 52 in DFT wire-bank order. |
 | `0x59` | Noise and reference amplitudes | **64-byte payload** containing 32 little-endian `u16` values. |
-| `0x5A` | Window selection and reference powers | **148-byte payload** beginning with 32 little-endian `u32` values. Window type and ID are at payload offsets 145 and 146. |
+| `0x5A` | Window selection and reference powers | **148-byte payload** beginning with 32 little-endian `u32` values. Position row selectors are at offsets 136–139. Window type and ID are at offsets 145 and 146. |
 | `0x5B` | Antenna magnitude arrays | **`(shortAnt + longAnt + 2) * 4` bytes** (or half-resolution `((short>>1) + (long>>1) + 2) * 4`). On SP11 OLED (`46x68`): 8-byte prefix (`+0x08 u8` mode/flags) followed by `u32[46]` short-axis (row) magnitudes and `u32[68]` long-axis (column) magnitudes. |
 | `0x5C` | Complex DFT window | **`12 + 96 * NumOfFreq` bytes**: `+0x04 u32 Timestamp`, `+0x08 u8 NumOfFreq`, `+0x09 u8 WindowId`, `+0x0A u16 Status`, `+0x0C u8 Meta`, `+0x0D u8 WindowType`, followed at `+0x10` by two axis banks of `48 * NumOfFreq` bytes each (`48` bytes per frequency bin; `u32` squared power at entry `+0x04`). |
+| `0x5D` | Antenna ranges | **12-byte payload** with the inclusive low and high antenna numbers for each wire bank at payload offsets 4–7. |
 | `0x5F` | Window metadata | **16-byte payload**. Window ID and type at payload offsets 4 and 5. Two auxiliary bytes follow. |
 | `0x62` | Pen detection | **16-byte payload**. Chip index, window ID, and window type at payload offsets 12, 13, and 14. |
 | `0x63` | Pen lift notification | `+0x04` lift reason code (triggers state-machine reset to `WaitForPen`). |
@@ -88,7 +89,7 @@ pen-lift record, or a malformed routing record until another type 6 is seen.
 The frame builder accepts a pressure slot once the four routed records have
 set its readiness bits. JNR, `0x59` noise data, and `0x5E` antenna data set
 the three required frame-level bits. The `0x5F` handler provides the role that
-the digital pressure receiver uses. The verifier first checks nine record
+the digital pressure receiver uses. The verifier first checks ten record
 handlers against the original Windows dispatch table and compares 256
 `0x62` packets. Each pressure fixture then runs through the original CCP
 block parser, its registered record handlers, and the frame builder.
@@ -165,6 +166,21 @@ varied the reference amplitudes and thresholds, and repeated the comparison on
 ---
 
 ## 3. Position Receiver: 1D Antenna Centroid Estimators
+
+For window types 7 and 8, Windows reads the four position row selectors from
+`0x5A`. The first pair selects the primary row in each wire bank. The second
+pair selects the secondary row in each bank. `0x5D` supplies the usable
+antenna range for each bank. The capture tool exposes these bounds under
+`antenna_regions`. A matching `0x5C` window carries the signed complex
+samples and the first, last, and reported peak antenna numbers for each row.
+When the complete nine-sample rows are within their ranges, replay exposes
+their squared powers and antenna indices under `position_inputs`.
+
+The original Windows parser and position preparation matched both groups in
+both banks on 128 synthetic wire frames. The comparison covers the selected
+power arrays and reported peaks. Position near the antenna boundaries uses
+additional correction, and selecting the final centroid and panel coordinate
+transform needs further validation.
 
 The DFT peak helper scans a bounded range of the signed real and imaginary
 samples in a `0x5C` row. It picks the first sample with the largest `real² +

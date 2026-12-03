@@ -17,6 +17,7 @@ from tools.check_pen_fsk_oracle import PressureSignal, WindowsFskOracle, check_f
 from tools.check_pen_pressure_oracle import SCRATCH, STOP, WindowsPenOracle, compare
 from tools.inspect_pen_ccp import (
     DFT_BIN, JNR_RECORDS, MAX_DFT_BINS, PressureFskTuning, decode_pressure_records, dft_fields, parse_vendor,
+    position_inputs_from_records,
 )
 from tools.pen_hasta_prototype import (
     SlotAllocator, combine_hybrid_pressure_10bit, estimate_pressure_bank,
@@ -31,6 +32,7 @@ READ_WINDOW_META = 0x6B0D0
 READ_DETECTION = 0x6A090
 READ_NOISE = 0x6B4B0
 READ_ANTENNAS = 0x6B630
+READ_REGIONS = 0x6B370
 READ_THRESHOLDS = 0x6AEC0
 REPLAY_STATE = SCRATCH + 0xA000
 WIRE = SCRATCH + 0x3200
@@ -113,7 +115,8 @@ def check_registered_handlers(oracle: WindowsPenOracle) -> None:
         oracle.cpu.hook_del(hook)
     handlers = {
         **READ_JNR, 0x59: READ_NOISE, 0x5A: READ_WINDOW_SELECTION, 0x5C: READ_DFT,
-        0x5E: READ_ANTENNAS, 0x5F: READ_WINDOW_META, 0x62: READ_DETECTION, 0x81: READ_THRESHOLDS,
+        0x5D: READ_REGIONS, 0x5E: READ_ANTENNAS, 0x5F: READ_WINDOW_META,
+        0x62: READ_DETECTION, 0x81: READ_THRESHOLDS,
     }
     for kind, rva in handlers.items():
         address, = struct.unpack("<Q", oracle.cpu.mem_read(REPLAY_STATE + 0x5A + kind * 8, 8))
@@ -246,6 +249,56 @@ def check_pressure_block_boundaries(oracle: WindowsPenOracle, packets: list[byte
             REPLAY_STATE + SLOT_BASE + index * SLOT_STRIDE, 4), "little") & DFT_VALID]
         compare("DFT slots across CCP blocks", occupied, [slot], (window_type, window_id))
     print(f"CCP block boundaries: all {len(packets) - 1} split points rejected")
+
+
+def check_position_rows(oracle: WindowsPenOracle, rng: random.Random) -> None:
+    """Trace selected complex rows from wire records through Windows' position preparation."""
+    cpu = oracle.cpu
+    # The correction coefficients are read at entry. Fully in-range rows use their raw powers.
+    cpu.mem_write(oracle.base + 0x9090C0, struct.pack("<Q", SCRATCH + 0x2400))
+    cpu.mem_write(SCRATCH + 0x2400, bytes(400))
+    cpu.mem_write(PEN_STATE + 5556, struct.pack("<HH", 46, 68))
+    for case in range(128):
+        window_type = 7 + case % 2
+        selection = rng.sample(range(16), 4)
+        ranges = (case % 4, 45 - case % 5, case % 6, 67 - case % 7)
+        rows = []
+        for bank in range(2):
+            low, high = ranges[2 * bank:2 * bank + 2]
+            for _ in range(16):
+                first = rng.randrange(low, high - 7)
+                peak = rng.randrange(1, 8)
+                real = [rng.randrange(-500, 501) for _ in range(9)]
+                imaginary = [rng.randrange(-500, 501) for _ in range(9)]
+                real[peak] = 1000 + rng.randrange(2000)
+                rows.append(DFT_BIN.pack(0, 0, *real, *imaginary, first, first + 8, first + peak, 0))
+        payload = struct.pack("<IBBHBB2x", 1, 16, case, 0, 0, window_type) + b"".join(rows)
+        records = (
+            (0x80, struct.pack("<52xII38xBx", 0xFFFF, 0xFFFF, 3)),
+            (0x5D, struct.pack("<4x4B4x", *ranges)),
+            (0x5A, struct.pack("<136x4B4xBBBx", *selection, 0, window_type, case)),
+            (0x5C, payload),
+            (0x5F, struct.pack("<4xBB10x", case, window_type)),
+            (0x62, struct.pack("<12xBBBx", 0, case, window_type)),
+        )
+        block = b"".join(struct.pack("<BBH", kind, 0, len(data)) + data for kind, data in records)
+        read_ccp_block(oracle, block)
+        oracle.call(0x67730, REPLAY_STATE)
+        compare("position frame ready", cpu.reg_read(oracle.reg.UC_ARM64_REG_W0), 1, (case,))
+        compare("position row selectors", tuple(cpu.mem_read(FRAME_INPUT + 0x12D8, 4)), tuple(selection), (case,))
+        compare("position antenna limits", tuple(cpu.mem_read(FRAME_INPUT + 7, 4)), ranges, (case,))
+        expected = position_inputs_from_records([asdict(record) for record in parse_vendor(block)],
+                                               dft_fields(payload, include_bins=True))
+        if expected is None:
+            raise ValueError("synthetic position frame did not provide all four in-range rows")
+        oracle.call(0x35F28, PEN_STATE, PRESSURE_REPORT, FRAME_INPUT, instruction_limit=50000)
+        compare("position peaks", list(cpu.mem_read(PEN_STATE + 5552, 4)),
+                [axis["peak_antenna"] for axis in expected], (case,))
+        for offset in (5264, 5408):
+            actual = struct.unpack("<36I", cpu.mem_read(PEN_STATE + offset, 144))
+            compare("position powers from wire", actual, tuple(power for row in expected for power in row["powers"]),
+                    (case, offset))
+    print("Position preparation: both banks and both selected groups matched on 128 wire frames")
 
 
 def check_pressure_masks(
@@ -443,6 +496,7 @@ def main() -> int:
         tuning = read_pen_tuning(args.dll)
         pressure_signals = check_fsk_pressure(WindowsFskOracle(args.dll), tuning)
         check_pressure_masks(oracle, rng, pressure_signals, tuning)
+        check_position_rows(oracle, rng)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0

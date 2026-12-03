@@ -174,6 +174,28 @@ class PenCcpTests(unittest.TestCase):
         for kind, size in ((0x59, 64), (0x5A, 148), (0x81, 16)):
             self.assertEqual(parse_vendor(record(kind, bytes(size - 1)))[0].fields, {})
 
+    def test_replay_decodes_position_inputs_in_wire_bank_order(self):
+        regions = record(0x5D, struct.pack("<4x4B4x", 2, 45, 10, 67))
+        selection = record(0x5A, struct.pack("<136x4B4xBBBx", 0, 1, 2, 3, 0, 7, 9))
+        dft_header = struct.pack("<IBBHBB2x", 1, 4, 9, 0, 0, 7)
+        banks = b"".join(struct.pack("<II18h4b", 0, 0, *([level] * 9), *([1] * 9),
+                                     first, first + 8, first + 4, 0)
+                         for first, start in ((5, 1), (12, 11)) for level in range(start, start + 4))
+        dft = record(0x5C, dft_header + banks)
+        events = list(replay_windows([
+            (1, "rx", spb_body(regions)),
+            (2, "rx", spb_body(selection + dft)),
+            (3, "rx", spb_body(regions + selection + dft)),
+        ]))
+        self.assertEqual(events[0]["antenna_regions"][0]["antenna_ranges"], ((2, 45), (10, 67)))
+        self.assertNotIn("position_inputs", events[1]["windows"][0])
+        position = events[2]["windows"][0]["position_inputs"]
+        self.assertEqual([(row["bank"], row["frequency_row"]) for row in position],
+                         [(0, 0), (1, 1), (0, 2), (1, 3)])
+        self.assertEqual([row["peak_antenna"] for row in position], [9, 16, 9, 16])
+        self.assertEqual([row["powers"] for row in position], [[value] * 9 for value in (2, 145, 10, 197)])
+        self.assertEqual(parse_vendor(record(0x5D, bytes(11)))[0].fields, {})
+
     def test_replay_ties_windows_to_wire_order_and_drops_latch_on_resets(self):
         selection = record(0x5A, bytes(144) + bytes((0, 6, 5, 0)))
         meta = record(0x5F, struct.pack("<IBBBB4xBBBx", 10, 44, 10, 2, 0, 8, 99, 8))

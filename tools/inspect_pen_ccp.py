@@ -149,7 +149,8 @@ def parse_vendor(data: bytes, *, include_dft_bins: bool = False) -> list[Record]
         elif kind == 0x5A and size == 0x94:
             selection, window_type, window = struct.unpack_from("<BBB", data, start + 144)
             fields = dict(selection=selection, window=window, window_type=window_type,
-                          reference_powers=struct.unpack_from("<32I", data, start))
+                          reference_powers=struct.unpack_from("<32I", data, start),
+                          position_rows=struct.unpack_from("<4B", data, start + 136))
         elif kind == 0x5B:
             try:
                 magnitude = parse_ccp_magnitude_section(data[offset:end])
@@ -161,6 +162,9 @@ def parse_vendor(data: bytes, *, include_dft_bins: bool = False) -> list[Record]
                               long_axis=magnitude.long_axis)
         elif kind == 0x5C:
             fields = dft_fields(data[start:end], include_bins=include_dft_bins)
+        elif kind == 0x5D and size == 12:
+            low0, high0, low1, high1 = struct.unpack_from("<4B", data, start + 4)
+            fields = dict(antenna_ranges=((low0, high0), (low1, high1)))
         elif kind == 0x5F and size == 0x10:
             meta, window, window_type, aux0, aux1 = struct.unpack_from("<IBBBB", data, start)
             fields = dict(meta=meta, window=window, window_type=window_type,
@@ -311,6 +315,35 @@ def decode_pressure_records(
                                gain=tuning.gain, lone_power_scale=tuning.lone_power_scale)
 
 
+def position_inputs_from_records(records: list[dict], window: dict) -> list[dict] | None:
+    """Extract the two selected position rows per bank when all samples are in range."""
+    if window["window_type"] not in (7, 8) or any(record["kind"] == 0x63 for record in records):
+        return None
+    selection = [record["fields"] for record in records if record["kind"] == 0x5A
+                 and record["fields"].get("window") == window["window"]
+                 and record["fields"].get("window_type") == window["window_type"]]
+    regions = [record["fields"] for record in records if record["kind"] == 0x5D]
+    if len(selection) != 1 or len(regions) != 1 or not regions[0]:
+        return None
+    ranges = regions[0]["antenna_ranges"]
+    inputs = []
+    for index, frequency in enumerate(selection[0]["position_rows"]):
+        bank = index % 2
+        bank_rows = window[f"bank{bank}_bins"]
+        if frequency >= len(bank_rows):
+            return None
+        row = bank_rows[frequency]
+        first, last, peak, _ = row["antenna_indices"]
+        low, high = ranges[bank]
+        if not (low <= first <= peak <= last <= high and last - first == 8):
+            return None
+        powers = [real * real + imaginary * imaginary
+                  for real, imaginary in zip(row["real"], row["imaginary"])]
+        inputs.append(dict(bank=bank, frequency_row=frequency, first_antenna=first,
+                           peak_antenna=peak, powers=powers))
+    return inputs
+
+
 def replay_windows(
     buffers: Iterable[tuple[int, str, bytes]], *, pressure_tuning: PressureFskTuning | None = None,
 ) -> Iterator[dict]:
@@ -328,11 +361,15 @@ def replay_windows(
             yield dict(line=line, error=str(exc))
             continue
         windows = route_windows(report, slots)
-        if pressure_tuning is not None:
-            sections = {section["offset"]: section["records"] for section in report["sections"]
-                        if "records" in section}
-            for window in windows:
-                decoded = decode_pressure_records(sections[window["section_offset"]], window, pressure_tuning)
+        sections = {section["offset"]: section["records"] for section in report["sections"]
+                    if "records" in section}
+        for window in windows:
+            records_in_section = sections[window["section_offset"]]
+            position = position_inputs_from_records(records_in_section, window)
+            if position is not None:
+                window["position_inputs"] = position
+            if pressure_tuning is not None:
+                decoded = decode_pressure_records(records_in_section, window, pressure_tuning)
                 if decoded is not None:
                     bits, strengths = decoded
                     window["pressure_fsk"] = dict(bits=bits, strengths=strengths)
@@ -344,7 +381,9 @@ def replay_windows(
         reference = [dict(kind=record["kind"], section_offset=offset, record_offset=record["offset"],
                           **record["fields"])
                      for offset, record in records if record["kind"] in REFERENCE_RECORDS and record["fields"]]
-        if not (windows or jnr or reference):
+        regions = [dict(section_offset=offset, record_offset=record["offset"], **record["fields"])
+                   for offset, record in records if record["kind"] == 0x5D and record["fields"]]
+        if not (windows or jnr or reference or regions):
             continue
         frame_counter = next((record["fields"]["frame"] for _, record in records
                               if record["kind"] == 0x57), None)
@@ -356,6 +395,8 @@ def replay_windows(
             event["jnr"] = jnr
         if reference:
             event["reference"] = reference
+        if regions:
+            event["antenna_regions"] = regions
         yield event
 
 
@@ -390,7 +431,8 @@ def summarize_spb(buffers: Iterable[tuple[int, str, bytes]]) -> dict:
                 has_pen_record = True
                 records[f"0x{kind:02x}"] += 1
                 fields = item["fields"]
-                if (kind in (0x5B, 0x5C, 0x5F) or kind in JNR_RECORDS or kind in REFERENCE_RECORDS) and not fields:
+                if (kind in (0x5B, 0x5C, 0x5D, 0x5F) or kind in JNR_RECORDS
+                        or kind in REFERENCE_RECORDS) and not fields:
                     unfamiliar_layouts[f"0x{kind:02x}/{item['size']}"] += 1
                 if "window_type" in fields:
                     window_types[f"0x{kind:02x}/{fields['window_type']}"] += 1
