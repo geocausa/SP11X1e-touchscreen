@@ -190,6 +190,24 @@ def centroid_3pt_power(
     return ((peak_ant - 1) * w_l + peak_ant * w_c + (peak_ant + 1) * w_r) / total
 
 
+def scale_pen_antenna_centroid(centroid: float, units_per_antenna: float) -> int:
+    """Convert a valid centroid to single-panel units before orientation."""
+    return int(math.fma(centroid, _f32(units_per_antenna), 0.5))
+
+
+def standard_tip_position(
+    powers: Sequence[int], first_antenna: int, peak_antenna: int,
+    exponent: float, units_per_antenna: float,
+) -> tuple[float, int] | None:
+    """Evaluate one primary bank of an interior tip position from supplied settings."""
+    if len(powers) != 9 or not 0 <= first_antenna <= peak_antenna:
+        return None
+    centroid = centroid_3pt_power(powers, peak_antenna - first_antenna, peak_antenna, _f32(exponent))
+    if centroid < 0.0:
+        return None
+    return centroid, scale_pen_antenna_centroid(centroid, units_per_antenna)
+
+
 def centroid_5pt_ring_sq(
     amplitudes: Sequence[float], center_idx: int, peak_ant: int
 ) -> float:

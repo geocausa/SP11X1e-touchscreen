@@ -177,10 +177,19 @@ When the complete nine-sample rows are within their ranges, replay exposes
 their squared powers and antenna indices under `position_inputs`.
 
 The original Windows parser and position preparation matched both groups in
-both banks on 128 synthetic wire frames. The comparison covers the selected
-power arrays and reported peaks. Position near the antenna boundaries uses
-additional correction, and selecting the final centroid and panel coordinate
-transform needs further validation.
+both banks on 128 synthetic wire frames. For the same frames, the oracle fed
+the prepared primary rows into the Windows standard interior tip branch
+and compared both centroids and their single-panel coordinate conversion
+with `standard_tip_position()`. It selected modes 0 and 1 explicitly across
+both window types. The mode-specific, per-bank exponents come from the
+OLED project block in the hash-checked local Windows DLL.
+`tools/read_pen_tuning.py` can read those exponent pairs locally.
+
+The unit conversion rounds each centroid using the bank's single-precision
+scale, a fused multiply-add with a 0.5 offset, and truncation to an integer.
+The oracle supplies scales derived from Feature 06 geometry as test inputs.
+Full position replay still needs the runtime scales, branch selection,
+antenna boundary correction and final orientation.
 
 The DFT peak helper scans a bounded range of the signed real and imaginary
 samples in a `0x5C` row. It picks the first sample with the largest `real² +

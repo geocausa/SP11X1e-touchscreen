@@ -83,6 +83,17 @@ class PenHastaPrototypeTests(unittest.TestCase):
         hover_p = [100, 400, 900, 400, 100]  # sqrt: [10, 20, 30, 20, 10]
         self.assertAlmostEqual(hp.centroid_5pt_sqrt_hover(hover_p, 2, 30), 30.0, places=6)
 
+    def test_standard_tip_position(self) -> None:
+        position = hp.standard_tip_position([0, 0, 0, 10, 100, 55, 0, 0, 0], 16, 20, 2.0, 101.0)
+        self.assertIsNotNone(position)
+        centroid, units = position
+        self.assertAlmostEqual(centroid, 20.0 + 1.0 / 3.0)
+        self.assertEqual(units, 2054)
+        self.assertEqual(hp.standard_tip_position([0, 0, 4, 16, 1, 0, 0, 0, 0], 31, 34, 1.0, 200.0),
+                         (33.75, 6750))
+        self.assertIsNone(hp.standard_tip_position([3] * 9, 16, 20, 2.0, 101.0))
+        self.assertIsNone(hp.standard_tip_position([0] * 8 + [30], 16, 24, 2.0, 101.0))
+
     def test_polar_tilt_azimuth_and_cartesian_hid_projection(self) -> None:
         # 30-degree tilt along +X for default model (L = 1/0.13919821 = 7.184 mm)
         # sin(30 deg) = 0.5 -> dist = 3.592 mm -> dx_ant = 3.592 / pitch_x

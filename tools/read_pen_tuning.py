@@ -7,6 +7,7 @@ import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
+import struct
 import sys
 
 if __package__ in (None, ""):
@@ -18,6 +19,7 @@ from tools.extract_windows_classifier import find_project_blob
 PROJECT = 0x0C83
 TUNING_OFFSET = 0x20F0
 TUNING_LENGTH = 298
+STANDARD_POSITION_EXPONENTS = 0x2340
 ROLE_TABLES = {0: (0xEC, 1), 1: (0xB4, 2), 2: (0xD0, 2), 4: (0x04, 8), 5: (0x68, 6)}
 TUNING_FIELDS = {
     "fsk_power_gain": 248,
@@ -31,15 +33,27 @@ TUNING_FIELDS = {
 }
 
 
-def read_pen_tuning(dll: Path) -> bytes:
+def _read_project_fields(dll: Path, start: int, length: int) -> bytes:
     image = dll.read_bytes()
     if sha256(image).hexdigest() != DLL_SHA256:
         raise ValueError("expected the reviewed TouchPenProcessor0C83.dll v26.6.139.0")
     offset, size = find_project_blob(image, PROJECT)
-    end = TUNING_OFFSET + TUNING_LENGTH
+    end = start + length
     if end > size:
         raise ValueError("the project block does not contain the pen tuning fields")
-    return image[offset + TUNING_OFFSET:offset + end]
+    return image[offset + start:offset + end]
+
+
+def read_pen_tuning(dll: Path) -> bytes:
+    return _read_project_fields(dll, TUNING_OFFSET, TUNING_LENGTH)
+
+
+def read_standard_position_exponents(dll: Path) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Read the two primary-bank exponent pairs for standard receiver modes 0 and 1."""
+    bank0_mode0, bank1_mode0, bank0_mode1, bank1_mode1 = struct.unpack(
+        "<4f", _read_project_fields(dll, STANDARD_POSITION_EXPONENTS, 16),
+    )
+    return (bank0_mode0, bank1_mode0), (bank0_mode1, bank1_mode1)
 
 
 def carrier_pairs(tuning: bytes, role: int) -> tuple[tuple[int | None, int | None], ...]:
@@ -66,7 +80,8 @@ def main() -> int:
         tuning = read_pen_tuning(args.dll)
         result = {"project_id": PROJECT, "carrier_pairs_by_role": {
             role: carrier_pairs(tuning, role) for role in ROLE_TABLES
-        }, "settings": {name: tuning[offset] for name, offset in TUNING_FIELDS.items()}}
+        }, "settings": {name: tuning[offset] for name, offset in TUNING_FIELDS.items()},
+            "standard_position_exponents_by_mode": dict(enumerate(read_standard_position_exponents(args.dll)))}
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     print(json.dumps(result, indent=2))

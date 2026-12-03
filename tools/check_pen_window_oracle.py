@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+import math
 from pathlib import Path
 import random
 import struct
@@ -15,15 +16,19 @@ if __package__ in (None, ""):
 
 from tools.check_pen_fsk_oracle import PressureSignal, WindowsFskOracle, check_fsk_pressure
 from tools.check_pen_pressure_oracle import SCRATCH, STOP, WindowsPenOracle, compare
+from tools.check_pen_signal_oracle import WindowsSignalOracle
 from tools.inspect_pen_ccp import (
     DFT_BIN, JNR_RECORDS, MAX_DFT_BINS, PressureFskTuning, decode_pressure_records, dft_fields, parse_vendor,
     position_inputs_from_records,
 )
 from tools.pen_hasta_prototype import (
-    SlotAllocator, combine_hybrid_pressure_10bit, estimate_pressure_bank,
-    scale_pressure_internal, select_pressure_refinement,
+    SP11_PITCH_X_MM, SP11_PITCH_Y_MM, SlotAllocator, combine_hybrid_pressure_10bit,
+    estimate_pressure_bank, scale_pressure_internal, select_pressure_refinement,
+    standard_tip_position,
 )
-from tools.read_pen_tuning import TUNING_FIELDS, carrier_pairs, read_pen_tuning
+from tools.read_pen_tuning import (
+    TUNING_FIELDS, carrier_pairs, read_pen_tuning, read_standard_position_exponents,
+)
 
 ROUTE = 0x67080
 READ_DFT = 0x6A460
@@ -251,13 +256,18 @@ def check_pressure_block_boundaries(oracle: WindowsPenOracle, packets: list[byte
     print(f"CCP block boundaries: all {len(packets) - 1} split points rejected")
 
 
-def check_position_rows(oracle: WindowsPenOracle, rng: random.Random) -> None:
-    """Trace selected complex rows from wire records through Windows' position preparation."""
+def check_position_rows(
+    oracle: WindowsPenOracle, signal: WindowsSignalOracle, rng: random.Random,
+    exponents: tuple[tuple[float, float], tuple[float, float]],
+) -> None:
+    """Trace selected complex rows from wire records through interior position math."""
     cpu = oracle.cpu
     # The correction coefficients are read at entry. Fully in-range rows use their raw powers.
     cpu.mem_write(oracle.base + 0x9090C0, struct.pack("<Q", SCRATCH + 0x2400))
     cpu.mem_write(SCRATCH + 0x2400, bytes(400))
     cpu.mem_write(PEN_STATE + 5556, struct.pack("<HH", 46, 68))
+    # Synthetic scale factors derived from panel geometry, in wire-bank order.
+    scales = (100 * SP11_PITCH_Y_MM, 100 * SP11_PITCH_X_MM)
     for case in range(128):
         window_type = 7 + case % 2
         selection = rng.sample(range(16), 4)
@@ -298,7 +308,30 @@ def check_position_rows(oracle: WindowsPenOracle, rng: random.Random) -> None:
             actual = struct.unpack("<36I", cpu.mem_read(PEN_STATE + offset, 144))
             compare("position powers from wire", actual, tuple(power for row in expected for power in row["powers"]),
                     (case, offset))
+        primary = expected[:2]
+        mode = (case // 2) % 2
+        native_powers = struct.unpack("<18I", cpu.mem_read(PEN_STATE + 5264, 72))
+        peaks = list(cpu.mem_read(PEN_STATE + 5552, 2))
+        native_centroids = signal.standard_tip_centroids(
+            [native_powers[:9], native_powers[9:]],
+            [peak - row["first_antenna"] for peak, row in zip(peaks, primary)],
+            peaks, exponents, mode,
+        )
+        for axis, row in enumerate(primary):
+            position = standard_tip_position(
+                row["powers"], row["first_antenna"], row["peak_antenna"],
+                exponents[mode][axis], scales[axis],
+            )
+            if position is None:
+                raise ValueError(f"synthetic interior tip position is invalid: {case}, bank {axis}")
+            centroid, units = position
+            if not math.isclose(native_centroids[axis], centroid, abs_tol=2e-12, rel_tol=1e-12):
+                compare("standard tip centroid", native_centroids[axis], centroid, (case, axis, mode))
+            compare("single-panel position scaling",
+                    signal.scale_panel_position(native_centroids[axis], axis, scales[axis]),
+                    units, (case, axis, mode))
     print("Position preparation: both banks and both selected groups matched on 128 wire frames")
+    print("Interior tip position: both centroids and single-panel unit conversion matched on 128 wire frames")
 
 
 def check_pressure_masks(
@@ -496,7 +529,8 @@ def main() -> int:
         tuning = read_pen_tuning(args.dll)
         pressure_signals = check_fsk_pressure(WindowsFskOracle(args.dll), tuning)
         check_pressure_masks(oracle, rng, pressure_signals, tuning)
-        check_position_rows(oracle, rng)
+        check_position_rows(oracle, WindowsSignalOracle(args.dll), rng,
+                            read_standard_position_exponents(args.dll))
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0

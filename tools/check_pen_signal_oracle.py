@@ -13,13 +13,14 @@ from pathlib import Path
 import random
 import struct
 import sys
+from typing import Sequence
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import pen_hasta_prototype as hp
 from tools.check_pen_pressure_oracle import (
-    BANK, CONFIG, RESULT, STATE, WINDOW, WindowsPenOracle, compare,
+    BANK, CONFIG, RESULT, SCRATCH, STATE, WINDOW, WindowsPenOracle, compare,
 )
 
 
@@ -60,6 +61,35 @@ class WindowsSignalOracle(WindowsPenOracle):
         self.cpu.reg_write(self.reg.UC_ARM64_REG_S0, struct.unpack("<I", struct.pack("<f", exponent))[0])
         self.call(0x2A5F8, STATE, WINDOW, antenna, (center - 4) & 0xFF)
         return self.read_double(self.reg.UC_ARM64_REG_D0)
+
+    def standard_tip_centroids(
+        self, rows: Sequence[Sequence[int]], centers: Sequence[int], peaks: Sequence[int],
+        exponents: tuple[tuple[float, float], tuple[float, float]], mode: int,
+    ) -> tuple[float, float]:
+        # Supply prepared rows at the entry to the native two-axis interior branch.
+        stack = SCRATCH + 0x8000
+        self.cpu.mem_write(stack + 0x948, struct.pack("<18I", *rows[0], *rows[1]))
+        self.cpu.mem_write(stack + 4048, bytes(centers))
+        self.cpu.mem_write(STATE + 8, struct.pack("<Q", CONFIG))
+        self.cpu.mem_write(STATE + 228, struct.pack("<i", mode))
+        self.cpu.mem_write(CONFIG + 280, struct.pack("<4f", *exponents[0], *exponents[1]))
+        self.cpu.reg_write(self.reg.UC_ARM64_REG_X19, STATE)
+        self.cpu.reg_write(self.reg.UC_ARM64_REG_W26, peaks[0])
+        self.cpu.reg_write(self.reg.UC_ARM64_REG_W27, peaks[1])
+        self.cpu.reg_write(self.reg.UC_ARM64_REG_SP, stack)
+        after_centroids = self.base + 0x2C45C
+        self.cpu.emu_start(self.base + 0x2C3F4, after_centroids, timeout=100000, count=5000)
+        if self.cpu.reg_read(self.reg.UC_ARM64_REG_PC) != after_centroids:
+            raise RuntimeError("DLL routine did not compute both standard tip centroids")
+        return struct.unpack("<2d", self.cpu.mem_read(stack + 3944, 16))
+
+    def scale_panel_position(self, centroid: float, axis: int, scale: float) -> int:
+        self.cpu.mem_write(STATE + 248, struct.pack("<Q", CONFIG))
+        self.cpu.mem_write(STATE + 560, struct.pack("<I", 1))
+        self.cpu.mem_write(CONFIG + 96 + 4 * axis, struct.pack("<f", scale))
+        self.cpu.reg_write(self.reg.UC_ARM64_REG_D0, struct.unpack("<Q", struct.pack("<d", centroid))[0])
+        self.call(0x2E1C8, STATE, axis, 1, WINDOW, 0)
+        return hp.signed_32(self.cpu.reg_read(self.reg.UC_ARM64_REG_W0))
 
     def centroid_ring(self, amplitudes: list[float], center: int, antenna: int) -> float:
         self.cpu.mem_write(WINDOW, struct.pack("<9d", *amplitudes))
