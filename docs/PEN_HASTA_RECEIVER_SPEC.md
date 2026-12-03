@@ -89,8 +89,15 @@ The frame builder accepts a pressure slot once the four routed records have
 set its readiness bits. JNR, `0x59` noise data, and `0x5E` antenna data set
 the three required frame-level bits. The `0x5F` handler provides the role that
 the digital pressure receiver uses. The verifier first checks nine record
-handlers against the original Windows dispatch table, then compares 256
-`0x62` packets and feeds all required records through the pressure frame builder.
+handlers against the original Windows dispatch table and compares 256
+`0x62` packets. Each pressure fixture then runs through the original CCP
+block parser, its registered record handlers, and the frame builder.
+
+The Windows parser resets pressure slot and frame readiness at the start of
+each CCP block. Splitting a complete fixture into two parser calls fails to
+produce a pressure frame at all seven record boundaries. Replay therefore
+keeps records within their CCP section. The type-10 window ID latch is
+separate from frame readiness and persists across successive blocks.
 
 The DFT replay preserves both banks in wire order. Each 48-byte bin contains two
 32-bit fields, followed by nine signed real and nine signed imaginary samples
@@ -131,11 +138,10 @@ receiver decode bits and signed correlations from the same assembled DFT rows
 that supply coarse pressure. In those cases the original handlers also read
 the amplitudes, powers, and thresholds from `0x59`, `0x5A`, and `0x81` records.
 Replay preserves these arrays under `reference` at their source records.
-The other 128 cases use
-prepared correlations to test confidence boundaries. Replay preserves each JNR
-record location and the full mask width. Record timing still needs
-confirmation against a live pen recording before a replay can assign masks
-across different reports.
+The other 128 cases use prepared correlations to test confidence boundaries.
+Replay preserves each JNR record location and the full mask width. A live
+recording is still needed to verify the transport layout used by the panel
+during hover, drawing, and lift.
 
 For offline pressure FSK decoding, extract the OLED project settings once and
 pass the local JSON to the capture tool.

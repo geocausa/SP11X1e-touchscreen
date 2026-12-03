@@ -39,7 +39,8 @@ SLOT_BASE = 0x516
 DFT_VALID = 0x20
 DETECTION_VALID = 0x800
 READ_JNR = {0x58: 0x6A9A0, 0x80: 0x6AC40}
-FRAME_INPUT = SCRATCH + 0xDABA
+FRAME_AREA = SCRATCH + 0x12000
+FRAME_INPUT = FRAME_AREA + 0xDABA
 PRESSURE_INPUT = SCRATCH + 0x6800
 PANEL = SCRATCH + 0x4000
 PEN_STATE = SCRATCH + 0x5000
@@ -53,6 +54,8 @@ FSK_CONFIG = SCRATCH + 0x4500
 FSK_DESCRIPTOR = SCRATCH + 0x3800
 FSK_FRAME = SCRATCH + 0x3A00
 METADATA_CALLBACKS = SCRATCH + 0x3B00
+READ_CCP_BLOCK = 0x68008
+AFTER_CCP_DISPATCH = 0x68198
 
 
 def make_payload(random_source: random.Random, window_type: int, window: int, bins: int) -> bytes:
@@ -120,7 +123,6 @@ def check_registered_handlers(oracle: WindowsPenOracle) -> None:
 
 def check_detection_routing(oracle: WindowsPenOracle, rng: random.Random) -> None:
     cpu = oracle.cpu
-    cpu.mem_map(SCRATCH + 0x10000, 0x1000)
     cpu.mem_write(REPLAY_STATE, bytes(0x6800))
     router = SlotAllocator(initial_type10_id=0)
     slots = [REPLAY_STATE + SLOT_BASE + index * SLOT_STRIDE for index in range(7)]
@@ -176,11 +178,9 @@ def make_pressure_payload(powers: list[list[int]], signal: PressureSignal | None
 
 
 def assemble_pressure_frame(
-    oracle: WindowsPenOracle, dft_payload: bytes, signal: PressureSignal | None, case: int,
+    oracle: WindowsPenOracle, jnr_packet: bytes, dft_payload: bytes, signal: PressureSignal | None, case: int,
 ) -> list[dict]:
     cpu = oracle.cpu
-    for slot in range(7):
-        cpu.mem_write(REPLAY_STATE + SLOT_BASE + slot * SLOT_STRIDE, bytes(4))
     chip = case % 9
     if signal is None:
         powers = [2**32 - 1 - case * 32 - row for row in range(32)]
@@ -192,26 +192,21 @@ def assemble_pressure_frame(
         thresholds = signal.thresholds
     selection_payload = struct.pack("<32I16xBBBx", *powers, 0, 11, case)
     records = (
-        (0x5A, READ_WINDOW_SELECTION, selection_payload),
-        (0x5C, READ_DFT, dft_payload),
-        (0x62, READ_DETECTION, struct.pack("<12xBBBx", chip, case, 11)),
-        (0x5F, READ_WINDOW_META, struct.pack("<4xBBB9x", case, 11, chip)),
-        (0x59, READ_NOISE, struct.pack("<32H", *amplitudes)),
-        (0x5E, READ_ANTENNAS, bytes(28)),
-        (0x81, READ_THRESHOLDS, struct.pack("<8H", *thresholds)),
+        (0x59, struct.pack("<32H", *amplitudes)),
+        (0x5E, bytes(28)),
+        (0x81, struct.pack("<8H", *thresholds)),
+        (0x5A, selection_payload),
+        (0x5C, dft_payload),
+        (0x5F, struct.pack("<4xBBB9x", case, 11, chip)),
+        (0x62, struct.pack("<12xBBBx", chip, case, 11)),
     )
-    reference = {}
-    wire_records = []
-    for kind, rva, payload in records:
-        packet = struct.pack("<BBH", kind, 0, len(payload)) + payload
-        wire_record = parse_vendor(packet)[0]
-        wire_records.append(asdict(wire_record))
-        if kind == 0x5F:
-            metadata = wire_record.fields
-        if kind in (0x59, 0x5A, 0x81):
-            reference.update(wire_record.fields)
-        cpu.mem_write(WIRE, packet)
-        oracle.call(rva, REPLAY_STATE, WIRE)
+    packets = [jnr_packet, *(struct.pack("<BBH", kind, 0, len(payload)) + payload for kind, payload in records)]
+    if case == 0:
+        check_pressure_block_boundaries(oracle, packets)
+    block = b"".join(packets)
+    read_ccp_block(oracle, block)
+    wire_records = parse_vendor(block)
+    metadata = next(record.fields for record in wire_records if record.kind == 0x5F)
     slot = REPLAY_STATE + SLOT_BASE + 5 * SLOT_STRIDE
     compare("metadata window ID", cpu.mem_read(slot + 34, 1)[0], metadata["window"], (case,))
     compare("metadata window type", cpu.mem_read(slot + 42, 1)[0], metadata["window_type"], (case,))
@@ -222,12 +217,35 @@ def assemble_pressure_frame(
     oracle.call(0x67730, REPLAY_STATE)
     compare("pressure frame ready", cpu.reg_read(oracle.reg.UC_ARM64_REG_W0), 1, (case,))
     compare("pressure role from metadata", cpu.mem_read(FRAME_INPUT + 24, 1)[0], 5, (case,))
-    for name, offset, layout in (("reference_amplitudes", 0x30, "<32H"),
-                                 ("reference_powers", 0xB4C, "<32I"),
-                                 ("reference_thresholds", 0x1300, "<8H")):
+    for kind, name, offset, layout in ((0x59, "reference_amplitudes", 0x30, "<32H"),
+                                       (0x5A, "reference_powers", 0xB4C, "<32I"),
+                                       (0x81, "reference_thresholds", 0x1300, "<8H")):
+        record = next(record for record in wire_records if record.kind == kind)
         actual = struct.unpack(layout, cpu.mem_read(FRAME_INPUT + offset, struct.calcsize(layout)))
-        compare(name, actual, reference[name], (case,))
-    return wire_records
+        compare(name, actual, record.fields[name], (case,))
+    return [asdict(record) for record in wire_records]
+
+
+def read_ccp_block(oracle: WindowsPenOracle, block: bytes) -> None:
+    oracle.cpu.mem_write(WIRE, block + bytes(4))
+    oracle.call(READ_CCP_BLOCK, REPLAY_STATE, len(block), WIRE, 0, FRAME_AREA, 0, instruction_limit=50000)
+
+
+def check_pressure_block_boundaries(oracle: WindowsPenOracle, packets: list[bytes]) -> None:
+    """Ensure the actual CCP dispatcher drops incomplete state before the next block."""
+    for split in range(1, len(packets)):
+        for part, group in enumerate((packets[:split], packets[split:])):
+            read_ccp_block(oracle, b"".join(group))
+            oracle.call(0x67730, REPLAY_STATE)
+            ready = oracle.cpu.reg_read(oracle.reg.UC_ARM64_REG_W0)
+            compare("incomplete pressure block", ready, 0, (split, part))
+    for window_type, window_id, slot in ((6, 0, 0), (10, 21, 3), (10, 22, 4)):
+        dft = struct.pack("<IBBHBB2x", 1, 0, window_id, 0, 0, window_type)
+        read_ccp_block(oracle, struct.pack("<BBH", 0x5C, 0, len(dft)) + dft)
+        occupied = [index for index in range(7) if int.from_bytes(oracle.cpu.mem_read(
+            REPLAY_STATE + SLOT_BASE + index * SLOT_STRIDE, 4), "little") & DFT_VALID]
+        compare("DFT slots across CCP blocks", occupied, [slot], (window_type, window_id))
+    print(f"CCP block boundaries: all {len(packets) - 1} split points rejected")
 
 
 def check_pressure_masks(
@@ -253,6 +271,9 @@ def check_pressure_masks(
         if not full_pressure:
             cpu.reg_write(oracle.reg.UC_ARM64_REG_PC, STOP)
 
+    def after_ccp_dispatch(cpu, _address, _size, _data):
+        cpu.reg_write(oracle.reg.UC_ARM64_REG_PC, STOP)
+
     def before_pressure_merge(cpu, _address, _size, _data):
         nonlocal bank_values
         stack = cpu.reg_read(oracle.reg.UC_ARM64_REG_SP)
@@ -265,7 +286,7 @@ def check_pressure_masks(
         # Record dispatch while leaving the separate digital demodulator unexecuted.
         cpu.reg_write(oracle.reg.UC_ARM64_REG_PC, cpu.reg_read(oracle.reg.UC_ARM64_REG_LR))
 
-    hooks = ((0x7EB158, memset), (0x36AB0, after_pressure_copy),
+    hooks = ((0x7EB158, memset), (AFTER_CCP_DISPATCH, after_ccp_dispatch), (0x36AB0, after_pressure_copy),
              (0x35B28, before_pressure_merge), (0x2F078, digital_receiver))
     for rva, callback in hooks:
         address = oracle.base + rva
@@ -276,7 +297,7 @@ def check_pressure_masks(
     cpu.mem_write(PANEL + 0x100, struct.pack("<fBB", PRESSURE_THRESHOLD, 0, 5))
     cpu.mem_write(PEN_STATE + 8, struct.pack("<Q", PANEL))
     cpu.mem_write(FSK_CONFIG, tuning)
-    cpu.mem_write(REPLAY_STATE + 35, struct.pack("<Q", SCRATCH))
+    cpu.mem_write(REPLAY_STATE + 35, struct.pack("<Q", FRAME_AREA))
     cpu.mem_write(REPLAY_STATE + 59, struct.pack("<Q", PANEL))
     # The single-threaded emulator supplies no-op callbacks for the Windows synchronization object.
     return_stub = METADATA_CALLBACKS + 0x40
@@ -290,7 +311,7 @@ def check_pressure_masks(
         tuning[TUNING_FIELDS["single_carrier_floor_scale"]],
     )
     count = 0
-    for kind, rva in READ_JNR.items():
+    for kind in READ_JNR:
         size = 96 if kind == 0x58 else 100
         for payload in (bytes(size), b"\xff" * size, *(rng.randbytes(size) for _ in range(126))):
             full_pressure = False
@@ -305,9 +326,9 @@ def check_pressure_masks(
             jnr = parse_vendor(packet)[0]
             fields = jnr.fields
             expected = fields["bank0_frequency_mask"], fields["bank1_frequency_mask"]
-            cpu.mem_write(REPLAY_STATE + 0x512, bytes(4))
-            cpu.mem_write(WIRE, packet)
-            oracle.call(rva, REPLAY_STATE, WIRE)
+            powers = [[rng.randrange(2**32) for _ in range(6)] for _ in range(2)]
+            dft_payload = make_pressure_payload(powers, signal, count)
+            wire_records = assemble_pressure_frame(oracle, packet, dft_payload, signal, count)
             masks = struct.unpack("<II", cpu.mem_read(FRAME_INPUT + 0xA4, 8))
             compare("JNR frequency masks", masks, expected, (kind, count))
             receiver_mode = cpu.mem_read(FRAME_INPUT + 172, 1)[0]
@@ -316,9 +337,6 @@ def check_pressure_masks(
             pressure_masks = struct.unpack("<II", cpu.mem_read(PRESSURE_INPUT + 52, 8))
             compare("pressure receiver masks", pressure_masks, expected, (kind, count))
 
-            powers = [[rng.randrange(2**32) for _ in range(6)] for _ in range(2)]
-            dft_payload = make_pressure_payload(powers, signal, count)
-            wire_records = assemble_pressure_frame(oracle, dft_payload, signal, count)
             cpu.mem_write(PRESSURE_INPUT + 656, struct.pack("<Q", FRAME_INPUT + 0x54C))
             cpu.mem_write(PRESSURE_INPUT + 772, b"\x01")
             cpu.mem_write(PRESSURE_STATE, bytes(96))
@@ -351,8 +369,8 @@ def check_pressure_masks(
             window_present = bool((count // 21) % 2)
             if signal is not None:
                 decode_frame_pressure_symbols(oracle, signal)
-                decoded = decode_pressure_records([asdict(jnr), *wire_records],
-                                                  dft_fields(dft_payload, include_bins=True), pressure_tuning)
+                decoded = decode_pressure_records(wire_records, dft_fields(dft_payload, include_bins=True),
+                                                  pressure_tuning)
                 compare("packet-backed pressure FSK", decoded, (signal.bits, signal.strengths), (kind, count))
                 bits, correlations = decoded
             else:
@@ -393,6 +411,9 @@ def main() -> int:
     args = parser.parse_args()
     try:
         oracle = WindowsPenOracle(args.dll)
+        # The Windows decoder keeps its wire slots and assembled frame in separate objects.
+        oracle.cpu.mem_map(SCRATCH + 0x10000, 0x2000)
+        oracle.cpu.mem_map(FRAME_AREA, 0x10000)
         rng = random.Random(0x0C83)
         cases = [(10, 8), (10, 0), (6, 2), (10, 255), (10, 0), (10, 255)]
         cases += [(kind, rng.randrange(256)) for _ in range(64)
@@ -417,8 +438,8 @@ def main() -> int:
                 verify_slot(oracle, payload, slots.slot_for(kind, window))
                 packet_count += 1
         print(f"DFT header and bank extraction: {packet_count} packets matched")
-        check_registered_handlers(oracle)
         check_detection_routing(oracle, rng)
+        check_registered_handlers(oracle)
         tuning = read_pen_tuning(args.dll)
         pressure_signals = check_fsk_pressure(WindowsFskOracle(args.dll), tuning)
         check_pressure_masks(oracle, rng, pressure_signals, tuning)
