@@ -23,15 +23,17 @@ from tools.read_pen_tuning import read_pen_tuning
 
 ROUTE = 0x67080
 READ_DFT = 0x6A460
-READ_WINDOW_META = 0x6A090
 READ_WINDOW_SELECTION = 0x69E50
-READ_DETECTION = 0x6B0D0
+READ_WINDOW_META = 0x6B0D0
+READ_DETECTION = 0x6A090
+READ_NOISE = 0x6B4B0
+READ_ANTENNAS = 0x6B630
 REPLAY_STATE = SCRATCH + 0xA000
 WIRE = SCRATCH + 0x3200
 SLOT_STRIDE = 3560
 SLOT_BASE = 0x516
 DFT_VALID = 0x20
-WINDOW_META_VALID = 0x800
+DETECTION_VALID = 0x800
 READ_JNR = {0x58: 0x6A9A0, 0x80: 0x6AC40}
 FRAME_INPUT = SCRATCH + 0xDABA
 PRESSURE_INPUT = SCRATCH + 0x6800
@@ -46,7 +48,7 @@ PRESSURE_THRESHOLD = 16.0
 FSK_CONFIG = SCRATCH + 0x4500
 FSK_DESCRIPTOR = SCRATCH + 0x3800
 FSK_FRAME = SCRATCH + 0x3A00
-DETECTION_CALLBACKS = SCRATCH + 0x3B00
+METADATA_CALLBACKS = SCRATCH + 0x3B00
 
 
 def make_payload(random_source: random.Random, window_type: int, window: int, bins: int) -> bytes:
@@ -88,7 +90,31 @@ def verify_slot(oracle: WindowsPenOracle, payload: bytes, expected_slot: int) ->
             raise ValueError(f"DFT bank {bank} mismatch in slot {expected_slot}")
 
 
-def check_window_metadata(oracle: WindowsPenOracle, rng: random.Random) -> None:
+def check_registered_handlers(oracle: WindowsPenOracle) -> None:
+    """Read the CCP callback table populated by the original Windows initializer."""
+    from unicorn import UC_HOOK_CODE
+
+    def stop_after_registration(cpu, _address, _size, _data):
+        cpu.reg_write(oracle.reg.UC_ARM64_REG_PC, STOP)
+
+    stop_address = oracle.base + 0x674DC
+    hook = oracle.cpu.hook_add(UC_HOOK_CODE, stop_after_registration, begin=stop_address, end=stop_address)
+    try:
+        oracle.cpu.reg_write(oracle.reg.UC_ARM64_REG_X19, REPLAY_STATE)
+        oracle.call(0x672AC)
+    finally:
+        oracle.cpu.hook_del(hook)
+    handlers = {
+        **READ_JNR, 0x59: READ_NOISE, 0x5A: READ_WINDOW_SELECTION, 0x5C: READ_DFT,
+        0x5E: READ_ANTENNAS, 0x5F: READ_WINDOW_META, 0x62: READ_DETECTION,
+    }
+    for kind, rva in handlers.items():
+        address, = struct.unpack("<Q", oracle.cpu.mem_read(REPLAY_STATE + 0x5A + kind * 8, 8))
+        compare("registered CCP handler", address - oracle.base, rva, (hex(kind),))
+    print(f"CCP dispatch table: {len(handlers)} registered handlers matched")
+
+
+def check_detection_routing(oracle: WindowsPenOracle, rng: random.Random) -> None:
     cpu = oracle.cpu
     cpu.mem_map(SCRATCH + 0x10000, 0x1000)
     cpu.mem_write(REPLAY_STATE, bytes(0x6800))
@@ -99,22 +125,22 @@ def check_window_metadata(oracle: WindowsPenOracle, rng: random.Random) -> None:
         payload = bytearray(rng.randbytes(16))
         window_type = kinds[case % len(kinds)]
         payload[12:15] = bytes((rng.randrange(12), rng.randrange(256), window_type))
-        packet = struct.pack("<BBH", 0x5F, 0, len(payload)) + payload
+        packet = struct.pack("<BBH", 0x62, 0, len(payload)) + payload
         fields = parse_vendor(packet)[0].fields
         expected_slot = router.slot_for(fields["window_type"], fields["window"])
         for slot in slots:
             cpu.mem_write(slot, bytes(4))
         cpu.mem_write(WIRE, packet)
-        oracle.call(READ_WINDOW_META, REPLAY_STATE, WIRE)
+        oracle.call(READ_DETECTION, REPLAY_STATE, WIRE)
         occupied = [index for index, slot in enumerate(slots)
-                    if int.from_bytes(cpu.mem_read(slot, 4), "little") & WINDOW_META_VALID]
+                    if int.from_bytes(cpu.mem_read(slot, 4), "little") & DETECTION_VALID]
         expected = [expected_slot] if expected_slot != 7 and fields["chip"] < 9 else []
         compare("metadata slot", occupied, expected, (case, window_type))
         if occupied:
             slot = slots[expected_slot]
             compare("metadata window ID", cpu.mem_read(slot + 34, 1)[0], fields["window"], (case,))
             compare("metadata window type", cpu.mem_read(slot + 42, 1)[0], fields["window_type"], (case,))
-    print("Window metadata: 256 packets matched")
+    print("Detection routing: 256 packets matched")
 
 
 def decode_frame_pressure_symbols(oracle: WindowsPenOracle, signal: PressureSignal) -> None:
@@ -158,26 +184,27 @@ def assemble_pressure_frame(oracle: WindowsPenOracle, dft_payload: bytes, case: 
     records = (
         (0x5A, READ_WINDOW_SELECTION, bytes(145) + bytes((11, case, 0))),
         (0x5C, READ_DFT, dft_payload),
-        (0x5F, READ_WINDOW_META, struct.pack("<12xBBBx", chip, case, 11)),
-        (0x62, READ_DETECTION, struct.pack("<4xBBB9x", case, 11, chip)),
+        (0x62, READ_DETECTION, struct.pack("<12xBBBx", chip, case, 11)),
+        (0x5F, READ_WINDOW_META, struct.pack("<4xBBB9x", case, 11, chip)),
+        (0x59, READ_NOISE, bytes(64)),
+        (0x5E, READ_ANTENNAS, bytes(28)),
     )
     for kind, rva, payload in records:
         packet = struct.pack("<BBH", kind, 0, len(payload)) + payload
+        if kind == 0x5F:
+            metadata = parse_vendor(packet)[0].fields
         cpu.mem_write(WIRE, packet)
         oracle.call(rva, REPLAY_STATE, WIRE)
     slot = REPLAY_STATE + SLOT_BASE + 5 * SLOT_STRIDE
-    detection = parse_vendor(packet)[0].fields
-    compare("detection window ID", cpu.mem_read(slot + 34, 1)[0], detection["window"], (case,))
-    compare("detection window type", cpu.mem_read(slot + 42, 1)[0], detection["window_type"], (case,))
-    compare("detection chip", cpu.mem_read(slot + 45, 1)[0], detection["chip"], (case,))
+    compare("metadata window ID", cpu.mem_read(slot + 34, 1)[0], metadata["window"], (case,))
+    compare("metadata window type", cpu.mem_read(slot + 42, 1)[0], metadata["window_type"], (case,))
+    compare("metadata auxiliary byte", cpu.mem_read(slot + 45, 1)[0], metadata["aux0"], (case,))
     compare("pressure slot readiness", int.from_bytes(cpu.mem_read(slot, 4), "little"), 0x928, (case,))
     flags = REPLAY_STATE + 0x512
-    compare("pressure JNR available", int.from_bytes(cpu.mem_read(flags, 4), "little"), 2, (case,))
-    # The two additional per-frame metadata sources are outside this fixture.
-    cpu.mem_write(flags, struct.pack("<I", 0x86))
+    compare("pressure frame readiness", int.from_bytes(cpu.mem_read(flags, 4), "little"), 0x86, (case,))
     oracle.call(0x67730, REPLAY_STATE)
     compare("pressure frame ready", cpu.reg_read(oracle.reg.UC_ARM64_REG_W0), 1, (case,))
-    compare("pressure role from detection", cpu.mem_read(FRAME_INPUT + 24, 1)[0], 5, (case,))
+    compare("pressure role from metadata", cpu.mem_read(FRAME_INPUT + 24, 1)[0], 5, (case,))
 
 
 def check_pressure_masks(
@@ -229,11 +256,11 @@ def check_pressure_masks(
     cpu.mem_write(REPLAY_STATE + 35, struct.pack("<Q", SCRATCH))
     cpu.mem_write(REPLAY_STATE + 59, struct.pack("<Q", PANEL))
     # The single-threaded emulator supplies no-op callbacks for the Windows synchronization object.
-    return_stub = DETECTION_CALLBACKS + 0x40
+    return_stub = METADATA_CALLBACKS + 0x40
     cpu.mem_write(return_stub, bytes.fromhex("c0035fd6"))
-    cpu.mem_write(DETECTION_CALLBACKS,
-                  struct.pack("<4Q", DETECTION_CALLBACKS + 8, return_stub, return_stub, return_stub))
-    cpu.mem_write(REPLAY_STATE + 0x666E, struct.pack("<Q", DETECTION_CALLBACKS))
+    cpu.mem_write(METADATA_CALLBACKS,
+                  struct.pack("<4Q", METADATA_CALLBACKS + 8, return_stub, return_stub, return_stub))
+    cpu.mem_write(REPLAY_STATE + 0x666E, struct.pack("<Q", METADATA_CALLBACKS))
     cpu.mem_write(oracle.base + 0x7F6480, struct.pack("<Q", return_stub))
     count = 0
     for kind, rva in READ_JNR.items():
@@ -359,7 +386,8 @@ def main() -> int:
                 verify_slot(oracle, payload, slots.slot_for(kind, window))
                 packet_count += 1
         print(f"DFT header and bank extraction: {packet_count} packets matched")
-        check_window_metadata(oracle, rng)
+        check_registered_handlers(oracle)
+        check_detection_routing(oracle, rng)
         tuning = read_pen_tuning(args.dll)
         pressure_signals = check_fsk_pressure(WindowsFskOracle(args.dll), tuning)
         check_pressure_masks(oracle, rng, pressure_signals, tuning)

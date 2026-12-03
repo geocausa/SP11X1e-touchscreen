@@ -47,7 +47,7 @@ class PenCcpTests(unittest.TestCase):
 
     def test_general_and_detection_offsets_are_payload_relative(self):
         general = struct.pack("<IIHBB", 1234, 5678, 6, 9, 10) + bytes(52)
-        detection = struct.pack("<4xBBB5xBBBB", 3, 6, 2, 9, 80, 11, 0)
+        detection = struct.pack("<4xBBB5xBBBB", 9, 80, 11, 2, 3, 6, 0)
         records = parse_vendor(record(0x57, general) + record(0x62, detection))
         self.assertEqual(records[0].fields, dict(frame=1234, timestamp=5678, cycle=6, lf_gain=9, hf_gain=10))
         self.assertEqual(records[1].fields, dict(chip=2, window=3, window_type=6))
@@ -154,7 +154,7 @@ class PenCcpTests(unittest.TestCase):
 
     def test_replay_ties_windows_to_wire_order_and_drops_latch_on_resets(self):
         selection = record(0x5A, bytes(144) + bytes((0, 6, 5, 0)))
-        meta = record(0x5F, struct.pack("<IBB6xBBBx", 10, 99, 8, 2, 44, 10))
+        meta = record(0x5F, struct.pack("<IBBBB4xBBBx", 10, 44, 10, 2, 0, 8, 99, 8))
         first = spb_body(dft_record(10, 44))
         general = record(0x57, struct.pack("<I60x", 1234))
         later = spb_body(general + selection + meta + dft_record(10, 45) + dft_record(10, 44))
@@ -201,7 +201,7 @@ class PenCcpTests(unittest.TestCase):
         self.assertEqual(parsed.fields, dict(mode_flags=3, short_axis=axes[:23], long_axis=axes[23:]))
 
     def test_spb_csv_cli_replays_only_declared_device_data(self):
-        vendor = record(0, flags=4) + record(0x5F, struct.pack("<I8xBBBx", 10, 0, 9, 11))
+        vendor = record(0, flags=4) + record(0x5F, struct.pack("<IBB10x", 10, 9, 11))
         finger = struct.pack("<IHBB", 8, 0x0100, 1, 8)
         raw = report(vendor, rid=0x0C) + finger
         raw = raw[:3] + struct.pack("<I", len(raw) - 3) + raw[7:]
