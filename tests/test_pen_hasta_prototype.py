@@ -173,6 +173,14 @@ class PenHastaPrototypeTests(unittest.TestCase):
         self.assertEqual(hp.combine_hybrid_pressure_10bit(0, [0] * 6,
                          [True, False, False, False, False, False]), 16)
 
+    def test_digital_only_pressure_reports_zero_when_no_window_arrives(self) -> None:
+        self.assertEqual(hp.combine_hybrid_pressure_10bit(
+            0, [1] * 6, [False] * 6, digital_only_6bit=True, digital_window_present=False,
+        ), 0)
+        self.assertEqual(hp.combine_hybrid_pressure_10bit(
+            0, [1] * 6, [False] * 6, digital_only_6bit=True,
+        ), 0xFFFF)
+
     def test_hybrid_pressure_preserves_values_above_1023_before_scaling(self) -> None:
         self.assertEqual(hp.combine_hybrid_pressure_10bit(255, [0, 1, 1, 0, 1, 1]), 1051)
         self.assertEqual(hp.combine_hybrid_pressure_10bit(256, [1] * 6, [False] * 6), 1027)

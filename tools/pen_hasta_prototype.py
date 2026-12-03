@@ -445,6 +445,8 @@ def combine_hybrid_pressure_10bit(
     bits: Sequence[int],
     bit_valid: Sequence[bool] | None = None,
     digital_only_6bit: bool = False,
+    *,
+    digital_window_present: bool = True,
 ) -> int:
     """Refine coarse pressure before final scaling or clipping for HID."""
     if len(bits) != 6:
@@ -453,6 +455,8 @@ def combine_hybrid_pressure_10bit(
     if len(valid) != 6:
         raise ValueError("expected six digital confidence flags")
     if digital_only_6bit:
+        if not digital_window_present:
+            return 0
         if not all(valid):
             return 0xFFFF
         val = 0

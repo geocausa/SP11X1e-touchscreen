@@ -108,8 +108,11 @@ unrecognized window types. This test establishes the bytes the Windows handler
 copies and the slots it selects. Another 256 synthetic JNR and DFT packet
 pairs matched from the original wire handlers through the per-bank coarse
 pressure estimates, the merged result, and the selected digital refinement bin.
-The comparison supplies frame-readiness and the pressure mode, then intercepts
-the digital receiver call to check its input. Replay preserves each
+The routing comparison supplies frame-readiness and the pressure mode, then
+intercepts the digital receiver call to check its input. A second pass runs the
+original pressure entry point and matches the final internal pressure on all
+256 packet pairs using prepared digital bits, signed correlations, and state.
+Replay preserves each
 JNR record location and the full mask width. Record timing still needs
 confirmation against a live pen recording before a replay can assign masks
 across different reports.
@@ -250,14 +253,17 @@ available. When both are available, it uses the first wire bank's estimate if
 the peaks are at most one bin apart. It requests digital refinement only
 when both peaks are in the same bin and the chosen coarse index is nonzero.
 A difference of two or more bins leaves the coarse result at zero. A bank
-using its cached estimate enters the merge with peak bin zero. In digital-only
-mode, both banks must be available and the receiver uses bin 6 for both.
+using its cached estimate enters the merge with peak bin zero. At the merge
+routine's digital-only branch, both bank availability flags are required for
+dispatch with bin 6. The original pressure entry disables coarse bank
+processing in digital-only mode. It processes the digital pressure bits and
+correlations supplied by the preceding decoder.
 
 ### 5.2 Stage 2 — Hybrid Digital Pressure Unwrapping
 
 Given 6 decoded digital pressure bits `b[0..5]` (each gated by correlation magnitude `|corr_i| > sqrt(threshold)`):
 
-- **6-bit digital-only mode:** If all 6 bits pass confidence, `p10 = (b0<<9)|(b1<<8)|(b2<<7)|(b3<<6)|(b4<<5)|(b5<<4)`; otherwise invalid (`0xFFFF`).
+- **6-bit digital-only mode:** The result is zero when the digital window is missing. For a present window, all six bits must pass confidence to produce `p10 = (b0<<9)|(b1<<8)|(b2<<7)|(b3<<6)|(b4<<5)|(b5<<4)`. A present window with a low-confidence bit produces `0xFFFF`.
 - **Hybrid analog+digital mode (standard MPP 2.5/2.6):**
   - If none of the first three correlations passes confidence, keep the coarse
     index and append the low two bits.

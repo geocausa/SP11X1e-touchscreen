@@ -14,7 +14,10 @@ if __package__ in (None, ""):
 
 from tools.check_pen_pressure_oracle import SCRATCH, STOP, WindowsPenOracle, compare
 from tools.inspect_pen_ccp import DFT_BIN, MAX_DFT_BINS, dft_fields, parse_vendor
-from tools.pen_hasta_prototype import SlotAllocator, estimate_pressure_bank, select_pressure_refinement
+from tools.pen_hasta_prototype import (
+    SlotAllocator, combine_hybrid_pressure_10bit, estimate_pressure_bank,
+    scale_pressure_internal, select_pressure_refinement,
+)
 
 ROUTE = 0x67080
 READ_DFT = 0x6A460
@@ -25,11 +28,15 @@ SLOT_BASE = 0x516
 DFT_VALID = 0x20
 READ_JNR = {0x58: 0x6A9A0, 0x80: 0x6AC40}
 FRAME_INPUT = SCRATCH + 0xDABA
-PRESSURE_INPUT = SCRATCH + 0x6000
+PRESSURE_INPUT = SCRATCH + 0x6800
 PANEL = SCRATCH + 0x4000
 PEN_STATE = SCRATCH + 0x5000
 PRESSURE_STATE = SCRATCH + 0x4A00
 PRESSURE_RESULT = SCRATCH + 0x7000
+PRESSURE_REPORT = SCRATCH + 0x7100
+PRESSURE_SIGNAL = SCRATCH + 0x7200
+HOST_PRESSURE_STATE = PEN_STATE + 0x1320
+PRESSURE_THRESHOLD = 16.0
 
 
 def make_payload(random_source: random.Random, window_type: int, window: int, bins: int) -> bytes:
@@ -77,6 +84,7 @@ def check_pressure_masks(oracle: WindowsPenOracle, rng: random.Random) -> None:
 
     bank_values = ()
     digital_bins = None
+    full_pressure = False
 
     def memset(cpu, _address, _size, _data):
         address = cpu.reg_read(oracle.reg.UC_ARM64_REG_X0)
@@ -88,7 +96,8 @@ def check_pressure_masks(oracle: WindowsPenOracle, rng: random.Random) -> None:
         cpu.reg_write(oracle.reg.UC_ARM64_REG_PC, cpu.reg_read(oracle.reg.UC_ARM64_REG_LR))
 
     def after_pressure_copy(cpu, _address, _size, _data):
-        cpu.reg_write(oracle.reg.UC_ARM64_REG_PC, STOP)
+        if not full_pressure:
+            cpu.reg_write(oracle.reg.UC_ARM64_REG_PC, STOP)
 
     def before_pressure_merge(cpu, _address, _size, _data):
         nonlocal bank_values
@@ -110,7 +119,7 @@ def check_pressure_masks(oracle: WindowsPenOracle, rng: random.Random) -> None:
 
     cpu = oracle.cpu
     cpu.mem_write(PANEL, struct.pack("<HH76x", 46, 68))
-    cpu.mem_write(PANEL + 0x100, struct.pack("<4xBB", 0, 5))
+    cpu.mem_write(PANEL + 0x100, struct.pack("<fBB", PRESSURE_THRESHOLD, 0, 5))
     cpu.mem_write(PEN_STATE + 8, struct.pack("<Q", PANEL))
     cpu.mem_write(REPLAY_STATE + 35, struct.pack("<Q", SCRATCH))
     cpu.mem_write(REPLAY_STATE + 59, struct.pack("<Q", PANEL))
@@ -118,6 +127,7 @@ def check_pressure_masks(oracle: WindowsPenOracle, rng: random.Random) -> None:
     for kind, rva in READ_JNR.items():
         size = 96 if kind == 0x58 else 100
         for payload in (bytes(size), b"\xff" * size, *(rng.randbytes(size) for _ in range(126))):
+            full_pressure = False
             packet = struct.pack("<BBH", kind, 0, len(payload)) + payload
             fields = parse_vendor(packet)[0].fields
             expected = fields["bank0_frequency_mask"], fields["bank1_frequency_mask"]
@@ -167,8 +177,39 @@ def check_pressure_masks(oracle: WindowsPenOracle, rng: random.Random) -> None:
                 compare("merged pressure index", index, expected_index, (kind, count, digital_only))
                 expected_bins = (selected_bin, selected_bin) if selected_bin is not None else None
                 compare("digital pressure dispatch", digital_bins, expected_bins, (kind, count, digital_only))
+            # Pass the correlation block and frame state at the original pressure entry.
+            frame_kind = (0, 1, 2, 3, 4, 5, 255)[count % 7]
+            mode = (count // 7) % 3
+            window_present = bool((count // 21) % 2)
+            correlations = (
+                [8, -8, 8, -8, 8, -8],
+                [8, -8, 4, -8, 8, -8],
+                [0, 4, -4, 0, 4, -4],
+                [rng.randrange(-8, 9) for _ in range(6)],
+            )[count % 4]
+            bits = [rng.randrange(2) for _ in range(6)]
+            cpu.mem_write(PRESSURE_SIGNAL, struct.pack("<6i8x6B14x", *correlations, *bits))
+            cpu.mem_write(PEN_STATE + 91, bytes((frame_kind,)))
+            cpu.mem_write(PEN_STATE + 104, bytes((mode,)))
+            cpu.mem_write(PEN_STATE + 5560, bytes((window_present,)))
+            cpu.mem_write(HOST_PRESSURE_STATE, bytes(96))
+            cpu.mem_write(HOST_PRESSURE_STATE + 52, struct.pack("<HH", *previous))
+            cpu.mem_write(HOST_PRESSURE_STATE + 64, struct.pack("<Q", PANEL + 0x100))
+            full_pressure = True
+            oracle.call(0x36CB8, PEN_STATE, FRAME_INPUT, PRESSURE_REPORT, PRESSURE_SIGNAL,
+                        instruction_limit=12000)
+            actual, = struct.unpack("<H", cpu.mem_read(PRESSURE_REPORT + 116, 2))
+            coarse = 0
+            if mode == 0 and frame_kind not in (2, 3, 4):
+                coarse, _ = select_pressure_refinement(*expected_banks)
+            refined = combine_hybrid_pressure_10bit(
+                coarse, bits, [value * value > PRESSURE_THRESHOLD for value in correlations],
+                digital_only_6bit=mode == 1, digital_window_present=window_present,
+            )
+            compare("final pressure", actual, scale_pressure_internal(refined), (kind, count, mode))
             count += 1
     print(f"Pressure and refinement routing: {count} synthetic JNR and DFT pairs matched in both modes")
+    print(f"Final pressure: {count} raw packet pairs matched with prepared digital correlations")
 
 
 def main() -> int:
