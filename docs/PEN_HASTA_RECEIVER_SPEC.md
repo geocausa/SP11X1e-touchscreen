@@ -292,10 +292,13 @@ python3 tools/check_pen_fsk_oracle.py /private/TouchPenProcessor0C83.dll
 
 The comparison runs the original power-cache and FSK routines against 36,864
 synthetic complex samples and 2,048 selected-carrier cases. It also starts with
-synthetic DFT rows and verifies all 64 button payloads through window assembly,
-confidence checking and dispatch. The synthetic fixtures supply their own
-antenna choices and per-frame thresholds. The button fixture uses the actual
-carrier-row map and gain from this OLED project.
+synthetic DFT rows and runs the original eight-symbol receiver and separate
+message dispatcher for all 64 button payloads. The known strengths and bits
+match the prototype before window assembly, confidence checking and dispatch.
+The button fixture uses the OLED carrier map and gain with synthetic upstream
+amplitudes, available antennas, and per-frame thresholds. It exercises the
+selected FSK path. Real recordings are needed to establish how often that path
+and the alternate paths are used on the panel.
 
 The DLL’s version-4 project block for `0x0C83` contains the pen tuning data
 at project offset `0x20f0`. The local extractor reads that block and reports

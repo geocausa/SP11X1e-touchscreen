@@ -39,13 +39,15 @@ class WindowsFskOracle(WindowsPenOracle):
         from unicorn import UC_HOOK_CODE
 
         super().__init__(dll)
+        self.cache_only = False
         after_power_cache = self.base + 0x26A8C
         self.cpu.hook_add(UC_HOOK_CODE, self.stop_after_power_cache,
                           begin=after_power_cache, end=after_power_cache)
 
     def stop_after_power_cache(self, cpu, _address, _size, _data):
         # Symbol selection after this boundary needs the pen state and tuning table.
-        cpu.reg_write(self.reg.UC_ARM64_REG_PC, STOP)
+        if self.cache_only:
+            cpu.reg_write(self.reg.UC_ARM64_REG_PC, STOP)
 
     def project_tuning(self, tuning: bytes) -> None:
         self.cpu.mem_write(STATE, bytes(1500))
@@ -73,14 +75,45 @@ class WindowsFskOracle(WindowsPenOracle):
                         bytes(row if row is not None else 255 for row in pair), (role, index))
         print("OLED project tuning: verified the six role counts, selected tables and five gain fields")
 
-    def cache_powers(self, banks: tuple[list[FskTone], list[FskTone]]) -> None:
+    def load_banks(self, banks: tuple[list[FskTone], list[FskTone]]) -> None:
         self.cpu.mem_write(STATE, bytes(1500))
         self.cpu.mem_write(DESCRIPTOR, struct.pack("<Q57xB22xB27x", BANK, 4, len(banks[0])))
         for bank, tones in enumerate(banks):
-            rows = b"".join(struct.pack("<8x18hb3x", *tone.real, *tone.imaginary,
-                                        tone.first_antenna) for tone in tones)
+            rows = b"".join(struct.pack("<8x18h4b", *tone.real, *tone.imaginary,
+                                        tone.first_antenna, tone.first_antenna + 8,
+                                        tone.first_antenna + 4, 0) for tone in tones)
             self.cpu.mem_write(BANK + 768 * bank, rows.ljust(768, b"\0"))
-        self.call(0x26910, STATE, SYMBOL, DESCRIPTOR)
+
+    def cache_powers(self, banks: tuple[list[FskTone], list[FskTone]]) -> None:
+        self.load_banks(banks)
+        self.cache_only = True
+        try:
+            self.call(0x26910, STATE, SYMBOL, DESCRIPTOR)
+        finally:
+            self.cache_only = False
+
+    def fsk_window(self, rows: list[FskTone], tuning: bytes) -> tuple[list[int], list[int]]:
+        self.load_banks((rows, rows))
+        self.cpu.mem_write(CONFIG, tuning)
+        self.cpu.mem_write(FRAME, bytes(96))
+        self.call(0x262C0, STATE, FRAME, CONFIG, 0, 0)
+        self.cpu.mem_write(STATE + 1448, struct.pack("<I", 3))
+
+        self.cpu.mem_write(DESCRIPTOR + 64, b"\x08")
+        for offset, pointer in ((24, TONE_POWERS), (40, ANTENNA_MASK), (48, ANTENNA_MASK),
+                                (56, TONE_AMPLITUDES), (80, ANTENNA_MASK), (96, TABLE)):
+            self.cpu.mem_write(DESCRIPTOR + offset, struct.pack("<Q", pointer))
+        self.cpu.mem_write(TABLE, struct.pack("<8H", *(1,) * 8))
+        self.cpu.mem_write(ANTENNA_MASK, bytes(128))
+        self.cpu.mem_write(TONE_AMPLITUDES, struct.pack("<32H", *(30,) * 32))
+        powers = [row.power_at(4) for row in rows]
+        self.cpu.mem_write(TONE_POWERS, struct.pack("<32I", *(powers * 2)))
+
+        self.call(0x26910, STATE, SYMBOL, DESCRIPTOR, instruction_limit=50000)
+        compare("digital symbols returned", bytes(self.cpu.mem_read(SYMBOL + 40, 9)),
+                struct.pack("<B3xIB", 8, 3, 1), ())
+        strengths = list(struct.unpack("<8i", self.cpu.mem_read(SYMBOL, 32)))
+        return list(self.cpu.mem_read(SYMBOL + 32, 8)), strengths
 
     def cached_row(self, bank: int, row: int) -> tuple[int, ...]:
         start = STATE + (0x124 if bank == 1 else 0x148) + 72 * row
@@ -227,23 +260,31 @@ def check_fsk_button(oracle: WindowsFskOracle, dispatcher: WindowsSignalOracle, 
         for half in (first_half, second_half):
             rows = [FskTone(20, (0,) * 9, (0,) * 9)] * 16
             for pair, index in zip(pairs, half):
-                lower, higher = rng.randrange(7, 16), rng.randrange(24, 127)
+                lower, higher = rng.randrange(85, 100), rng.randrange(120, 140)
                 amplitudes = (lower, higher) if word[index] else (higher, lower)
                 for row, amplitude in zip(pair, amplitudes):
                     rows[row] = FskTone(20, (amplitude,) * 9, (0,) * 9)
-            oracle.cache_powers((rows, rows))
-            native_bits, native_strengths, candidate_bits = [], [], []
-            for pair, index in zip(pairs, half):
+            native_bits, native_strengths = oracle.fsk_window(rows, tuning)
+            candidate_bits, candidate_strengths = [], []
+            reference = None
+            for symbol, (pair, index) in enumerate(zip(pairs, half)):
                 zero, one = pair
-                native = oracle.strength(pair, 0, 24, 0, (2, 2), (1, 1), gain, floor_scale, 0)
-                strength = fsk_symbol_strength(rows[zero], rows[one], 24, origin_tone=0,
-                                               divisors=(2, 2), power_minima=(2 * gain, 2 * gain),
+                minima = 2 * gain, 2 * gain
+                if symbol in (0, 4):
+                    powers = rows[zero].power_at(4), rows[one].power_at(4)
+                    reference = select_fsk_reference((powers, powers), ((30, 30),) * 2,
+                                                     ((24, 24),) * 2, (minima, minima))
+                if reference is None:
+                    raise ValueError("the synthetic window did not produce a reference signal")
+                strength = fsk_symbol_strength(rows[zero], rows[one], reference.antenna,
+                                               origin_tone=reference.carrier, divisors=reference.divisors,
+                                               power_minima=minima,
                                                lone_power_scale=floor_scale)
-                compare("FSK button strength", native, strength, (payload, index))
-                native_bits.append(int(native > 0))
-                native_strengths.append(native)
+                candidate_strengths.append(strength)
                 candidate_bits.append(int(strength > 0))
                 ordered_strengths[index] = strength
+            compare("FSK window", (native_bits, native_strengths),
+                    (candidate_bits, candidate_strengths), (payload, half))
             native_windows.append((native_bits, native_strengths))
             recovered.append(candidate_bits)
         assembled = deinterleave_downlink_windows(*recovered)

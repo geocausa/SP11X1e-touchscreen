@@ -63,7 +63,7 @@ class WindowsPenOracle:
         # A zero logging level avoids entering Windows-only ETW callbacks.
         self.cpu.mem_write(self.base + 0x7FDE88, struct.pack("<Q", DIAGNOSTICS))
 
-    def call(self, rva: int, *args: int) -> None:
+    def call(self, rva: int, *args: int, instruction_limit: int = 5000) -> None:
         registers = (self.reg.UC_ARM64_REG_X0, self.reg.UC_ARM64_REG_X1,
                      self.reg.UC_ARM64_REG_X2, self.reg.UC_ARM64_REG_X3,
                      self.reg.UC_ARM64_REG_X4, self.reg.UC_ARM64_REG_X5,
@@ -72,7 +72,7 @@ class WindowsPenOracle:
             self.cpu.reg_write(register, value)
         self.cpu.reg_write(self.reg.UC_ARM64_REG_LR, STOP)
         self.cpu.reg_write(self.reg.UC_ARM64_REG_SP, SCRATCH + 0x8000)
-        self.cpu.emu_start(self.base + rva, STOP, timeout=100000, count=5000)
+        self.cpu.emu_start(self.base + rva, STOP, timeout=100000, count=instruction_limit)
         if self.cpu.reg_read(self.reg.UC_ARM64_REG_PC) != STOP:
             raise RuntimeError(f"DLL routine {rva:#x} failed to return")
 
