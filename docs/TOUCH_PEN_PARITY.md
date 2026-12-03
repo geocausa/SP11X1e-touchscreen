@@ -1,10 +1,9 @@
 # Touch and pen stack audit — 2026-11-24
 
-The requested endpoint is Linux finger multitouch plus pen input and the useful
-companion behavior supplied by Windows. **That endpoint has not been reached.**
-The new [production-v1 candidate](../production-v1/README.md) completes a bounded
-finger-touch cleanup and has runtime finger confirmation. Its driver registers
-one touchscreen and contains no pen input device or raw pen receiver.
+The [production-v1 candidate](../production-v1/README.md) provides verified
+finger multitouch on the tested Surface Pro 11 OLED. Native pen processing has
+an [offline prototype and Windows comparison tools](PEN_HASTA_RECEIVER_SPEC.md).
+Its Linux input device, live receiver, and companion features remain open.
 
 ## Capability and evidence map
 
@@ -16,10 +15,10 @@ one touchscreen and contains no pen input device or raw pen receiver.
 | Geometry | Feature 0x06 parsed, 46x68 accepted, physical resolution set | Other panels/geometries unsupported; orientation flags are recorded, not a general orientation transform |
 | Power management | OFF by default, asynchronous cold recovery; final Patch 8 cold-booted real `s2idle` + post-wake touch passed (`test7`, 147 ms post-exit init, +1,052 Heat frames, 0 resets); optional SLEEP/warm path | Repeated `s2idle` cycles and battery-draw measurements |
 | Firmware-decoded fallback pen (`Col07`, report 0x01) | No Linux decoding/input path | Descriptor-verified packet layout and live pen test in fallback mode |
-| Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | No MPP/Hasta receiver, no pen coordinates/events | Raw pen windows, calibration, decoding/state machine, replay oracle and live tests |
+| Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | Offline MPP/Hasta prototype with checked packet, position, pressure, digital signal, tilt and report formatting components | Full raw-window replay, pen state machine and live tests |
 | Pen hover/pressure/tilt/barrel/eraser | No Linux event reporting | Valid receiver output, Linux input mapping, limits/units, lift/reset/PM cleanup |
 | Pen-aware palm rejection | Finger shape/bezel guards exist; no pen-driven rejection | Valid timestamped pen location/proximity and tested suppression policy |
-| Pen ID, battery, Bluetooth adaptation (`Col05`) | No ID/battery decoding or automatic bonding integration | Receiver data, host identity policy, BlueZ/HID integration and actual pen |
+| Pen ID, battery, Bluetooth adaptation (`Col05`) | Offline pen ID assembly and preliminary battery parsing | Validate receiver data and battery on hardware, then evaluate host identity and BlueZ/HID integration |
 | Tactile inking/haptics (`Col0A` and pen BLE) | No implementation | Verified commands, bonded BLE haptics device and application support |
 | Dynamic display/posture feedback | Fixed display-on/slate/FastHostId attach values | Display/tablet-state provider, protocol validation and lifecycle tests |
 | Touch/pen firmware updates (`Col06` / utilities) | No updater; current touch starts without CFU offers | Separate authenticated/versioned update design; not required for normal touch input |
@@ -97,17 +96,24 @@ report establishes packet co-occurrence only. Diagnostic or idle metadata can
 be present without an active pen. Replay with labelled pen actions is required
 to validate the proposed field meanings and the receiver's output.
 
+The installed `TouchPenProcessor0C83.dll` and the 119-byte panel settings identify
+the exact Windows configuration used for the offline checks. Synthetic DFT
+windows using the OLED carrier map match its eight-symbol receiver and button
+dispatch. Further comparisons cover pressure, antenna position, pen ID and
+tilt, and the fields Windows prepares for the operating system. The
+[receiver specification](PEN_HASTA_RECEIVER_SPEC.md) records the fixture inputs
+and the limits of each check.
+
 ## Concrete work needed to finish pen
 
 1. Use a real compatible pen to obtain matched raw CCP streams and decoded
    Windows pen output: hover, contact, varying force, X/Y tilt, barrel/eraser,
    out-of-range, multiple panel positions and reset/resume. Preserve firmware,
    descriptor, calibration identity and timestamps. Keep captures private.
-2. Confirm record versions, frequency/window geometry, calibration and selection
-   rules. Recover/test the receiver's position/tilt/pressure path and digital
-   framing, error correction, CRC and ID/button/battery assembly against the
-   paired recordings. Function names and summary tables are insufficient to
-   supply these missing algorithms and calibration values.
+2. Recover how each live window supplies the prepared measurements, thresholds,
+   reference settings and receiver mode used by the tested algorithms. Replay
+   the paired recordings and compare position, tilt, pressure and digital
+   messages against Windows before feeding them to Linux input.
 3. Independently implement a bounded, kernel-appropriate receiver and explicit
    pen lifecycle. Test malformed frames, lost/reordered windows, duplicate
    timestamps, pen lift and reset/PM. Then add Linux `ABS_X/Y`, pressure, tilt,
