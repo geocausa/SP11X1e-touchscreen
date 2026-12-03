@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from tools.inspect_pen_ccp import HEAT_REPORT_IDS, inspect_report, parse_vendor, replay_windows
+from tools.read_pen_tuning import carrier_pairs
 
 
 def record(kind, data=b"", flags=0):
@@ -32,6 +33,18 @@ def spb_body(vendor):
 
 
 class PenCcpTests(unittest.TestCase):
+    def test_tuning_keeps_role_row_order_and_missing_carrier(self):
+        tuning = bytearray(298)
+        tuning[8:10] = bytes((15, 2))
+        tuning[20:22] = bytes((0, 255))
+        self.assertEqual(carrier_pairs(tuning, 4)[:2], ((15, 2), (0, None)))
+        self.assertEqual(carrier_pairs(tuning, 3), ())
+        tuning[20] = 16
+        with self.assertRaisesRegex(ValueError, "outside the DFT bank"):
+            carrier_pairs(tuning, 4)
+        with self.assertRaisesRegex(ValueError, "truncated carrier table"):
+            carrier_pairs(tuning[:32], 4)
+
     def test_general_and_detection_offsets_are_payload_relative(self):
         general = struct.pack("<IIHBB", 1234, 5678, 6, 9, 10) + bytes(52)
         detection = bytes(12) + bytes((2, 3, 6, 0))

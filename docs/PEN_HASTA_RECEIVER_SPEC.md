@@ -294,7 +294,18 @@ The comparison runs the original power-cache and FSK routines against 36,864
 synthetic complex samples and 2,048 selected-carrier cases. It also starts with
 synthetic DFT rows and verifies all 64 button payloads through window assembly,
 confidence checking and dispatch. The synthetic fixtures supply their own
-tuning parameters and antenna choices.
+antenna choices and per-frame thresholds. The button fixture uses the actual
+carrier-row map and gain from this OLED project.
+
+The DLL’s version-4 project block for `0x0C83` contains the pen tuning data
+at project offset `0x20f0`. The local extractor reads that block and reports
+the carrier row pairs and named tuning fields without storing the DLL or the
+table in the repository. The oracle checks the role counts, table selections,
+and five tuning values against the original Windows initialization routines.
+
+```sh
+python3 tools/read_pen_tuning.py /private/TouchPenProcessor0C83.dll
+```
 
 An alternate carrier routine scores either a coherent neighbourhood or just
 the selected antenna. In the coherent case it selects a reference row, rejects

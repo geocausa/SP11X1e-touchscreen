@@ -21,6 +21,7 @@ from tools.pen_hasta_prototype import (
     deinterleave_downlink_windows, encode_hamming16_11_odd, fsk_symbol_strength,
     normalised_carrier_strength, select_fsk_reference,
 )
+from tools.read_pen_tuning import ROLE_TABLES, TUNING_FIELDS, carrier_pairs, read_pen_tuning
 
 DESCRIPTOR = TEMP + 0x100
 CARRIERS = TEMP + 0x200
@@ -30,6 +31,7 @@ SYMBOL = TEMP + 0x700
 ANTENNA_MASK = TEMP + 0x800
 TONE_POWERS = TEMP + 0x900
 TONE_AMPLITUDES = TEMP + 0xA00
+PEN_WINDOW = TEMP + 0xB00
 
 
 class WindowsFskOracle(WindowsPenOracle):
@@ -44,6 +46,32 @@ class WindowsFskOracle(WindowsPenOracle):
     def stop_after_power_cache(self, cpu, _address, _size, _data):
         # Symbol selection after this boundary needs the pen state and tuning table.
         cpu.reg_write(self.reg.UC_ARM64_REG_PC, STOP)
+
+    def project_tuning(self, tuning: bytes) -> None:
+        self.cpu.mem_write(STATE, bytes(1500))
+        self.cpu.mem_write(CONFIG, tuning)
+        self.call(0x262C0, STATE, FRAME, CONFIG, 0, 0)
+        for name, native in (("fsk_power_gain", 1454), ("normalised_score_scale", 1458),
+                             ("single_carrier_floor_scale", 1459), ("correlation_power_gain", 1460),
+                             ("normalised_reference_divisor_scale", 1461)):
+            compare(name, self.cpu.mem_read(STATE + native, 1)[0], tuning[TUNING_FIELDS[name]], ())
+
+        self.cpu.mem_write(PEN_WINDOW, bytes(0x1308))
+        for role in range(6):
+            self.cpu.mem_write(PEN_WINDOW + 24, bytes((role,)))
+            self.call(0x26830, STATE, PEN_WINDOW, FRAME, DESCRIPTOR)
+            rows = carrier_pairs(tuning, role)
+            compare("carrier count", self.cpu.mem_read(DESCRIPTOR + 64, 1)[0], len(rows), (role,))
+            self.cpu.mem_write(SYMBOL, bytes(8))
+            self.call(0x25FC0, STATE, DESCRIPTOR, SYMBOL)
+            pointer, = struct.unpack("<Q", self.cpu.mem_read(SYMBOL, 8))
+            expected = CONFIG + ROLE_TABLES[role][0] if rows else 0
+            compare("project carrier table pointer", pointer, expected, (role,))
+            for index, pair in enumerate(rows):
+                native = bytes(self.cpu.mem_read(pointer + 12 * index + 4, 2))
+                compare("project carrier pair", native,
+                        bytes(row if row is not None else 255 for row in pair), (role, index))
+        print("OLED project tuning: verified the six role counts, selected tables and five gain fields")
 
     def cache_powers(self, banks: tuple[list[FskTone], list[FskTone]]) -> None:
         self.cpu.mem_write(STATE, bytes(1500))
@@ -181,9 +209,15 @@ def check_fsk(oracle: WindowsFskOracle) -> None:
     print(f"FSK strength: {symbols:,} selected-carrier cases matched")
 
 
-def check_fsk_button(oracle: WindowsFskOracle, dispatcher: WindowsSignalOracle) -> None:
+def check_fsk_button(oracle: WindowsFskOracle, dispatcher: WindowsSignalOracle, tuning: bytes) -> None:
     first_half = (15, 14, 13, 12, 7, 6, 5, 4)
     second_half = (11, 10, 9, 8, 3, 2, 1, 0)
+    pairs = tuple((zero, one) for zero, one in carrier_pairs(tuning, 4)
+                  if zero is not None and one is not None)
+    if len(pairs) != 8:
+        raise ValueError("the reviewed project must provide both carriers in the digital window")
+    gain = tuning[TUNING_FIELDS["fsk_power_gain"]]
+    floor_scale = tuning[TUNING_FIELDS["single_carrier_floor_scale"]]
     rng = random.Random(0x0C83)
     for payload in range(64):
         word = encode_hamming16_11_odd(0x06, bits(payload, 6))
@@ -191,18 +225,20 @@ def check_fsk_button(oracle: WindowsFskOracle, dispatcher: WindowsSignalOracle) 
         recovered = []
         ordered_strengths = [0] * 16
         for half in (first_half, second_half):
-            rows = []
-            for index in half:
+            rows = [FskTone(20, (0,) * 9, (0,) * 9)] * 16
+            for pair, index in zip(pairs, half):
                 lower, higher = rng.randrange(7, 16), rng.randrange(24, 127)
                 amplitudes = (lower, higher) if word[index] else (higher, lower)
-                rows.extend(FskTone(20, (amplitude,) * 9, (0,) * 9) for amplitude in amplitudes)
+                for row, amplitude in zip(pair, amplitudes):
+                    rows[row] = FskTone(20, (amplitude,) * 9, (0,) * 9)
             oracle.cache_powers((rows, rows))
             native_bits, native_strengths, candidate_bits = [], [], []
-            for pair, index in enumerate(half):
-                offset = 2 * pair
-                native = oracle.strength((offset, offset + 1), 0, 24, 0, (2, 2), (1, 1), 1, 2, 0)
-                strength = fsk_symbol_strength(rows[offset], rows[offset + 1], 24, origin_tone=0,
-                                               divisors=(2, 2), power_minima=(2, 2), lone_power_scale=2)
+            for pair, index in zip(pairs, half):
+                zero, one = pair
+                native = oracle.strength(pair, 0, 24, 0, (2, 2), (1, 1), gain, floor_scale, 0)
+                strength = fsk_symbol_strength(rows[zero], rows[one], 24, origin_tone=0,
+                                               divisors=(2, 2), power_minima=(2 * gain, 2 * gain),
+                                               lone_power_scale=floor_scale)
                 compare("FSK button strength", native, strength, (payload, index))
                 native_bits.append(int(native > 0))
                 native_strengths.append(native)
@@ -216,7 +252,7 @@ def check_fsk_button(oracle: WindowsFskOracle, dispatcher: WindowsSignalOracle) 
         compare("synthetic FSK button word", bytes(assembled), bytes(word), (payload,))
         compare("FSK button dispatch", dispatcher.downlink_pair(native_windows, 100, 100),
                 (bytes(assembled), weak, upper_weak, validity), (payload,))
-    print("FSK to button dispatch: all 64 synthetic payloads matched")
+    print("FSK to button dispatch: all 64 synthetic payloads matched using the OLED carrier map")
 
 
 def check_correlation(oracle: WindowsFskOracle) -> None:
@@ -281,8 +317,10 @@ def main() -> int:
     args = parser.parse_args()
     try:
         oracle = WindowsFskOracle(args.dll)
+        tuning = read_pen_tuning(args.dll)
+        oracle.project_tuning(tuning)
         check_fsk(oracle)
-        check_fsk_button(oracle, WindowsSignalOracle(args.dll))
+        check_fsk_button(oracle, WindowsSignalOracle(args.dll), tuning)
         check_correlation(oracle)
         check_reference(oracle)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
