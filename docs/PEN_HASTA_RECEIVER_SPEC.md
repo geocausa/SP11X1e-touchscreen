@@ -105,11 +105,13 @@ router and wire extraction against the same hash-checked OEM DLL used by the
 pressure tests. It matched 518 synthetic routing calls and 187 synthetic DFT
 packets, including zero and 16 bins per bank, routed bank contents, and
 unrecognized window types. This test establishes the bytes the Windows handler
-copies and the slots it selects. Another 256 synthetic JNR packets matched
-from the original wire handlers through the pressure input builder. Replay
-preserves the JNR record location and the full mask width. Record timing still
-needs confirmation against a live pen recording before a replay can assign
-masks across different reports.
+copies and the slots it selects. Another 256 synthetic JNR and DFT packet
+pairs matched from the original wire handlers through both per-bank coarse
+pressure calculations. The comparison supplies the frame-readiness state and
+stops before the two pressure estimates are combined. Replay preserves each
+JNR record location and the full mask width. Record timing still needs
+confirmation against a live pen recording before a replay can assign masks
+across different reports.
 
 ---
 

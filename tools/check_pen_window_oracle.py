@@ -14,7 +14,7 @@ if __package__ in (None, ""):
 
 from tools.check_pen_pressure_oracle import SCRATCH, STOP, WindowsPenOracle, compare
 from tools.inspect_pen_ccp import DFT_BIN, MAX_DFT_BINS, dft_fields, parse_vendor
-from tools.pen_hasta_prototype import SlotAllocator
+from tools.pen_hasta_prototype import SlotAllocator, calculate_coarse_pressure_index
 
 ROUTE = 0x67080
 READ_DFT = 0x6A460
@@ -28,6 +28,8 @@ FRAME_INPUT = SCRATCH + 0xDABA
 PRESSURE_INPUT = SCRATCH + 0x6000
 PANEL = SCRATCH + 0x4000
 PEN_STATE = SCRATCH + 0x5000
+PRESSURE_STATE = SCRATCH + 0x4A00
+PRESSURE_RESULT = SCRATCH + 0x7000
 
 
 def make_payload(random_source: random.Random, window_type: int, window: int, bins: int) -> bytes:
@@ -70,14 +72,16 @@ def verify_slot(oracle: WindowsPenOracle, payload: bytes, expected_slot: int) ->
 
 
 def check_pressure_masks(oracle: WindowsPenOracle, rng: random.Random) -> None:
-    """Check JNR extraction and the copy into the pressure receiver input."""
+    """Check JNR extraction and the coarse pressure branches on raw DFT packets."""
     from unicorn import UC_HOOK_CODE
+
+    indices = ()
 
     def memset(cpu, _address, _size, _data):
         address = cpu.reg_read(oracle.reg.UC_ARM64_REG_X0)
         value = cpu.reg_read(oracle.reg.UC_ARM64_REG_X1) & 0xFF
         count = cpu.reg_read(oracle.reg.UC_ARM64_REG_X2)
-        if count != 576:
+        if count not in (280, 576):
             raise ValueError(f"unexpected JNR mask memset length {count}")
         cpu.mem_write(address, bytes((value,)) * count)
         cpu.reg_write(oracle.reg.UC_ARM64_REG_PC, cpu.reg_read(oracle.reg.UC_ARM64_REG_LR))
@@ -85,13 +89,20 @@ def check_pressure_masks(oracle: WindowsPenOracle, rng: random.Random) -> None:
     def after_pressure_copy(cpu, _address, _size, _data):
         cpu.reg_write(oracle.reg.UC_ARM64_REG_PC, STOP)
 
-    hooks = ((0x7EB158, memset), (0x36AB0, after_pressure_copy))
+    def before_pressure_merge(cpu, _address, _size, _data):
+        nonlocal indices
+        stack = cpu.reg_read(oracle.reg.UC_ARM64_REG_SP)
+        indices = struct.unpack("<H2xH", cpu.mem_read(stack + 8, 6))
+        cpu.reg_write(oracle.reg.UC_ARM64_REG_PC, STOP)
+
+    hooks = ((0x7EB158, memset), (0x36AB0, after_pressure_copy), (0x35B28, before_pressure_merge))
     for rva, callback in hooks:
         address = oracle.base + rva
         oracle.cpu.hook_add(UC_HOOK_CODE, callback, begin=address, end=address)
 
     cpu = oracle.cpu
     cpu.mem_write(PANEL, struct.pack("<HH76x", 46, 68))
+    cpu.mem_write(PANEL + 0x100, struct.pack("<4xBB", 0, 5))
     cpu.mem_write(PEN_STATE + 8, struct.pack("<Q", PANEL))
     cpu.mem_write(REPLAY_STATE + 35, struct.pack("<Q", SCRATCH))
     cpu.mem_write(REPLAY_STATE + 59, struct.pack("<Q", PANEL))
@@ -109,8 +120,36 @@ def check_pressure_masks(oracle: WindowsPenOracle, rng: random.Random) -> None:
             oracle.call(0x36A58, PEN_STATE, PANEL, PANEL, PRESSURE_INPUT, FRAME_INPUT)
             pressure_masks = struct.unpack("<II", cpu.mem_read(PRESSURE_INPUT + 52, 8))
             compare("pressure receiver masks", pressure_masks, expected, (kind, count))
+
+            powers = [rng.randrange(2**32) for _ in range(12)]
+            dft_payload = struct.pack("<IBBHBB2x", 1, 6, 0, 0, 0, 11)
+            dft_payload += b"".join(struct.pack("<4xI40x", power) for power in powers)
+            cpu.mem_write(WIRE, struct.pack("<BBH", 0x5C, 0, len(dft_payload)) + dft_payload)
+            for slot in range(7):
+                cpu.mem_write(REPLAY_STATE + SLOT_BASE + slot * SLOT_STRIDE, bytes(4))
+            oracle.call(READ_DFT, REPLAY_STATE, WIRE)
+            # Supply the frame-readiness state normally collected over several reports.
+            cpu.mem_write(REPLAY_STATE + 0x512, struct.pack("<I", 0xFFFFFFFF))
+            cpu.mem_write(REPLAY_STATE + SLOT_BASE + 5 * SLOT_STRIDE, struct.pack("<I", 0x928))
+            oracle.call(0x67730, REPLAY_STATE)
+            compare("pressure window ready", oracle.cpu.reg_read(oracle.reg.UC_ARM64_REG_W0), 1, (count,))
+            cpu.mem_write(PRESSURE_INPUT + 656, struct.pack("<Q", FRAME_INPUT + 0x54C))
+            cpu.mem_write(PRESSURE_INPUT + 772, b"\x01")
+            cpu.mem_write(PRESSURE_STATE, bytes(96))
+            previous = rng.randrange(257), rng.randrange(257)
+            cpu.mem_write(PRESSURE_STATE + 52, struct.pack("<HH", *previous))
+            cpu.mem_write(PRESSURE_STATE + 64, struct.pack("<Q", PANEL + 0x100))
+            indices = ()
+            oracle.call(0x359C0, PRESSURE_STATE, PRESSURE_RESULT, PRESSURE_INPUT)
+            raw_dft = dft_fields(dft_payload)
+            expected_indices = tuple(
+                calculate_coarse_pressure_index(raw_dft[f"bank{bank}_power"], mask,
+                                                previous_index=previous[bank]) if mask & 0x7F else 0
+                for bank, mask in enumerate(expected)
+            )
+            compare("per-bank coarse pressure from wire", indices, expected_indices, (kind, count))
             count += 1
-    print(f"Pressure frequency masks: {count} JNR packets matched through the receiver input")
+    print(f"Pressure masks and coarse indices: {count} synthetic JNR and DFT pairs matched")
 
 
 def main() -> int:
