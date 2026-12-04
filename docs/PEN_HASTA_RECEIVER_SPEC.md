@@ -225,11 +225,21 @@ The independent replay matched both the corrected and measured arrays on
 128 additional synthetic wire frames, across both edges and all four gain
 table modes. The measured array is zero outside the usable range.
 
+The Windows edge mode selector squares the real and imaginary center samples
+of frequency row zero in each bank and uses the larger of those two powers.
+The installed OLED project provides the upper and lower thresholds. A power
+above the upper threshold selects mode 0, a power above the lower threshold
+selects mode 1, and lower powers select mode 2. Windows divides both thresholds
+by four with integer truncation outside prepared slots 1 and 2. The oracle
+matches 72 threshold cases and follows the 128 clipped wire frames from the
+original parser through mode selection and corrected powers.
+
 To enable edge correction in capture replay, extract tuning JSON with
 `tools/read_pen_tuning.py` and supply the known Windows edge mode for the
-capture. Edge mode is a Windows setting and must be supplied explicitly.
-It is independent of the JNR digital receiver mode and the interior centroid
-mode. Corrected rows contain `powers` and `measured_powers`.
+capture. The capture tool still takes an explicit edge mode because it also
+accepts windows outside the tested selector path. Edge mode is independent
+of the JNR digital receiver mode and the interior centroid mode. Corrected
+rows contain `powers` and `measured_powers`.
 
 ```sh
 python3 tools/inspect_pen_ccp.py --format spb-windows /private/capture.csv \

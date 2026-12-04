@@ -114,6 +114,13 @@ class PenHastaPrototypeTests(unittest.TestCase):
         self.assertEqual(hp.select_position_mode(1, False, True, False, banks), (1, 5, 5))
         self.assertEqual(hp.select_position_mode(5, True, False, False, banks), (0, 4, 4))
 
+    def test_position_edge_modes_use_stronger_bank_and_strict_thresholds(self) -> None:
+        self.assertEqual(hp.select_position_edge_mode((0, 41), 1, 40, 20), 0)
+        self.assertEqual(hp.select_position_edge_mode((40, 0), 2, 40, 20), 1)
+        self.assertEqual(hp.select_position_edge_mode((20, 20), 1, 40, 20), 2)
+        self.assertEqual(hp.select_position_edge_mode((0, 11), 0, 42, 23), 0)
+        self.assertEqual(hp.select_position_edge_mode((5, 0), 0, 42, 23), 2)
+
     def test_polar_tilt_azimuth_and_cartesian_hid_projection(self) -> None:
         # 30-degree tilt along +X for default model (L = 1/0.13919821 = 7.184 mm)
         # sin(30 deg) = 0.5 -> dist = 3.592 mm -> dx_ant = 3.592 / pitch_x

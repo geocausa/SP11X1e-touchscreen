@@ -242,6 +242,19 @@ def position_row_powers(
     return powers, measured
 
 
+def select_position_edge_mode(
+    bank_powers: tuple[int, int], active_slot: int, upper_threshold: int, lower_threshold: int,
+) -> int:
+    """Choose the edge gain mode from the stronger row-zero center sample."""
+    if active_slot not in (1, 2):
+        upper_threshold >>= 2
+        lower_threshold >>= 2
+    power = max(bank_powers)
+    if power > upper_threshold:
+        return 0
+    return 1 if power > lower_threshold else 2
+
+
 def standard_tip_position(
     powers: Sequence[int], first_antenna: int, peak_antenna: int,
     exponent: float, units_per_antenna: float,

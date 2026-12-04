@@ -24,6 +24,7 @@ TUNING_LENGTH = 298
 POSITION_RECEIVER_CONFIG = 0x2224
 POSITION_MODEL_STRIDE = 300
 POSITION_EDGE_GAINS = 0x5D0
+POSITION_EDGE_THRESHOLDS = 0x5A0
 ROLE_TABLES = {0: (0xEC, 1), 1: (0xB4, 2), 2: (0xD0, 2), 4: (0x04, 8), 5: (0x68, 6)}
 TUNING_FIELDS = {
     "fsk_power_gain": 248,
@@ -72,6 +73,11 @@ def read_position_edge_gains(dll: Path) -> tuple[tuple[tuple[float, float], tupl
     fields = _read_project_fields(dll, POSITION_EDGE_GAINS, 64)
     return tuple(((low0, high0), (low1, high1))
                  for low0, high0, low1, high1 in struct.iter_unpack("<4f", fields))
+
+
+def read_position_edge_thresholds(dll: Path) -> tuple[int, int]:
+    """Read the OLED upper and lower edge gain thresholds."""
+    return struct.unpack("<I4xI", _read_project_fields(dll, POSITION_EDGE_THRESHOLDS, 12))
 
 
 @dataclass(frozen=True)
@@ -128,6 +134,7 @@ def main() -> int:
         receiver = read_position_receiver_config(args.dll)
         exponents = [standard_position_exponents(receiver, model) for model in range(4)]
         geometry = position_panel_geometry(read_position_panel_config(args.dll))
+        upper_edge_threshold, lower_edge_threshold = read_position_edge_thresholds(args.dll)
         result = {"project_id": PROJECT, "carrier_pairs_by_role": {
             role: carrier_pairs(tuning, role) for role in ROLE_TABLES
         }, "settings": {name: tuning[offset] for name, offset in TUNING_FIELDS.items()},
@@ -135,6 +142,7 @@ def main() -> int:
             "standard_position_exponents_by_model": {
                 model: dict(enumerate(modes)) for model, modes in enumerate(exponents)},
             "position_edge_gains_by_mode": dict(enumerate(read_position_edge_gains(args.dll))),
+            "position_edge_thresholds": {"upper": upper_edge_threshold, "lower": lower_edge_threshold},
             "position_panel_geometry": {**asdict(geometry), "scales": geometry.scales()}}
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")

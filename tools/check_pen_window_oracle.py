@@ -23,13 +23,13 @@ from tools.inspect_pen_ccp import (
 )
 from tools.pen_hasta_prototype import (
     PositionEvidence, SlotAllocator, combine_hybrid_pressure_10bit, estimate_pressure_bank, pen_model_class,
-    select_position_mode,
-    scale_pressure_internal, select_pressure_refinement, standard_tip_position,
+    scale_pressure_internal, select_position_edge_mode, select_position_mode, select_pressure_refinement,
+    standard_tip_position,
 )
 from tools.read_pen_tuning import (
     TUNING_FIELDS, carrier_pairs, position_panel_geometry, read_pen_tuning,
-    read_position_edge_gains, read_position_panel_config, read_position_receiver_config,
-    standard_position_exponents,
+    read_position_edge_gains, read_position_edge_thresholds, read_position_panel_config,
+    read_position_receiver_config, standard_position_exponents,
 )
 
 ROUTE = 0x67080
@@ -262,6 +262,7 @@ def check_position_rows(
     oracle: WindowsPenOracle, signal: WindowsSignalOracle, rng: random.Random,
     receiver_config: bytes,
     edge_gains: tuple[tuple[tuple[float, float], tuple[float, float]], ...],
+    edge_thresholds: tuple[int, int],
     panel_config: bytes,
 ) -> None:
     """Trace wire rows through native power preparation and interior position math."""
@@ -269,6 +270,19 @@ def check_position_rows(
     gain_table = struct.pack("<320x16f", *(gain for mode in edge_gains for pair in mode for gain in pair))
     cpu.mem_write(SCRATCH + 0x2400, gain_table)
     oracle.call(0x21578, SCRATCH + 0x2600, SCRATCH + 0x2400)
+    mode_config = SCRATCH + 0x2700
+    cpu.mem_write(mode_config, struct.pack("<44xI4xI", *edge_thresholds))
+    cpu.mem_write(oracle.base + 0x909260, struct.pack("<Q", mode_config))
+    for slot in (0, 1, 2, 3, 5, 7):
+        shift = 0 if slot in (1, 2) else 2
+        cpu.mem_write(FRAME_INPUT + 24, bytes((slot,)))
+        for threshold in edge_thresholds:
+            for power in range((threshold >> shift) - 1, (threshold >> shift) + 2):
+                for powers in ((power, 0), (0, power)):
+                    cpu.mem_write(PEN_STATE + 24, struct.pack("<I4xI", *powers))
+                    oracle.call(0x36200, PEN_STATE, PRESSURE_REPORT, FRAME_INPUT)
+                    compare("position edge threshold", cpu.mem_read(PRESSURE_REPORT + 184, 1)[0],
+                            select_position_edge_mode(powers, slot, *edge_thresholds), (powers, slot))
     geometry = position_panel_geometry(panel_config)
     scales = geometry.scales()
     native_scales = signal.init_panel_position_scales(panel_config)
@@ -276,6 +290,7 @@ def check_position_rows(
     print("Position scale initialization: both installed OLED scales matched exactly")
     antenna_end0, antenna_end1 = (count - 1 for count in geometry.antenna_counts)
     cpu.mem_write(PEN_STATE + 5556, struct.pack("<2H", *geometry.antenna_counts))
+    selected_modes: set[int] = set()
     for case in range(256):
         clipped = case >= 128
         edge_mode = (case // 2) % len(edge_gains)
@@ -297,6 +312,11 @@ def check_position_rows(
                 real = [rng.randrange(-500, 501) for _ in range(9)]
                 imaginary = [rng.randrange(-500, 501) for _ in range(9)]
                 real[peak] = 1000 + rng.randrange(2000)
+                if clipped and row == 0:
+                    weaker = (case // 2) % 2
+                    power = (0, sum(edge_thresholds) // 2, 2 * edge_thresholds[0])[case % 3]
+                    real[4] = math.isqrt(power // 5 if bank == weaker else power)
+                    imaginary[4] = 0
                 rows.append(DFT_BIN.pack(0, 0, *real, *imaginary, first, first + 8, first + peak, 0))
         payload = struct.pack("<IBBHBB2x", 1, 16, case, 0, 0, window_type) + b"".join(rows)
         records = (
@@ -313,8 +333,10 @@ def check_position_rows(
         compare("position frame ready", cpu.reg_read(oracle.reg.UC_ARM64_REG_W0), 1, (case,))
         compare("position row selectors", tuple(cpu.mem_read(FRAME_INPUT + 0x12D8, 4)), tuple(selection), (case,))
         compare("position antenna limits", tuple(cpu.mem_read(FRAME_INPUT + 7, 4)), ranges, (case,))
+        parsed_records = [asdict(record) for record in parse_vendor(block)]
+        parsed_window = dft_fields(payload, include_bins=True)
         expected = position_inputs_from_records(
-            [asdict(record) for record in parse_vendor(block)], dft_fields(payload, include_bins=True),
+            parsed_records, parsed_window,
             edge_gains[edge_mode] if clipped else None,
         )
         if expected is None:
@@ -328,6 +350,26 @@ def check_position_rows(
                     tuple(power for row in expected for power in row.get(key, row["powers"])),
                     (case, offset))
         if clipped:
+            bank0 = parsed_window["bank0_bins"][0]
+            bank1 = parsed_window["bank1_bins"][0]
+            powers = tuple(row["real"][4] ** 2 + row["imaginary"][4] ** 2 for row in (bank0, bank1))
+            active_slot = window_type - 6
+            compare("edge selection source slot", cpu.mem_read(FRAME_INPUT + 24, 1)[0], active_slot, (case,))
+            oracle.call(0x205D8, PEN_STATE + 4968, PEN_STATE + 24, FRAME_INPUT)
+            compare("edge mode center powers", struct.unpack("<I4xI", cpu.mem_read(PEN_STATE + 24, 12)),
+                    powers, (case,))
+            oracle.call(0x36200, PEN_STATE, PRESSURE_REPORT, FRAME_INPUT)
+            automatic = select_position_edge_mode(powers, active_slot, *edge_thresholds)
+            compare("selected edge gain mode", cpu.mem_read(PRESSURE_REPORT + 184, 1)[0], automatic, (case,))
+            compare("active edge gain mode", cpu.mem_read(oracle.base + 0x9090D0, 1)[0], automatic, (case,))
+            selected_modes.add(automatic)
+            oracle.call(0x35F28, PEN_STATE, PRESSURE_REPORT, FRAME_INPUT, instruction_limit=50000)
+            corrected = position_inputs_from_records(parsed_records, parsed_window, edge_gains[automatic])
+            if corrected is None:
+                raise ValueError(f"synthetic position frame {case} is missing corrected powers")
+            compare("corrected powers after edge mode selection",
+                    struct.unpack("<36I", cpu.mem_read(PEN_STATE + 5264, 144)),
+                    tuple(power for row in corrected for power in row["powers"]), (case,))
             continue
         primary = expected[:2]
         model_id = (0, 8, 0x10, 0x13)[case // 4 % 4]
@@ -363,6 +405,8 @@ def check_position_rows(
                     signal.scale_panel_position(native_centroids[axis], axis, native_scales[axis]),
                     units, (case, axis, mode))
     print("Position preparation: both banks and both groups matched on 128 interior and 128 edge wire frames")
+    compare("covered automatic edge modes", selected_modes, {0, 1, 2}, ())
+    print("Position edge selection: 72 threshold cases and 128 wire frames matched in all three modes")
     print("Interior tip position: both centroids and single-panel unit conversion matched on 128 wire frames")
 
 
@@ -563,6 +607,7 @@ def main() -> int:
         check_pressure_masks(oracle, rng, pressure_signals, tuning)
         check_position_rows(oracle, WindowsSignalOracle(args.dll), rng,
                             read_position_receiver_config(args.dll), read_position_edge_gains(args.dll),
+                            read_position_edge_thresholds(args.dll),
                             read_position_panel_config(args.dll))
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
