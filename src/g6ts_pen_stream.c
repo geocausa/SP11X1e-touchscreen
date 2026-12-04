@@ -32,7 +32,7 @@ static void g6ts_pen_stream_button(struct g6ts_pen_stream *stream,
 	struct g6ts_pen_button_half next;
 	int ret;
 
-	if (!profile || !receiver->mode_known)
+	if (!profile || !receiver->mode_known || frame->chip != G6TS_PEN_BUTTON_ROLE)
 		return;
 
 	ret = g6ts_pen_decode_button_half(frame, &profile->fsk, receiver->mode, &next);

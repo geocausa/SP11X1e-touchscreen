@@ -5,6 +5,7 @@
 #include <linux/types.h>
 
 #define G6TS_PEN_BUTTON_SYMBOLS	8
+#define G6TS_PEN_BUTTON_ROLE		4
 
 struct g6ts_pen_ccp_frame;
 

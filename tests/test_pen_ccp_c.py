@@ -143,6 +143,7 @@ class Frame(ct.Structure):
         ("evidence", ct.c_uint8 * 2),
         ("chip", ct.c_uint8),
         ("ring_code", ct.c_uint8),
+        ("qualifier", ct.c_uint8),
         ("limits_present", ct.c_bool),
         ("low", ct.c_uint8 * 2),
         ("high", ct.c_uint8 * 2),
@@ -401,7 +402,8 @@ def position_records(rng, kind, window_type, bins, window, chip):
             record(0x5D, limits), record(0x5F, metadata), record(0x62, detection)]
 
 
-def pressure_records(powers, masks, kind, window, bins, digital_mode=3, window_type=11, cycle=0):
+def pressure_records(powers, masks, kind, window, bins, digital_mode=3, window_type=11, cycle=0,
+                     chip=2, qualifier=0):
     jnr_size, layout, mask_offset, mode_offset = (96, "<2H", 50, 92) if kind == 0x58 else (100, "<2I", 52, 98)
     jnr = bytearray(jnr_size)
     struct.pack_into(layout, jnr, mask_offset, *masks)
@@ -411,15 +413,16 @@ def pressure_records(powers, masks, kind, window, bins, digital_mode=3, window_t
                       for bank in powers)
     dft = struct.pack("<IBBHBB2x", window, bins, window, 0, 0, window_type) + bitmap
     metadata = struct.pack("<IBB10x", cycle, window, window_type)
-    detection = struct.pack("<12xBBBx", 2, window, window_type)
+    detection = struct.pack("<9xB2xBBBx", qualifier, chip, window, window_type)
     return [record(kind, jnr), record(0x59, bytes(64)), record(0x5A, selection), record(0x5C, dft),
             record(0x5E, bytes(28)), record(0x5F, metadata), record(0x62, detection), record(0x81, bytes(16))]
 
 
 def fsk_pressure_records(banks, powers, amplitudes, thresholds, kind, window, masks=(0xFFFF, 0xFFFF),
-                         digital_mode=3, window_type=11, cycle=0):
+                         digital_mode=3, window_type=11, cycle=0, chip=2, qualifier=0):
     samples = [[tone.power_at(4) for tone in bank] for bank in banks]
-    records = pressure_records([bank[:6] for bank in samples], masks, kind, window, 16, digital_mode, window_type, cycle)
+    records = pressure_records([bank[:6] for bank in samples], masks, kind, window, 16, digital_mode,
+                               window_type, cycle, chip, qualifier)
     frame_rows = b"".join(
         DFT_BIN.pack(0, power, *tone.real, *tone.imaginary, tone.first_antenna,
                      tone.first_antenna + 8, tone.first_antenna + 4, 0)
@@ -1457,13 +1460,13 @@ class KernelPenCcpTests(unittest.TestCase):
         word = encode_hamming16_11_odd(6, (0, 1, 0, 0, 0, 0))
         orders = ((15, 14, 13, 12, 7, 6, 5, 4), (11, 10, 9, 8, 3, 2, 1, 0))
 
-        def window(scan, cycle, half, *, marker=False, thresholds=True):
+        def window(scan, cycle, half, *, marker=False, thresholds=True, chip=4):
             bank = [FskTone(15, (amp,) * 9, (0,) * 9) for index in orders[half]
                     for amp in ((100, 180) if word[index] else (180, 100))]
             powers = [tone.power_at(4) for tone in bank * 2]
             packets = fsk_pressure_records(
                 (bank, bank), powers, [30] * 32, [1] * 8, 0x80, scan, cycle=cycle,
-                digital_mode=3 if marker else 0, window_type=6 if marker else 10,
+                digital_mode=3 if marker else 0, window_type=6 if marker else 10, chip=0 if marker else chip,
             )
             general = record(0x57, struct.pack("<I60x", scan + 0x12340000))
             if marker:
@@ -1476,6 +1479,8 @@ class KernelPenCcpTests(unittest.TestCase):
             return self.stream_ingest(stream, window(scan, cycle, half, **kwargs), ct.byref(profile))
 
         self.assertEqual(ingest(1, 7, 0, marker=True), 0)
+        self.assertEqual(ingest(2, 7, 0, chip=2), 1)
+        self.assertFalse(stream.button.expect_second)
         self.assertEqual(ingest(2, 7, 0), 1)
         self.assertEqual((stream.button_pairs, stream.button.expect_second), (0, True))
         self.assertEqual(ingest(3, 8, 0), 1)

@@ -95,7 +95,8 @@ class WindowsButtonWireOracle(WindowsPenOracle):
     def after_dispatch(self, cpu, _address, _size, _data):
         cpu.reg_write(self.reg.UC_ARM64_REG_PC, STOP)
 
-    def receive(self, block: bytes, role: int, slot: int, frame_counter: int, cycle: int) -> tuple[list[int], list[int]]:
+    def receive(self, block: bytes, role: int, slot: int, frame_counter: int, cycle: int,
+                qualifier: int = 0) -> tuple[list[int], list[int]]:
         cpu = self.cpu
         read_ccp_block(self, block)
         saved_slot = struct.unpack("<I", cpu.mem_read(REPLAY_STATE + SLOT_BASE + slot * SLOT_STRIDE, 4))[0]
@@ -118,6 +119,18 @@ class WindowsButtonWireOracle(WindowsPenOracle):
         cpu.reg_write(reg.UC_ARM64_REG_X2, self.receiver)
         cpu.emu_start(self.base + 0xADBC, self.base + 0xADF0, count=20)
         compare("manager cycle handoff", cpu.reg_read(reg.UC_ARM64_REG_PC), self.base + 0xADF0, (role, slot))
+        # Run the native receiver's per-chip metadata forwarding up to
+        # its first role-specific branch.
+        receiver_state = FRAME_AREA + 0x9000
+        cpu.reg_write(reg.UC_ARM64_REG_X19, self.receiver)
+        cpu.reg_write(reg.UC_ARM64_REG_X20, receiver_state)
+        cpu.reg_write(reg.UC_ARM64_REG_X21, FRAME_INPUT)
+        cpu.emu_start(self.base + 0x36F68, self.base + 0x3702C, count=100)
+        compare("native receiver metadata path", cpu.reg_read(reg.UC_ARM64_REG_PC),
+                self.base + 0x3702C, (role, slot))
+        compare("manager-facing detector role and qualifier",
+                (cpu.mem_read(self.receiver + 176, 1)[0], cpu.mem_read(self.receiver + 200, 1)[0]),
+                (role, qualifier), (role, slot))
         cpu.mem_write(FSK_FRAME, bytes(96))
         cpu.mem_write(FSK_DESCRIPTOR, bytes(104))
         self.call(0x26830, SCRATCH, FRAME_INPUT, FSK_FRAME, FSK_DESCRIPTOR)
@@ -199,7 +212,7 @@ def replay(dll: Path, kernel) -> None:
         word = encode_hamming16_11_odd(6, bits(case % 64, 6))
         bank = (case >> 1) & 1
         rows, powers = make_half(rng, pairs, word, HALF_ORDER[0], bank)
-        marker = fsk_pressure_records(rows, powers, [30] * 32, [1] * 8, kind, 0, window_type=6, cycle=cycle)
+        marker = fsk_pressure_records(rows, powers, [30] * 32, [1] * 8, kind, 0, window_type=6, cycle=cycle, chip=0)
         start = general_record(frame_counter) + record(0x5B, bytes(464)) + b"".join(marker)
         oracle.receive(start, 0, 0, frame_counter, cycle)
         compare("kernel cycle marker", ingest(start, frame_counter), 0, (case,))
@@ -213,13 +226,14 @@ def replay(dll: Path, kernel) -> None:
             duplicate = half == 1 and case % 31 == 0
             window = (case * 2 + (0 if duplicate else half) + 6) & 255
             mode = (case + half) % 4
+            qualifier = (case + half) & 1
             thresholds = [rng.randrange(1, 4) for _ in range(8)]
             scan = frame_counter + half + 1
             block = general_record(scan) + b"".join(fsk_pressure_records(
                 rows, powers, [28 + (row % 5) for row in range(32)], thresholds, kind,
-                window, masks=(case & 1, 1), digital_mode=mode, window_type=10, cycle=cycle,
+                window, masks=(case & 1, 1), digital_mode=mode, window_type=10, cycle=cycle, chip=4, qualifier=qualifier,
             ))
-            native_bits, strengths = oracle.receive(block, 4, 3 if duplicate else half + 3, scan, cycle)
+            native_bits, strengths = oracle.receive(block, 4, 3 if duplicate else half + 3, scan, cycle, qualifier)
             valid, decoded, code = oracle.dispatch(half + 6)
             windows_seen += 1
             pairs_seen += valid
@@ -228,9 +242,9 @@ def replay(dll: Path, kernel) -> None:
             buffer = ct.create_string_buffer(block)
             frame = Frame()
             result = kernel.g6ts_pen_ccp_parse(buffer, len(block), ct.byref(frame))
-            compare("kernel type-10 raw frame", (4, cycle, scan, mode, True),
-                    (result, frame.cycle, frame.frame_counter, frame.digital_receiver_mode, frame.frame_counter_present),
-                    (case, half))
+            compare("kernel type-10 raw frame", (4, cycle, scan, mode, True, 4, qualifier),
+                    (result, frame.cycle, frame.frame_counter, frame.digital_receiver_mode,
+                     frame.frame_counter_present, frame.chip, frame.qualifier), (case, half))
             symbols = ButtonHalf()
             result = kernel.g6ts_pen_decode_button_half(ct.byref(frame), ct.byref(config), 3, ct.byref(symbols))
             compare("kernel selected carrier symbols",

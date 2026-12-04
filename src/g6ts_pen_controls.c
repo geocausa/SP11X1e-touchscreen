@@ -6,7 +6,6 @@
 
 #include "g6ts_pen_controls.h"
 
-#define G6TS_PEN_BUTTON_ROLE		4
 #define G6TS_PEN_BUTTON_MESSAGE		6
 #define G6TS_PEN_TOOL_MAP_TIP		0
 #define G6TS_PEN_TOOL_MAP_BARREL		4

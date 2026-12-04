@@ -200,7 +200,10 @@ The experimental ingress uses the 32-bit sequence from the start of
 OLED profile drives button decoding and exposes the decoded counts and
 selection in `pen_stream_stats`. The comparison exercises the original
 manager and digital dispatcher on 1,006 synthetic raw windows and 494
-paired results, including repeated IDs and omitted halves. Connecting
+paired results, including repeated IDs and omitted halves. The manager
+takes the role and qualifier from the active detector in `0x62`. The
+ingress feeds only type-10 windows whose detector identifies button role
+4 into the paired decoder. Connecting
 physical tool fields and the later report stages to live HEAT remains
 open.
 

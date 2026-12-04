@@ -135,6 +135,7 @@ static void g6ts_pen_extract_window(const struct g6ts_pen_record *records,
 	frame->receiver_state = frame->window_type - 6;
 	frame->cycle = get_unaligned_le32(records[G6TS_RECORD_WINDOW].payload);
 	frame->chip = detection[12];
+	frame->qualifier = detection[9];
 	frame->ring_code = detection[10];
 	frame->limits_present = !!limits;
 	frame->digital_receiver_mode = jnr->payload[jnr_v2 ? 98 : 92];
