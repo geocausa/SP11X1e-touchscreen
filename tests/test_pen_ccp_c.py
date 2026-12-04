@@ -18,8 +18,9 @@ import unittest
 from tools.inspect_pen_ccp import DFT_BIN, parse_vendor, position_inputs_from_records, position_tracking_inputs
 from tools.pen_hasta_prototype import (
     PositionBaseline, PositionTracking, adjust_position_baseline, centroid_3pt_power,
-    estimate_provisional_ring_position, estimate_ring_position, position_peak_matches,
-    scale_pen_antenna_centroid, select_position_edge_mode, select_position_mode,
+    combine_hybrid_pressure_10bit, estimate_pressure_bank, estimate_provisional_ring_position,
+    estimate_ring_position, position_peak_matches, scale_pen_antenna_centroid, scale_pressure_internal,
+    select_position_edge_mode, select_position_mode, select_pressure_refinement,
 )
 
 
@@ -129,6 +130,11 @@ class Frame(ct.Structure):
         ("limits_present", ct.c_bool),
         ("low", ct.c_uint8 * 2),
         ("high", ct.c_uint8 * 2),
+        ("digital_receiver_mode", ct.c_uint8),
+        ("frequency_mask", ct.c_uint32 * 2),
+        ("reference_power", ct.c_void_p),
+        ("reference_amplitude", ct.c_void_p),
+        ("reference_threshold", ct.c_void_p),
     ]
 
 
@@ -201,6 +207,14 @@ class RingFit(ct.Structure):
     ]
 
 
+class PressureBank(ct.Structure):
+    _fields_ = [("index", ct.c_uint16), ("peak", ct.c_uint8), ("present", ct.c_bool)]
+
+
+class Pressure(ct.Structure):
+    _fields_ = [("banks", PressureBank * 2), ("index", ct.c_uint16), ("refinement_bin", ct.c_int8)]
+
+
 def evidence_bits(banks):
     return tuple(sum(getattr(bank, name) << bit for bit, name in enumerate(EVIDENCE_NAMES)) for bank in banks)
 
@@ -225,6 +239,21 @@ def position_records(rng, kind, window_type, bins, window, chip):
             record(0x5D, limits), record(0x5F, metadata), record(0x62, detection)]
 
 
+def pressure_records(powers, masks, kind, window, bins, digital_mode=3):
+    jnr_size, layout, mask_offset, mode_offset = (96, "<2H", 50, 92) if kind == 0x58 else (100, "<2I", 52, 98)
+    jnr = bytearray(jnr_size)
+    struct.pack_into(layout, jnr, mask_offset, *masks)
+    jnr[mode_offset] = digital_mode
+    selection = struct.pack("<145xBBx", 11, window)
+    bitmap = b"".join(b"".join(struct.pack("<4xI40x", p) for p in bank) + bytes((bins - 6) * DFT_BIN.size)
+                      for bank in powers)
+    dft = struct.pack("<IBBHBB2x", window, bins, window, 0, 0, 11) + bitmap
+    metadata = struct.pack("<4xBB10x", window, 11)
+    detection = struct.pack("<12xBBBx", 2, window, 11)
+    return [record(kind, jnr), record(0x59, bytes(64)), record(0x5A, selection), record(0x5C, dft),
+            record(0x5E, bytes(28)), record(0x5F, metadata), record(0x62, detection), record(0x81, bytes(16))]
+
+
 @unittest.skipUnless(CC and shutil.which(CC[0]), "an available host C compiler is required")
 class KernelPenCcpTests(unittest.TestCase):
     @classmethod
@@ -239,7 +268,8 @@ class KernelPenCcpTests(unittest.TestCase):
         library = scratch / "pen_ccp.so"
         subprocess.run([
             *CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
-            "-I", str(scratch), str(SRC / "g6ts_pen_ccp.c"), str(SRC / "g6ts_pen_position.c"), "-o", str(library),
+            "-I", str(scratch), str(SRC / "g6ts_pen_ccp.c"), str(SRC / "g6ts_pen_position.c"),
+            str(SRC / "g6ts_pen_pressure.c"), "-o", str(library),
         ], check=True)
         cls.ccp = ct.CDLL(str(library))
         cls.ccp.g6ts_pen_ccp_parse.argtypes = [ct.c_void_p, ct.c_size_t, ct.POINTER(Frame)]
@@ -271,6 +301,16 @@ class KernelPenCcpTests(unittest.TestCase):
         cls.ccp.g6ts_pen_fit_tip.restype = ct.c_bool
         cls.ccp.g6ts_pen_scale_position.argtypes = [ct.c_int64, ct.c_uint32, ct.POINTER(ct.c_uint32)]
         cls.ccp.g6ts_pen_scale_position.restype = ct.c_bool
+        cls.ccp.g6ts_pen_estimate_pressure.argtypes = [
+            ct.POINTER(Frame), ct.POINTER(ct.c_uint16), ct.c_bool, ct.POINTER(Pressure),
+        ]
+        cls.ccp.g6ts_pen_estimate_pressure.restype = ct.c_int
+        cls.ccp.g6ts_pen_refine_pressure.argtypes = [
+            ct.c_uint16, ct.c_uint8, ct.c_uint8, ct.c_bool, ct.c_bool,
+        ]
+        cls.ccp.g6ts_pen_refine_pressure.restype = ct.c_uint16
+        cls.ccp.g6ts_pen_scale_pressure.argtypes = [ct.c_uint16]
+        cls.ccp.g6ts_pen_scale_pressure.restype = ct.c_uint16
 
     def parse(self, data):
         buffer = ct.create_string_buffer(data)
@@ -663,3 +703,70 @@ class KernelPenCcpTests(unittest.TestCase):
         self.assertIsNone(self.scale_position(2**63 - 1, 2**32))
         self.assertEqual(self.scale_position(2**31, 1.0), 1)
         self.assertEqual(self.scale_position(2**31 - 1, 1.0), 0)
+
+    def estimate_pressure(self, frame, previous, digital_only=False):
+        output = Pressure()
+        cache = (ct.c_uint16 * 2)(*previous)
+        result = self.ccp.g6ts_pen_estimate_pressure(ct.byref(frame), cache, digital_only, ct.byref(output))
+        return result, output, tuple(cache)
+
+    def test_kernel_coarse_pressure_from_complete_wire_windows(self):
+        rng = random.Random(0x359C0)
+        previous = (0, 0)
+        for case in range(2048):
+            kind = (0x58, 0x80)[case % 2]
+            powers = [[rng.getrandbits(32 if case % 3 else 3) for _ in range(6)] for _ in range(2)]
+            if case % 21 == 0:
+                powers[case % 2] = [0] * 6
+            masks = tuple(rng.choice((rng.getrandbits(16 if kind == 0x58 else 32), 0, 0x40, 1, 0x3F))
+                          for _ in range(2))
+            records = pressure_records(powers, masks, kind, case % 256, (6, 16)[case % 2])
+            if case % 3 == 0:
+                records.pop()
+            rng.shuffle(records)
+            block = b"".join(records)
+            result, frame, buffer = self.parse(block)
+            self.assertEqual(result, 3)
+            self.assertEqual(tuple(frame.frequency_mask), masks)
+            self.assertEqual(frame.digital_receiver_mode, 3)
+            payload = {entry.kind: ct.addressof(buffer) + entry.offset + 4 for entry in parse_vendor(block)}
+            self.assertEqual((frame.reference_power, frame.reference_amplitude, frame.reference_threshold),
+                             (payload[0x5A], payload[0x59], payload.get(0x81)))
+            expected = [estimate_pressure_bank(power, mask, previous_index=prior) if mask & 0x7f else None
+                        for power, mask, prior in zip(powers, masks, previous)]
+            for digital in (False, True):
+                result, actual, cache = self.estimate_pressure(frame, previous, digital)
+                self.assertEqual(result, 0)
+                for got, want in zip(actual.banks, expected):
+                    self.assertEqual((got.present, got.index, got.peak),
+                                     (True, want.index, want.peak_bin) if want is not None else (False, 0, 0),
+                                     f"coarse case {case}")
+                coarse, refinement = select_pressure_refinement(*expected, digital_only=digital)
+                self.assertEqual((actual.index, actual.refinement_bin),
+                                 (coarse, -1 if refinement is None else refinement))
+            self.assertEqual(cache, tuple(want.index if want else prior for want, prior in zip(expected, previous)))
+            previous = cache
+
+        result, frame, _buffer = self.parse(b"".join(records) + record(0x63, bytes((1, 0, 0, 0))))
+        self.assertEqual(result, 2)
+        self.assertEqual(self.estimate_pressure(frame, previous)[0], -errno.EINVAL)
+        for kind in (0x59, 0x5E, 0x5A, 0x5C, 0x5F, 0x62, 0x80):
+            result, frame, _buffer = self.parse(b"".join(item for item in records if item[0] != kind))
+            self.assertEqual(result, 0)
+            self.assertEqual(bytes(frame), bytes(ct.sizeof(frame)))
+
+    def test_kernel_pressure_refinement_and_identity_scale(self):
+        for coarse in (0, 1, 7, 8, 15, 16, 31, 32, 127, 128, 247, 254, 255, 256):
+            for word in range(64):
+                bits = [(word >> bit) & 1 for bit in range(5, -1, -1)]
+                for confidence in range(64):
+                    valid = [bool(confidence & (1 << bit)) for bit in range(5, -1, -1)]
+                    expected = combine_hybrid_pressure_10bit(coarse, bits, valid)
+                    actual = self.ccp.g6ts_pen_refine_pressure(coarse, word, confidence, False, True)
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(self.ccp.g6ts_pen_scale_pressure(actual), scale_pressure_internal(expected))
+                    if coarse == 0:
+                        expected = combine_hybrid_pressure_10bit(0, bits, valid, True)
+                        self.assertEqual(self.ccp.g6ts_pen_refine_pressure(0, word, confidence, True, True), expected)
+                        self.assertEqual(self.ccp.g6ts_pen_refine_pressure(0, word, confidence, True, False), 0)
+        self.assertEqual(self.ccp.g6ts_pen_scale_pressure(0xffff), 0xffff)

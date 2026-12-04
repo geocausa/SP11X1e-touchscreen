@@ -7,11 +7,14 @@
 #define G6TS_PEN_BANKS			2
 #define G6TS_PEN_ANTENNAS_PER_ROW	9
 #define G6TS_PEN_CHIPS			9
+#define G6TS_PEN_PRESSURE_BINS		6
+#define G6TS_PEN_PRESSURE_WINDOW		11
 
 enum g6ts_pen_ccp_result {
 	G6TS_PEN_CCP_NONE,
 	G6TS_PEN_CCP_POSITION,
 	G6TS_PEN_CCP_LIFT,
+	G6TS_PEN_CCP_PRESSURE,
 };
 
 enum g6ts_pen_position_evidence {
@@ -39,6 +42,11 @@ struct g6ts_pen_ccp_frame {
 	bool limits_present;
 	u8 low[G6TS_PEN_BANKS];
 	u8 high[G6TS_PEN_BANKS];
+	u8 digital_receiver_mode;
+	u32 frequency_mask[G6TS_PEN_BANKS];
+	const u8 *reference_power;
+	const u8 *reference_amplitude;
+	const u8 *reference_threshold;
 };
 
 struct g6ts_pen_dft_row {
@@ -66,8 +74,8 @@ struct g6ts_pen_ccp_tracker {
 
 /*
  * Parse the records after the seven-byte CapImg 0xff00 section header.
- * A position frame borrows its banks from data. Consume them before reuse
- * of the receive buffer. The frame is cleared for all other results.
+ * Position and pressure frames borrow their banks and reference data from
+ * the receive buffer. Other results leave the frame cleared.
  */
 int g6ts_pen_ccp_parse(const u8 *data, size_t len,
 		       struct g6ts_pen_ccp_frame *frame);

@@ -543,6 +543,12 @@ def check_pressure_block_boundaries(oracle: WindowsPenOracle, packets: list[byte
             REPLAY_STATE + SLOT_BASE + index * SLOT_STRIDE, 4), "little") & DFT_VALID]
         compare("DFT slots across CCP blocks", occupied, [slot], (window_type, window_id))
     print(f"CCP block boundaries: all {len(packets) - 1} split points rejected")
+    for excluded, packet in enumerate(packets):
+        read_ccp_block(oracle, b"".join(packets[:excluded] + packets[excluded + 1:]))
+        oracle.call(0x67730, REPLAY_STATE)
+        ready = oracle.cpu.reg_read(oracle.reg.UC_ARM64_REG_W0)
+        compare("pressure readiness with one record removed", ready, int(packet[0] == 0x81), (packet[0],))
+    print("Pressure readiness: only the per-window threshold record is optional")
 
 
 def check_position_rows(

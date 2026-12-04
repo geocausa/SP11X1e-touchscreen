@@ -619,6 +619,17 @@ and scales the result. The optional verifier reads both factory polynomials
 from the reviewed local DLL. The prototype does not contain their coefficients.
 The later OS report formatter has its own `0..4095` limit.
 
+The kernel pressure path reads both JNR mask layouts and the DFT
+powers from complete type-11 windows. The installed parser's readiness
+check needs the amplitude and noise records. The per-window threshold
+record is optional for coarse pressure. The kernel retains a view of
+the reference tables for the digital stage. It reproduces the frequency
+calculation's binary32 rounding with integer operations. The caller
+retains the bank caches and resets them at lift. The refinement
+accepts the packed six-bit word and confidence mask from a separate
+demodulator. The kernel scaler implements the identity curve and
+preserves the invalid sentinel for report assembly.
+
 ### Comparing with the installed Windows processor
 
 `tools/check_pen_pressure_oracle.py` runs the frequency, digital refinement,

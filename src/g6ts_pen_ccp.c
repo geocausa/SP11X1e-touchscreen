@@ -16,13 +16,16 @@
 enum g6ts_pen_record_type {
 	G6TS_CCP_GENERAL	= 0x57,
 	G6TS_CCP_JNR		= 0x58,
+	G6TS_CCP_AMPLITUDE	= 0x59,
 	G6TS_CCP_SELECTION	= 0x5a,
 	G6TS_CCP_DFT		= 0x5c,
 	G6TS_CCP_LIMITS		= 0x5d,
+	G6TS_CCP_NOISE		= 0x5e,
 	G6TS_CCP_WINDOW		= 0x5f,
 	G6TS_CCP_DETECTION	= 0x62,
 	G6TS_CCP_LIFT		= 0x63,
 	G6TS_CCP_JNR_V2		= 0x80,
+	G6TS_CCP_THRESHOLD	= 0x81,
 };
 
 enum g6ts_pen_record_slot {
@@ -32,6 +35,9 @@ enum g6ts_pen_record_slot {
 	G6TS_RECORD_LIMITS,
 	G6TS_RECORD_WINDOW,
 	G6TS_RECORD_DETECTION,
+	G6TS_RECORD_AMPLITUDE,
+	G6TS_RECORD_NOISE,
+	G6TS_RECORD_THRESHOLD,
 	G6TS_RECORD_SLOTS,
 };
 
@@ -57,12 +63,18 @@ static enum g6ts_pen_record_slot g6ts_pen_record_slot(u8 type)
 		return G6TS_RECORD_WINDOW;
 	case G6TS_CCP_DETECTION:
 		return G6TS_RECORD_DETECTION;
+	case G6TS_CCP_AMPLITUDE:
+		return G6TS_RECORD_AMPLITUDE;
+	case G6TS_CCP_NOISE:
+		return G6TS_RECORD_NOISE;
+	case G6TS_CCP_THRESHOLD:
+		return G6TS_RECORD_THRESHOLD;
 	default:
 		return G6TS_RECORD_SLOTS;
 	}
 }
 
-static bool g6ts_pen_position_matches(const struct g6ts_pen_record *records)
+static bool g6ts_pen_window_matches(const struct g6ts_pen_record *records)
 {
 	const struct g6ts_pen_record *jnr = &records[G6TS_RECORD_JNR];
 	const struct g6ts_pen_record *dft = &records[G6TS_RECORD_DFT];
@@ -87,15 +99,16 @@ static bool g6ts_pen_position_matches(const struct g6ts_pen_record *records)
 	return bins && bins <= G6TS_DFT_MAX_BINS &&
 	       dft->size == G6TS_DFT_HEADER_SIZE +
 			    G6TS_PEN_BANKS * bins * G6TS_DFT_ROW_SIZE &&
-	       (type == 7 || type == 8) &&
+	       (type == 7 || type == 8 ||
+		(type == G6TS_PEN_PRESSURE_WINDOW && bins >= G6TS_PEN_PRESSURE_BINS)) &&
 	       selection[145] == type && selection[146] == id &&
 	       window[5] == type && window[4] == id &&
 	       detection[14] == type && detection[13] == id &&
 	       detection[12] < G6TS_PEN_CHIPS;
 }
 
-static void g6ts_pen_extract_position(const struct g6ts_pen_record *records,
-				      struct g6ts_pen_ccp_frame *frame)
+static void g6ts_pen_extract_window(const struct g6ts_pen_record *records,
+				    struct g6ts_pen_ccp_frame *frame)
 {
 	const struct g6ts_pen_record *jnr = &records[G6TS_RECORD_JNR];
 	const u8 *flags = jnr->payload + (jnr->type == G6TS_CCP_JNR ? 54 : 60);
@@ -103,6 +116,7 @@ static void g6ts_pen_extract_position(const struct g6ts_pen_record *records,
 	const u8 *selection = records[G6TS_RECORD_SELECTION].payload;
 	const u8 *detection = records[G6TS_RECORD_DETECTION].payload;
 	const u8 *limits = records[G6TS_RECORD_LIMITS].payload;
+	bool jnr_v2 = jnr->type == G6TS_CCP_JNR_V2;
 	unsigned int bank, i;
 
 	frame->timestamp = get_unaligned_le32(data);
@@ -114,12 +128,16 @@ static void g6ts_pen_extract_position(const struct g6ts_pen_record *records,
 	frame->chip = detection[12];
 	frame->ring_code = detection[10];
 	frame->limits_present = !!limits;
+	frame->digital_receiver_mode = jnr->payload[jnr_v2 ? 98 : 92];
 
 	for (bank = 0; bank < G6TS_PEN_BANKS; bank++) {
 		frame->banks[bank] = data + G6TS_DFT_HEADER_SIZE +
 				     bank * frame->bins * G6TS_DFT_ROW_SIZE;
 		frame->primary_rows[bank] = selection[136 + bank];
 		frame->secondary_rows[bank] = selection[138 + bank];
+		frame->frequency_mask[bank] = jnr_v2 ?
+			get_unaligned_le32(jnr->payload + 52 + 4 * bank) :
+			get_unaligned_le16(jnr->payload + 50 + 2 * bank);
 		for (i = 0; i < 6; i++)
 			frame->evidence[bank] |= !!flags[i * 2 + bank] << i;
 		if (limits) {
@@ -129,12 +147,22 @@ static void g6ts_pen_extract_position(const struct g6ts_pen_record *records,
 	}
 }
 
+static bool g6ts_pen_pressure_matches(const struct g6ts_pen_record *records)
+{
+	const struct g6ts_pen_record *threshold = &records[G6TS_RECORD_THRESHOLD];
+
+	return records[G6TS_RECORD_AMPLITUDE].size == 64 &&
+	       records[G6TS_RECORD_NOISE].size == 28 &&
+	       (!threshold->payload || threshold->size == 16);
+}
+
 int g6ts_pen_ccp_parse(const u8 *data, size_t len,
 		       struct g6ts_pen_ccp_frame *frame)
 {
 	struct g6ts_pen_record records[G6TS_RECORD_SLOTS] = {};
 	unsigned int count = 0;
-	bool lift = false, duplicate = false;
+	bool lift = false, duplicate = false, pressure_duplicate = false;
+	bool pressure;
 
 	memset(frame, 0, sizeof(*frame));
 	if (len > G6TS_CCP_MAX_BYTES)
@@ -167,7 +195,10 @@ int g6ts_pen_ccp_parse(const u8 *data, size_t len,
 
 		slot = g6ts_pen_record_slot(type);
 		if (slot != G6TS_RECORD_SLOTS) {
-			duplicate |= !!records[slot].payload;
+			if (slot < G6TS_RECORD_AMPLITUDE)
+				duplicate |= !!records[slot].payload;
+			else
+				pressure_duplicate |= !!records[slot].payload;
 			records[slot] = (struct g6ts_pen_record) {
 				.payload = payload,
 				.size = size,
@@ -180,10 +211,19 @@ int g6ts_pen_ccp_parse(const u8 *data, size_t len,
 
 	if (lift)
 		return G6TS_PEN_CCP_LIFT;
-	if (duplicate || !g6ts_pen_position_matches(records))
+	if (duplicate || !g6ts_pen_window_matches(records))
 		return G6TS_PEN_CCP_NONE;
 
-	g6ts_pen_extract_position(records, frame);
+	pressure = records[G6TS_RECORD_DFT].payload[9] == G6TS_PEN_PRESSURE_WINDOW;
+	if (pressure && (pressure_duplicate || !g6ts_pen_pressure_matches(records)))
+		return G6TS_PEN_CCP_NONE;
+	g6ts_pen_extract_window(records, frame);
+	if (pressure) {
+		frame->reference_power = records[G6TS_RECORD_SELECTION].payload;
+		frame->reference_amplitude = records[G6TS_RECORD_AMPLITUDE].payload;
+		frame->reference_threshold = records[G6TS_RECORD_THRESHOLD].payload;
+		return G6TS_PEN_CCP_PRESSURE;
+	}
 	return G6TS_PEN_CCP_POSITION;
 }
 
