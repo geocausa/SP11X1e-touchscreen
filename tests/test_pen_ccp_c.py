@@ -151,7 +151,7 @@ class Frame(ct.Structure):
         ("reference_power", ct.c_void_p),
         ("reference_amplitude", ct.c_void_p),
         ("reference_threshold", ct.c_void_p),
-        ("frame_counter", ct.c_uint32), ("frame_counter_present", ct.c_bool),
+        ("cycle", ct.c_uint32), ("frame_counter", ct.c_uint32), ("frame_counter_present", ct.c_bool),
     ]
 
 
@@ -170,15 +170,6 @@ class Tracker(ct.Structure):
         ("known_chips", ct.c_uint16),
         ("ring_codes", ct.c_uint8 * 9),
         ("hold", ct.c_uint8 * 2),
-    ]
-
-
-class Stream(ct.Structure):
-    _fields_ = [
-        ("tracker", Tracker), ("position_windows", ct.c_uint64), ("pressure_windows", ct.c_uint64), ("button_windows", ct.c_uint64),
-        ("lift_windows", ct.c_uint64), ("malformed_reports", ct.c_uint64),
-        ("last_position_scan", ct.c_uint16), ("last_pressure_scan", ct.c_uint16), ("last_button_scan", ct.c_uint16),
-        ("evidence", ct.c_uint8 * 2), ("ring", ct.c_int),
     ]
 
 
@@ -230,6 +221,26 @@ class ButtonState(ct.Structure):
 
 class ButtonMessage(ct.Structure):
     _fields_ = [("code", ct.c_uint32), ("valid", ct.c_bool), ("suppress_tip", ct.c_bool), ("decoded", ct.c_bool)]
+
+
+class ButtonProfile(ct.Structure):
+    _fields_ = [("fsk", ButtonFskConfig), ("one_power", ct.c_uint16), ("zero_power", ct.c_uint16)]
+
+
+class ButtonReceiver(ct.Structure):
+    _fields_ = [("first", ButtonHalf), ("state", ButtonState), ("cycle", ct.c_uint32),
+                ("mode", ct.c_uint8), ("mode_known", ct.c_bool),
+                ("expect_second", ct.c_bool), ("first_ready", ct.c_bool)]
+
+
+class Stream(ct.Structure):
+    _fields_ = [
+        ("tracker", Tracker), ("position_windows", ct.c_uint64), ("pressure_windows", ct.c_uint64), ("button_windows", ct.c_uint64),
+        ("lift_windows", ct.c_uint64), ("malformed_reports", ct.c_uint64),
+        ("last_position_scan", ct.c_uint16), ("last_pressure_scan", ct.c_uint16), ("last_button_scan", ct.c_uint16),
+        ("evidence", ct.c_uint8 * 2), ("ring", ct.c_int), ("button", ButtonReceiver),
+        ("button_pairs", ct.c_uint64), ("button_messages", ct.c_uint64),
+    ]
 
 
 class ControlTuning(ct.Structure):
@@ -390,7 +401,7 @@ def position_records(rng, kind, window_type, bins, window, chip):
             record(0x5D, limits), record(0x5F, metadata), record(0x62, detection)]
 
 
-def pressure_records(powers, masks, kind, window, bins, digital_mode=3, window_type=11):
+def pressure_records(powers, masks, kind, window, bins, digital_mode=3, window_type=11, cycle=0):
     jnr_size, layout, mask_offset, mode_offset = (96, "<2H", 50, 92) if kind == 0x58 else (100, "<2I", 52, 98)
     jnr = bytearray(jnr_size)
     struct.pack_into(layout, jnr, mask_offset, *masks)
@@ -399,16 +410,16 @@ def pressure_records(powers, masks, kind, window, bins, digital_mode=3, window_t
     bitmap = b"".join(b"".join(struct.pack("<4xI40x", p) for p in bank) + bytes((bins - 6) * DFT_BIN.size)
                       for bank in powers)
     dft = struct.pack("<IBBHBB2x", window, bins, window, 0, 0, window_type) + bitmap
-    metadata = struct.pack("<4xBB10x", window, window_type)
+    metadata = struct.pack("<IBB10x", cycle, window, window_type)
     detection = struct.pack("<12xBBBx", 2, window, window_type)
     return [record(kind, jnr), record(0x59, bytes(64)), record(0x5A, selection), record(0x5C, dft),
             record(0x5E, bytes(28)), record(0x5F, metadata), record(0x62, detection), record(0x81, bytes(16))]
 
 
 def fsk_pressure_records(banks, powers, amplitudes, thresholds, kind, window, masks=(0xFFFF, 0xFFFF),
-                         digital_mode=3, window_type=11):
+                         digital_mode=3, window_type=11, cycle=0):
     samples = [[tone.power_at(4) for tone in bank] for bank in banks]
-    records = pressure_records([bank[:6] for bank in samples], masks, kind, window, 16, digital_mode, window_type)
+    records = pressure_records([bank[:6] for bank in samples], masks, kind, window, 16, digital_mode, window_type, cycle)
     frame_rows = b"".join(
         DFT_BIN.pack(0, power, *tone.real, *tone.imaginary, tone.first_antenna,
                      tone.first_antenna + 8, tone.first_antenna + 4, 0)
@@ -507,7 +518,9 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.POINTER(PenReportEvent),
         ]
         cls.ccp.g6ts_pen_build_report.restype = None
-        cls.ccp.g6ts_pen_stream_ingest.argtypes = [ct.POINTER(Stream), ct.c_void_p, ct.c_size_t]
+        cls.ccp.g6ts_pen_stream_ingest.argtypes = [
+            ct.POINTER(Stream), ct.c_void_p, ct.c_size_t, ct.POINTER(ButtonProfile),
+        ]
         cls.ccp.g6ts_pen_stream_ingest.restype = ct.c_int
         cls.ccp.g6ts_pen_stream_reset.argtypes = [ct.POINTER(Stream)]
         cls.ccp.g6ts_pen_stream_reset.restype = None
@@ -1219,9 +1232,9 @@ class KernelPenCcpTests(unittest.TestCase):
             previous = expected
         self.assertEqual(flags, {0, 1, 3, 5, 7, 9, 17, 25})
 
-    def stream_ingest(self, state, data):
+    def stream_ingest(self, state, data, profile=None):
         buffer = ct.create_string_buffer(data)
-        return self.ccp.g6ts_pen_stream_ingest(ct.byref(state), buffer, len(data))
+        return self.ccp.g6ts_pen_stream_ingest(ct.byref(state), buffer, len(data), profile)
 
     def test_kernel_stream_routes_complete_heat_reports_and_resets_on_lift(self):
         state = Stream()
@@ -1435,3 +1448,53 @@ class KernelPenCcpTests(unittest.TestCase):
                           stream.last_button_scan), (0, 0, 1, 6))
         self.ccp.g6ts_pen_stream_reset(ct.byref(stream))
         self.assertEqual((stream.button_windows, stream.last_button_scan), (1, 0))
+
+    def test_kernel_stream_pairs_button_halves_using_window_cycle_and_clears_on_fault(self):
+        profile = ButtonProfile(ButtonFskConfig(gain=10), 100, 100)
+        for symbol in range(8):
+            profile.fsk.carriers[symbol][:] = (2 * symbol, 2 * symbol + 1)
+        stream = Stream()
+        word = encode_hamming16_11_odd(6, (0, 1, 0, 0, 0, 0))
+        orders = ((15, 14, 13, 12, 7, 6, 5, 4), (11, 10, 9, 8, 3, 2, 1, 0))
+
+        def window(scan, cycle, half, *, marker=False, thresholds=True):
+            bank = [FskTone(15, (amp,) * 9, (0,) * 9) for index in orders[half]
+                    for amp in ((100, 180) if word[index] else (180, 100))]
+            powers = [tone.power_at(4) for tone in bank * 2]
+            packets = fsk_pressure_records(
+                (bank, bank), powers, [30] * 32, [1] * 8, 0x80, scan, cycle=cycle,
+                digital_mode=3 if marker else 0, window_type=6 if marker else 10,
+            )
+            general = record(0x57, struct.pack("<I60x", scan + 0x12340000))
+            if marker:
+                packets.append(record(0x5b, bytes(464)))
+            if not thresholds:
+                packets.pop()
+            return capimg(scan, [(0xff00, general + b"".join(packets))])
+
+        def ingest(scan, cycle, half, **kwargs):
+            return self.stream_ingest(stream, window(scan, cycle, half, **kwargs), ct.byref(profile))
+
+        self.assertEqual(ingest(1, 7, 0, marker=True), 0)
+        self.assertEqual(ingest(2, 7, 0), 1)
+        self.assertEqual((stream.button_pairs, stream.button.expect_second), (0, True))
+        self.assertEqual(ingest(3, 8, 0), 1)
+        self.assertEqual((stream.button_pairs, stream.button.expect_second), (0, True))
+        self.assertEqual(ingest(4, 8, 1), 1)
+        self.assertEqual((stream.button_pairs, stream.button_messages, stream.button.state.code), (1, 1, 3))
+
+        self.assertEqual(ingest(5, 9, 0, thresholds=False), 1)
+        self.assertEqual(ingest(6, 9, 1), 1)
+        self.assertEqual((stream.button_pairs, stream.button.expect_second), (1, False))
+        self.assertEqual(ingest(7, 10, 0), 1)
+        self.assertTrue(stream.button.first_ready)
+        self.assertLess(self.stream_ingest(stream, b"", ct.byref(profile)), 0)
+        self.assertEqual((stream.button.mode, stream.button.state.code, stream.button.first_ready), (0, 1, False))
+        self.assertEqual((stream.button_pairs, stream.button_messages), (1, 1))
+
+        self.assertEqual(ingest(8, 10, 1), 1)
+        self.assertEqual(ingest(9, 11, 0, marker=True), 0)
+        self.assertEqual(ingest(10, 11, 0), 1)
+        lift = record(0x63, b"\x01\0\0\0")
+        self.assertEqual(self.stream_ingest(stream, capimg(11, [(0xff00, lift)]), ct.byref(profile)), 1)
+        self.assertEqual((stream.button.mode, stream.button_pairs, stream.button.first_ready), (0, 1, False))

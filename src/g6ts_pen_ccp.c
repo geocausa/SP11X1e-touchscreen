@@ -12,12 +12,16 @@
 #define G6TS_DFT_ROW_SIZE	48
 #define G6TS_DFT_MAX_BINS	16
 #define G6TS_PEN_HOLD_FRAMES	20
+#define G6TS_PEN_CYCLE_WINDOW	6
+#define G6TS_OLED_SHORT_AXIS	46
+#define G6TS_OLED_LONG_AXIS	68
 
 enum g6ts_pen_record_type {
 	G6TS_CCP_GENERAL	= 0x57,
 	G6TS_CCP_JNR		= 0x58,
 	G6TS_CCP_AMPLITUDE	= 0x59,
 	G6TS_CCP_SELECTION	= 0x5a,
+	G6TS_CCP_MAGNITUDES	= 0x5b,
 	G6TS_CCP_DFT		= 0x5c,
 	G6TS_CCP_LIMITS		= 0x5d,
 	G6TS_CCP_NOISE		= 0x5e,
@@ -38,6 +42,7 @@ enum g6ts_pen_record_slot {
 	G6TS_RECORD_AMPLITUDE,
 	G6TS_RECORD_NOISE,
 	G6TS_RECORD_THRESHOLD,
+	G6TS_RECORD_MAGNITUDES,
 	G6TS_RECORD_SLOTS,
 };
 
@@ -69,6 +74,8 @@ static enum g6ts_pen_record_slot g6ts_pen_record_slot(u8 type)
 		return G6TS_RECORD_NOISE;
 	case G6TS_CCP_THRESHOLD:
 		return G6TS_RECORD_THRESHOLD;
+	case G6TS_CCP_MAGNITUDES:
+		return G6TS_RECORD_MAGNITUDES;
 	default:
 		return G6TS_RECORD_SLOTS;
 	}
@@ -99,7 +106,8 @@ static bool g6ts_pen_window_matches(const struct g6ts_pen_record *records)
 	return bins && bins <= G6TS_DFT_MAX_BINS &&
 	       dft->size == G6TS_DFT_HEADER_SIZE +
 			    G6TS_PEN_BANKS * bins * G6TS_DFT_ROW_SIZE &&
-	       (type == 7 || type == 8 || type == G6TS_PEN_BUTTON_WINDOW ||
+	       (type == G6TS_PEN_CYCLE_WINDOW || type == 7 || type == 8 ||
+		type == G6TS_PEN_BUTTON_WINDOW ||
 		(type == G6TS_PEN_PRESSURE_WINDOW && bins >= G6TS_PEN_PRESSURE_BINS)) &&
 	       selection[145] == type && selection[146] == id &&
 	       window[5] == type && window[4] == id &&
@@ -125,6 +133,7 @@ static void g6ts_pen_extract_window(const struct g6ts_pen_record *records,
 	frame->status = get_unaligned_le16(data + 6);
 	frame->window_type = data[9];
 	frame->receiver_state = frame->window_type - 6;
+	frame->cycle = get_unaligned_le32(records[G6TS_RECORD_WINDOW].payload);
 	frame->chip = detection[12];
 	frame->ring_code = detection[10];
 	frame->limits_present = !!limits;
@@ -154,6 +163,16 @@ static bool g6ts_pen_references_match(const struct g6ts_pen_record *records)
 	return records[G6TS_RECORD_AMPLITUDE].size == 64 &&
 	       records[G6TS_RECORD_NOISE].size == 28 &&
 	       (!threshold->payload || threshold->size == 16);
+}
+
+static bool g6ts_pen_cycle_matches(const struct g6ts_pen_record *records)
+{
+	unsigned int antennas = G6TS_OLED_SHORT_AXIS + G6TS_OLED_LONG_AXIS;
+	unsigned int magnitudes = records[G6TS_RECORD_MAGNITUDES].size;
+
+	return records[G6TS_RECORD_NOISE].size == 28 &&
+	       (magnitudes == (antennas + 2) * sizeof(u32) ||
+		magnitudes == (antennas / 2 + 2) * sizeof(u32));
 }
 
 int g6ts_pen_ccp_parse(const u8 *data, size_t len,
@@ -201,7 +220,7 @@ int g6ts_pen_ccp_parse(const u8 *data, size_t len,
 		if (slot != G6TS_RECORD_SLOTS) {
 			if (slot < G6TS_RECORD_AMPLITUDE)
 				duplicate |= !!records[slot].payload;
-			else
+			else if (slot <= G6TS_RECORD_THRESHOLD)
 				reference_duplicate |= !!records[slot].payload;
 			records[slot] = (struct g6ts_pen_record) {
 				.payload = payload,
@@ -219,6 +238,8 @@ int g6ts_pen_ccp_parse(const u8 *data, size_t len,
 		return G6TS_PEN_CCP_NONE;
 
 	window_type = records[G6TS_RECORD_DFT].payload[9];
+	if (window_type == G6TS_PEN_CYCLE_WINDOW && (!general || !g6ts_pen_cycle_matches(records)))
+		return G6TS_PEN_CCP_NONE;
 	digital = window_type == G6TS_PEN_PRESSURE_WINDOW || window_type == G6TS_PEN_BUTTON_WINDOW;
 	if (digital && (reference_duplicate || !g6ts_pen_references_match(records)))
 		return G6TS_PEN_CCP_NONE;
@@ -234,7 +255,8 @@ int g6ts_pen_ccp_parse(const u8 *data, size_t len,
 		return window_type == G6TS_PEN_BUTTON_WINDOW ? G6TS_PEN_CCP_BUTTON :
 							       G6TS_PEN_CCP_PRESSURE;
 	}
-	return G6TS_PEN_CCP_POSITION;
+	return window_type == G6TS_PEN_CYCLE_WINDOW ? G6TS_PEN_CCP_CYCLE_START :
+						       G6TS_PEN_CCP_POSITION;
 }
 
 int g6ts_pen_ccp_read_row(const struct g6ts_pen_ccp_frame *frame,

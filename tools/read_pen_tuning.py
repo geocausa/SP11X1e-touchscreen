@@ -28,6 +28,7 @@ POSITION_EDGE_THRESHOLDS = 0x5A0
 PEN_LIFECYCLE_TIMING = 0x708
 PEN_LIFECYCLE_MOTION = 0x710
 PEN_CONTROL_TUNING = 0x6DC
+PEN_BUTTON_THRESHOLDS = 0x2CA0
 PEN_MOTION_NAMES = ("initial_radius", "base_radius", "speed_gain")
 PEN_LIFECYCLE_NAMES = ("ink_loss", "hover_loss", "alternate_loss", "suspension", "alternate_suspension")
 ROLE_TABLES = {0: (0xEC, 1), 1: (0xB4, 2), 2: (0xD0, 2), 4: (0x04, 8), 5: (0x68, 6)}
@@ -68,6 +69,31 @@ def read_pen_motion_tuning(dll: Path) -> tuple[int, int, int]:
 
 def read_pen_control_tuning(dll: Path) -> tuple[int, int]:
     return struct.unpack("<BB", _read_project_fields(dll, PEN_CONTROL_TUNING, 2))
+
+
+def read_pen_button_thresholds(dll: Path) -> tuple[int, int]:
+    return struct.unpack("<HH", _read_project_fields(dll, PEN_BUTTON_THRESHOLDS, 4))
+
+
+def button_profile_header(dll: Path, tuning: bytes) -> str:
+    pairs = carrier_pairs(tuning, 4)
+    if len(pairs) != 8 or any(row is None or row >= 16 for pair in pairs for row in pair):
+        raise ValueError("expected eight paired carriers in the reviewed button project")
+    one, zero = read_pen_button_thresholds(dll)
+    gain = tuning[TUNING_FIELDS["fsk_power_gain"]]
+    rows = "\n".join(f"\t\t\t{{ {a}, {b} }}," for a, b in pairs)
+    return f"""/* Generated from the local OLED project. */
+static const struct g6ts_pen_button_profile g6ts_pen_button_profile = {{
+	.fsk = {{
+		.carriers = {{
+{rows}
+		}},
+		.gain = {gain},
+	}},
+	.one_power = {one},
+	.zero_power = {zero},
+}};
+#define G6TS_PEN_BUTTON_PROFILE (&g6ts_pen_button_profile)"""
 
 
 def read_position_receiver_config(dll: Path) -> bytes:
@@ -178,9 +204,13 @@ def carrier_pairs(tuning: bytes, role: int) -> tuple[tuple[int | None, int | Non
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
+    parser.add_argument("--button-header", action="store_true", help="emit a local kernel button profile")
     args = parser.parse_args()
     try:
         tuning = read_pen_tuning(args.dll)
+        if args.button_header:
+            print(button_profile_header(args.dll, tuning))
+            return 0
         receiver = read_position_receiver_config(args.dll)
         exponents = [standard_position_exponents(receiver, model) for model in range(4)]
         exponent_bits = [tuple(struct.unpack("<2I", struct.pack("<2f", *mode)) for mode in modes)

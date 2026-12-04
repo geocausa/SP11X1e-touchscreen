@@ -56,7 +56,7 @@ Offset  Size  Field
 | `0x5B` | Antenna magnitude arrays | **`(shortAnt + longAnt + 2) * 4` bytes** (or half-resolution `((short>>1) + (long>>1) + 2) * 4`). On SP11 OLED (`46x68`): 8-byte prefix (`+0x08 u8` mode/flags) followed by `u32[46]` short-axis (row) magnitudes and `u32[68]` long-axis (column) magnitudes. |
 | `0x5C` | Complex DFT window | **`12 + 96 * NumOfFreq` bytes**: `+0x04 u32 Timestamp`, `+0x08 u8 NumOfFreq`, `+0x09 u8 WindowId`, `+0x0A u16 Status`, `+0x0C u8 Meta`, `+0x0D u8 WindowType`, followed at `+0x10` by two axis banks of `48 * NumOfFreq` bytes each (`48` bytes per frequency bin; `u32` squared power at entry `+0x04`). |
 | `0x5D` | Antenna ranges | **12-byte payload** with the inclusive low and high antenna numbers for each wire bank at payload offsets 4–7. |
-| `0x5F` | Window metadata | **16-byte payload**. Window ID and type at payload offsets 4 and 5. Two auxiliary bytes follow. |
+| `0x5F` | Window metadata | **16-byte payload**. Pairing sequence at payload offset 0 (little-endian `u32`), window ID and type at offsets 4 and 5. Two auxiliary bytes follow. |
 | `0x62` | Pen detection | **16-byte payload**. Bytes 0–11 carry receiver data. Chip index, window ID, and window type are at offsets 12, 13, and 14. |
 | `0x63` | Pen lift notification | **4-byte payload**. Payload offset 0 carries the reason byte. The native lift flag is true only for value `1`. |
 | `0x80` | Pen JNR metadata v2 | **100-byte payload**. Frequency masks are little-endian `u32` values at payload offsets 52 and 56 in DFT wire-bank order. |
@@ -768,9 +768,12 @@ including ties, disabled banks and missing carriers. It supplies the prepared
 measurements and leaves the optional divisor adjustment inactive.
 
 The Windows manager labels the two demodulated downlink halves 6 and 7.
-Both arrive from wire `WindowType 10` with different window IDs. The manager
-assigns the logical label before reordering the symbols. Each half carries
-two nibbles in reversed bit order.
+Both arrive from wire `WindowType 10`. The slot router uses the first
+window ID for slot 3 and a different ID for slot 4. The manager assigns
+the logical labels in receive order, including when a window ID repeats.
+A change in the little-endian 32-bit sequence at payload offset 0 of
+`0x5F` restarts at logical half 6. The general frame counter in `0x57`
+has a separate role. Each half carries two nibbles in reversed bit order.
 
 - Logical half 6 sets mask bit `0x1`.
   - Input bits `0..3` -> `word[15, 14, 13, 12]`

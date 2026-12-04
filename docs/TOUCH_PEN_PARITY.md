@@ -195,8 +195,14 @@ blocks on the aligned mode-3 path. The installed Windows processor matched
 1,024 raw type-10 windows and 512 paired button messages. The replay runs
 the original CCP parser, frame builder and carrier decoder. It uses a
 raw type-6 block to select the mode that the type-10 blocks inherit.
-Connecting cycle pairing, physical tool fields and the later report
-stages to live HEAT remains open.
+The experimental ingress uses the 32-bit sequence from the start of
+`0x5F` to restart pairing when the sequence changes. Its optional local
+OLED profile drives button decoding and exposes the decoded counts and
+selection in `pen_stream_stats`. The comparison exercises the original
+manager and digital dispatcher on 1,006 synthetic raw windows and 494
+paired results, including repeated IDs and omitted halves. Connecting
+physical tool fields and the later report stages to live HEAT remains
+open.
 
 [`g6ts_pen_pressure.c`](../src/g6ts_pen_pressure.c) consumes the two banks
 of a type-11 pressure window. It reuses each bank's cached index when

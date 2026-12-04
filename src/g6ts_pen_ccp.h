@@ -17,6 +17,7 @@ enum g6ts_pen_ccp_result {
 	G6TS_PEN_CCP_LIFT,
 	G6TS_PEN_CCP_PRESSURE,
 	G6TS_PEN_CCP_BUTTON,
+	G6TS_PEN_CCP_CYCLE_START,
 };
 
 enum g6ts_pen_position_evidence {
@@ -49,6 +50,7 @@ struct g6ts_pen_ccp_frame {
 	const u8 *reference_power;
 	const u8 *reference_amplitude;
 	const u8 *reference_threshold;
+	u32 cycle;		/* First four payload bytes of the 0x5f record. */
 	u32 frame_counter;
 	bool frame_counter_present;
 };

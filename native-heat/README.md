@@ -16,13 +16,31 @@ to a separate step. The module identifies itself as `native-heat-ingress`.
 The offset-based patch verifies its production source against the archived
 checksum before staging.
 
+For button decoding, supply the installed OLED Windows processor when
+building.
+
+```sh
+make -C native-heat KDIR=/lib/modules/$(uname -r)/build \
+    PEN_DLL=/path/to/TouchPenProcessor0C83.dll
+```
+
+The build verifies the local DLL hash and writes only the carrier mapping,
+gain and button confidence limits to a generated header in the build
+directory. A build without `PEN_DLL` counts complete HEAT windows and
+leaves button decoding disabled.
+
 On a system running this variant, `pen_stream_stats` on the SPI device
 reports complete position, pressure and button windows, lift notifications,
-malformed reports, and the most recent scan time for each window type. Lift, suspend, recovery and malformed input clear
-the per-pen state while retaining cumulative counts. Pen-only HEAT reports
-also reach this path. The parser keeps state from a report only after all
-of its sections validate. Pen contact and tool transitions still need to
-be driven by the native receiver before the module emits Linux pen events.
+malformed reports, and the most recent scan time for each window type.
+A build with a button profile also reports `button_pairs`, `button_messages`
+and `button_code`. The saved code is 0 for release, 1 to use the physical
+selection, 2 for eraser selection and 3 for barrel selection. These fields
+track the native digital decoder. Linux pen events still need the position
+and tool inputs from the live receiver.
+
+Lift, suspend, recovery and malformed input clear the decoder state and
+retain cumulative counts. Pen-only HEAT reports also reach this path.
+The parser commits changes only after all sections in the report validate.
 
 See [touch and pen status](../docs/TOUCH_PEN_PARITY.md) for the offline
 position, pressure, tilt and report components.

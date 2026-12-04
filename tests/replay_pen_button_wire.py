@@ -9,10 +9,11 @@ import random
 import struct
 
 from tests.test_pen_ccp_c import (
-    ButtonFskConfig, ButtonHalf, ButtonMessage, ButtonState, Frame, KernelPenCcpTests, fsk_pressure_records, record,
+    ButtonFskConfig, ButtonHalf, ButtonProfile, Frame, KernelPenCcpTests, Stream,
+    capimg, fsk_pressure_records, record,
 )
-from tools.check_pen_pressure_oracle import BANK, SCRATCH, STOP, WindowsPenOracle, compare
-from tools.check_pen_signal_oracle import WindowsSignalOracle, bits
+from tools.check_pen_pressure_oracle import SCRATCH, STOP, WindowsPenOracle, compare
+from tools.check_pen_signal_oracle import bits
 from tools.check_pen_window_oracle import (
     AFTER_CCP_DISPATCH, FRAME_AREA, FRAME_INPUT, FSK_CONFIG, FSK_DESCRIPTOR, FSK_FRAME,
     PANEL, PRESSURE_SIGNAL, REPLAY_STATE, SLOT_BASE, SLOT_STRIDE, check_registered_handlers,
@@ -20,7 +21,8 @@ from tools.check_pen_window_oracle import (
 )
 from tools.pen_hasta_prototype import FskTone, encode_hamming16_11_odd
 from tools.read_pen_tuning import (
-    TUNING_FIELDS, carrier_pairs, position_panel_geometry, read_pen_tuning, read_position_panel_config,
+    TUNING_FIELDS, carrier_pairs, position_panel_geometry, read_pen_button_thresholds, read_pen_tuning,
+    read_position_panel_config,
 )
 
 HALF_ORDER = (15, 14, 13, 12, 7, 6, 5, 4), (11, 10, 9, 8, 3, 2, 1, 0)
@@ -58,6 +60,24 @@ class WindowsButtonWireOracle(WindowsPenOracle):
             target = self.base + rva
             cpu.hook_add(UC_HOOK_CODE, callback, begin=target, end=target)
         self.call(0x262C0, SCRATCH, FSK_FRAME, FSK_CONFIG, 0, 0)
+        self.manager = FRAME_AREA + 0x5000
+        self.receiver = FRAME_AREA + 0x7000
+        self.downlink = self.manager + 0x1468
+        self.descriptor = self.receiver + 0x200
+        self.output = self.receiver + 0x300
+        self.thresholds = read_pen_button_thresholds(dll)
+        cpu.mem_write(FRAME_AREA + 0x2CA0, struct.pack("<HH", *self.thresholds))
+        cpu.reg_write(self.reg.UC_ARM64_REG_X19, self.manager - 0x540)
+        cpu.reg_write(self.reg.UC_ARM64_REG_X20, FRAME_AREA)
+        cpu.emu_start(self.base + 0x6C514, self.base + 0x6C544, count=20)
+        compare("native initializer call", cpu.reg_read(self.reg.UC_ARM64_REG_PC), self.base + 0x6C544, ())
+        config = cpu.reg_read(self.reg.UC_ARM64_REG_X4)
+        self.call(0x234C8, self.downlink, config)
+        config, = struct.unpack("<Q", cpu.mem_read(self.downlink + 208, 8))
+        compare("native initialized button thresholds", struct.unpack("<HH", cpu.mem_read(config, 4)),
+                self.thresholds, ())
+        cpu.mem_write(self.manager + 5624, b"\x01")
+        cpu.mem_write(self.manager + 5628, struct.pack("<I", 0xFFFFFFFF))
 
     def clear(self, cpu, _address, _size, _data):
         reg = self.reg
@@ -75,7 +95,7 @@ class WindowsButtonWireOracle(WindowsPenOracle):
     def after_dispatch(self, cpu, _address, _size, _data):
         cpu.reg_write(self.reg.UC_ARM64_REG_PC, STOP)
 
-    def receive(self, block: bytes, role: int, slot: int, cycle: int) -> tuple[list[int], list[int]]:
+    def receive(self, block: bytes, role: int, slot: int, frame_counter: int, cycle: int) -> tuple[list[int], list[int]]:
         cpu = self.cpu
         read_ccp_block(self, block)
         saved_slot = struct.unpack("<I", cpu.mem_read(REPLAY_STATE + SLOT_BASE + slot * SLOT_STRIDE, 4))[0]
@@ -84,8 +104,20 @@ class WindowsButtonWireOracle(WindowsPenOracle):
         compare("native CCP slot and frame role",
                 (saved_slot, cpu.mem_read(FRAME_INPUT + 24, 1)[0]),
                 (0x928, role), (role, slot))
-        compare("native frame cycle counter", struct.unpack("<I", cpu.mem_read(FRAME_INPUT + 0x1310, 4))[0],
+        compare("native general frame counter", struct.unpack("<I", cpu.mem_read(FRAME_INPUT + 0x1310, 4))[0],
+                frame_counter, (role, slot))
+        # Execute the host copy from the assembled frame into the pen
+        # manager input, then the cycle-change branch in that manager.
+        reg = self.reg
+        cpu.reg_write(reg.UC_ARM64_REG_X19, self.receiver - 0x200)
+        cpu.reg_write(reg.UC_ARM64_REG_X20, FRAME_INPUT)
+        cpu.emu_start(self.base + 0x6DAEC, self.base + 0x6DAF4, count=2)
+        compare("manager cycle source", struct.unpack("<I", cpu.mem_read(self.receiver + 24, 4))[0],
                 cycle, (role, slot))
+        cpu.reg_write(reg.UC_ARM64_REG_X0, self.manager)
+        cpu.reg_write(reg.UC_ARM64_REG_X2, self.receiver)
+        cpu.emu_start(self.base + 0xADBC, self.base + 0xADF0, count=20)
+        compare("manager cycle handoff", cpu.reg_read(reg.UC_ARM64_REG_PC), self.base + 0xADF0, (role, slot))
         cpu.mem_write(FSK_FRAME, bytes(96))
         cpu.mem_write(FSK_DESCRIPTOR, bytes(104))
         self.call(0x26830, SCRATCH, FRAME_INPUT, FSK_FRAME, FSK_DESCRIPTOR)
@@ -103,6 +135,19 @@ class WindowsButtonWireOracle(WindowsPenOracle):
                 (8, 0, 0, 0, 3, 0, 0, 0, 1), (slot, cycle))
         native = bytes(cpu.mem_read(PRESSURE_SIGNAL, 40))
         return list(native[32:]), list(struct.unpack_from("<8i", native))
+
+
+    def dispatch(self, expected_half: int) -> tuple[bool, bool, int]:
+        cpu = self.cpu
+        prepared = bytearray(cpu.mem_read(PRESSURE_SIGNAL, 52))
+        prepared[41] = cpu.mem_read(FRAME_INPUT + 30, 1)[0]
+        cpu.mem_write(self.receiver + 228, bytes(prepared))
+        self.call(0xA2A8, self.manager, self.descriptor, self.receiver)
+        compare("native manager half", cpu.mem_read(self.descriptor + 17, 1)[0], expected_half, ())
+        self.call(0x23E08, self.downlink, self.output, self.descriptor)
+        result = cpu.mem_read(self.output, 36)
+        code, = struct.unpack("<I", cpu.mem_read(self.downlink + 200, 4))
+        return bool(result[17]), bool(result[34]), code
 
 
 def general_record(cycle: int) -> bytes:
@@ -132,7 +177,6 @@ def make_half(
 def replay(dll: Path, kernel) -> None:
     tuning = read_pen_tuning(dll)
     oracle = WindowsButtonWireOracle(dll, tuning)
-    dispatcher = WindowsSignalOracle(dll)
     pairs = carrier_pairs(tuning, 4)
     if len(pairs) != 8 or any(None in pair for pair in pairs):
         raise ValueError("expected the OLED project's eight paired button carriers")
@@ -140,51 +184,63 @@ def replay(dll: Path, kernel) -> None:
     for index, pair in enumerate(pairs):
         config.carriers[index][:] = pair
     rng = random.Random(0x26910)
-    state = ButtonState()
+    profile = ButtonProfile(config, *oracle.thresholds)
+    stream = Stream()
+    pairs_seen = messages_seen = windows_seen = 0
+
+    def ingest(block: bytes, scan: int) -> int:
+        report = capimg(scan, [(0xff00, block)])
+        return kernel.g6ts_pen_stream_ingest(ct.byref(stream), report, len(report), ct.byref(profile))
+
     for case in range(512):
         cycle = (0xFFFFFF80 + case) & 0xFFFFFFFF
+        frame_counter = case * 3
         kind = (0x58, 0x80)[case % 2]
         word = encode_hamming16_11_odd(6, bits(case % 64, 6))
         bank = (case >> 1) & 1
         rows, powers = make_half(rng, pairs, word, HALF_ORDER[0], bank)
-        # The preceding raw type-6 window selects the saved mode and primes
-        # the native raw slot router. Both raw type-10 slots inherit mode 3.
-        marker = fsk_pressure_records(rows, powers, [30] * 32, [1] * 8, kind, 0, window_type=6)
-        oracle.receive(general_record(cycle) + record(0x5B, bytes(464)) + b"".join(marker), 0, 0, cycle)
-        windows, halves = [], []
+        marker = fsk_pressure_records(rows, powers, [30] * 32, [1] * 8, kind, 0, window_type=6, cycle=cycle)
+        start = general_record(frame_counter) + record(0x5B, bytes(464)) + b"".join(marker)
+        oracle.receive(start, 0, 0, frame_counter, cycle)
+        compare("kernel cycle marker", ingest(start, frame_counter), 0, (case,))
+        compare("kernel cycle mode", stream.button.mode, 3, (case,))
         for half, order in enumerate(HALF_ORDER):
+            if half == 1 and case % 29 == 0:
+                continue
             rows, powers = make_half(rng, pairs, word, order, bank ^ half)
-            window = (case * 2 + half + 6) & 255
+            # The same window ID can be repeated in the protocol. Windows
+            # still alternates its logical halves for complete same-cycle windows.
+            duplicate = half == 1 and case % 31 == 0
+            window = (case * 2 + (0 if duplicate else half) + 6) & 255
             mode = (case + half) % 4
             thresholds = [rng.randrange(1, 4) for _ in range(8)]
-            block = general_record(cycle) + b"".join(fsk_pressure_records(
+            scan = frame_counter + half + 1
+            block = general_record(scan) + b"".join(fsk_pressure_records(
                 rows, powers, [28 + (row % 5) for row in range(32)], thresholds, kind,
-                window, masks=(case & 1, 1), digital_mode=mode, window_type=10,
+                window, masks=(case & 1, 1), digital_mode=mode, window_type=10, cycle=cycle,
             ))
-            native_bits, strengths = oracle.receive(block, 4, half + 3, cycle)
-            windows.append((native_bits, strengths))
+            native_bits, strengths = oracle.receive(block, 4, 3 if duplicate else half + 3, scan, cycle)
+            valid, decoded, code = oracle.dispatch(half + 6)
+            windows_seen += 1
+            pairs_seen += valid
+            messages_seen += decoded
 
             buffer = ct.create_string_buffer(block)
             frame = Frame()
             result = kernel.g6ts_pen_ccp_parse(buffer, len(block), ct.byref(frame))
-            compare("kernel type-10 raw frame", (4, cycle, mode, True),
-                    (result, frame.frame_counter, frame.digital_receiver_mode, frame.frame_counter_present),
+            compare("kernel type-10 raw frame", (4, cycle, scan, mode, True),
+                    (result, frame.cycle, frame.frame_counter, frame.digital_receiver_mode, frame.frame_counter_present),
                     (case, half))
             symbols = ButtonHalf()
             result = kernel.g6ts_pen_decode_button_half(ct.byref(frame), ct.byref(config), 3, ct.byref(symbols))
             compare("kernel selected carrier symbols",
                     (0, sum(bit << i for i, bit in enumerate(native_bits)), tuple(strengths)),
                     (result, symbols.bits, tuple(symbols.strength)), (case, half))
-            halves.append(symbols)
-
-        dispatcher.downlink_pair(windows, 100, 100, retain_button_state=True)
-        native = dispatcher.cpu.mem_read(BANK, 36)
-        message = ButtonMessage()
-        kernel.g6ts_pen_decode_button(ct.byref(state), ct.byref(halves[0]), ct.byref(halves[1]), 100, 100,
-                                      ct.byref(message))
-        code, = struct.unpack_from("<I", native, 12)
-        compare("button decision after raw FSK", (code, bool(native[34])), (message.code, message.decoded), (case,))
-    print("Button FSK: 1,024 raw type-10 windows and 512 paired messages matched")
+            compare("kernel button ingress", ingest(block, scan), 1, (case, half))
+            compare("native button pairing", (pairs_seen, messages_seen, code, half == 0),
+                    (stream.button_pairs, stream.button_messages, stream.button.state.code, stream.button.expect_second),
+                    (case, half))
+    print(f"Button ingress: {windows_seen:,} raw type-10 windows and {pairs_seen} native pair decisions matched")
 
 
 def main() -> int:
