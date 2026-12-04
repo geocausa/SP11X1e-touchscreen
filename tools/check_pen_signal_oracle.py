@@ -54,10 +54,11 @@ def initialize_panel_position_geometry(oracle: WindowsPenOracle, project_config:
 
 
 class WindowsSignalOracle(WindowsPenOracle):
-    def __init__(self, dll: Path):
+    def __init__(self, dll: Path, ucrt: Path | None = None):
         from unicorn import UC_HOOK_CODE
 
         super().__init__(dll)
+        self.ucrt_pow_entry = self.map_ucrt_pow(ucrt) if ucrt is not None else None
         pow_thunk = self.base + 0x7EB1D0
         self.cpu.hook_add(UC_HOOK_CODE, self.ucrt_pow, begin=pow_thunk, end=pow_thunk)
         before_confidence = self.base + 0x240A4
@@ -65,11 +66,30 @@ class WindowsSignalOracle(WindowsPenOracle):
         self.cpu.hook_add(UC_HOOK_CODE, self.read_downlink_word,
                           begin=before_confidence, end=before_confidence)
 
+    def map_ucrt_pow(self, path: Path) -> int:
+        import pefile
+
+        image = pefile.PE(str(path))
+        if image.FILE_HEADER.Machine != 0xAA64:
+            raise ValueError("expected the installed ARM64 ucrtbase.dll")
+        exports = getattr(getattr(image, "DIRECTORY_ENTRY_EXPORT", None), "symbols", ())
+        export = next((symbol for symbol in exports
+                       if symbol.name == b"pow" and not symbol.forwarder), None)
+        if export is None:
+            raise ValueError("ucrtbase.dll has no local pow implementation")
+        base = 0x280000000
+        self.cpu.mem_map(base, (image.OPTIONAL_HEADER.SizeOfImage + 4095) & ~4095)
+        self.cpu.mem_write(base, image.get_memory_mapped_image(ImageBase=base))
+        return base + export.address
+
     def read_double(self, register: int) -> float:
         return struct.unpack("<d", struct.pack("<Q", self.cpu.reg_read(register)))[0]
 
     def ucrt_pow(self, cpu, _address, _size, _data):
-        # Supply the external UCRT math call. The DLL executes the centroid itself.
+        if self.ucrt_pow_entry is not None:
+            cpu.reg_write(self.reg.UC_ARM64_REG_PC, self.ucrt_pow_entry)
+            return
+        # The host pow is the default when the local ARM64 runtime is unavailable.
         power = math.pow(self.read_double(self.reg.UC_ARM64_REG_D0),
                          self.read_double(self.reg.UC_ARM64_REG_D1))
         cpu.reg_write(self.reg.UC_ARM64_REG_D0, struct.unpack("<Q", struct.pack("<d", power))[0])
@@ -522,9 +542,10 @@ def check_downlink_pairs(oracle: WindowsSignalOracle, rng: random.Random) -> Non
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
+    parser.add_argument("--ucrt", type=Path, help="local ARM64 Windows ucrtbase.dll for the pow import")
     args = parser.parse_args()
     try:
-        oracle = WindowsSignalOracle(args.dll)
+        oracle = WindowsSignalOracle(args.dll, args.ucrt)
         rng = random.Random(0x0C83)
         check_position(oracle, rng)
         check_ring_position(oracle, rng)

@@ -17,8 +17,9 @@ import unittest
 
 from tools.inspect_pen_ccp import DFT_BIN, parse_vendor, position_inputs_from_records, position_tracking_inputs
 from tools.pen_hasta_prototype import (
-    PositionBaseline, PositionTracking, adjust_position_baseline, estimate_provisional_ring_position,
-    estimate_ring_position, position_peak_matches, select_position_edge_mode, select_position_mode,
+    PositionBaseline, PositionTracking, adjust_position_baseline, centroid_3pt_power,
+    estimate_provisional_ring_position, estimate_ring_position, position_peak_matches,
+    scale_pen_antenna_centroid, select_position_edge_mode, select_position_mode,
 )
 
 
@@ -46,6 +47,7 @@ typedef int64_t s64;
     "limits.h": "#include <stdint.h>\n#define U32_MAX UINT32_MAX\n#define S64_MAX INT64_MAX\n",
     "bitops.h": """
 #include <stdint.h>
+#define BIT(n) (1UL << (n))
 #define BIT_ULL(n) (1ULL << (n))
 static inline int fls(unsigned int value)
 {
@@ -81,6 +83,10 @@ static inline uint32_t int_sqrt64(uint64_t value)
 """,
     "math64.h": """
 #include <stdint.h>
+static inline uint64_t div_u64(uint64_t numerator, uint32_t divisor)
+{
+    return numerator / divisor;
+}
 static inline uint64_t div_u64_rem(uint64_t numerator, uint32_t divisor, uint32_t *remainder)
 {
     *remainder = numerator % divisor;
@@ -259,6 +265,12 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.POINTER(RingFit),
         ]
         cls.ccp.g6ts_pen_fit_ring.restype = None
+        cls.ccp.g6ts_pen_fit_tip.argtypes = [
+            ct.POINTER(PositionRow), ct.c_uint8, ct.c_uint32, ct.POINTER(ct.c_int64),
+        ]
+        cls.ccp.g6ts_pen_fit_tip.restype = ct.c_bool
+        cls.ccp.g6ts_pen_scale_position.argtypes = [ct.c_int64, ct.c_uint32, ct.POINTER(ct.c_uint32)]
+        cls.ccp.g6ts_pen_scale_position.restype = ct.c_bool
 
     def parse(self, data):
         buffer = ct.create_string_buffer(data)
@@ -446,6 +458,9 @@ class KernelPenCcpTests(unittest.TestCase):
                 _, state, _ = select_position_mode(inputs.receiver_state, peaks_match, ring_enabled,
                                                   prefer_ring, inputs.banks)
                 native_rows = tuple(actual.primary)
+                if peaks_match:
+                    for bank, row in enumerate(expected[:2]):
+                        self.check_wire_tip_fit(frame, actual.primary[bank], dft, bank, row, limits[bank], case)
                 ring = None
                 if ring_enabled and peaks_match:
                     native_rows += tuple(actual.secondary)
@@ -467,6 +482,35 @@ class KernelPenCcpTests(unittest.TestCase):
                                  if ring is not None else (0, 0))
                 outcomes.add(state)
         self.assertEqual(outcomes, {1, 2, 5, 6})
+
+    def check_wire_tip_fit(self, frame, initial, dft, bank, row, limits, case):
+        raw = Row()
+        index = frame.primary_rows[bank]
+        self.assertEqual(self.ccp.g6ts_pen_ccp_read_row(ct.byref(frame), bank, index, ct.byref(raw)), 0)
+        conditioned = PositionRow.from_buffer_copy(initial)
+        center = initial.peak - initial.first
+        flip_edges = case % 4 < 2
+        baseline = Baseline(center, initial.peak, *limits, False, flip_edges)
+        self.assertEqual(self.ccp.g6ts_pen_subtract_baseline(
+            ct.byref(raw), ct.byref(conditioned), ct.byref(baseline),
+        ), 0)
+
+        samples = dft[f"bank{bank}_bins"][index]
+        powers = tuple(row["powers"])
+        expected_initial = PositionBaseline(samples["real"], samples["imaginary"],
+                                            powers, tuple(row.get("measured_powers", powers)))
+        expected_fit = adjust_position_baseline(expected_initial, row["peak_antenna"], center,
+                                                row["peak_antenna"], limits, flip_edges=flip_edges)
+        self.assertEqual(tuple(conditioned.measured), expected_fit.measured_powers)
+        exponent, = struct.unpack("<f", struct.pack("<f", (0.61, 0.73, 0.89)[case % 3]))
+        expected = centroid_3pt_power(expected_fit.measured_powers, center, initial.peak, exponent)
+        fitted = self.fit_tip(conditioned.measured, initial.peak, center, exponent)
+        if expected < 0.0:
+            self.assertIsNone(fitted)
+        else:
+            self.assertIsNotNone(fitted)
+            self.assertLessEqual(abs(fitted - round(expected * 2**32)), 1)
+            self.assertEqual(self.scale_position(fitted, 407.0), scale_pen_antenna_centroid(expected, 407.0))
 
     def check_wire_ring_fit(self, frame, initial, dft, bank, row, limits, case):
         raw = Row()
@@ -576,3 +620,46 @@ class KernelPenCcpTests(unittest.TestCase):
             self.assertTrue(actual.valid, f"ring case {case}")
             self.assertLessEqual(abs(actual.centroid_q32 - round(expected.centroid * 2**32)), 1,
                                  f"ring case {case}")
+
+    def fit_tip(self, powers, peak, center, exponent):
+        row = PositionRow()
+        row.peak = peak
+        row.measured[:] = powers
+        exponent_bits, = struct.unpack("<I", struct.pack("<f", exponent))
+        centroid = ct.c_int64()
+        valid = self.ccp.g6ts_pen_fit_tip(ct.byref(row), center, exponent_bits, ct.byref(centroid))
+        return centroid.value if valid else None
+
+    def scale_position(self, centroid_q32, scale):
+        scale_bits, = struct.unpack("<I", struct.pack("<f", scale))
+        units = ct.c_uint32()
+        valid = self.ccp.g6ts_pen_scale_position(centroid_q32, scale_bits, ct.byref(units))
+        return units.value if valid else None
+
+    def test_kernel_tip_fit_and_panel_scale(self):
+        rng = random.Random(0x2A5F8)
+        for case in range(4096):
+            peak = rng.randrange(68)
+            center = case % 9
+            exponent, = struct.unpack("<f", struct.pack("<f", rng.uniform(0.5, 2.0)))
+            scale = rng.choice((1.0, 399.11, 1024.0))
+            powers = [rng.getrandbits(32) for _ in range(9)]
+            if case % 11 == 0:
+                powers = [rng.choice((0, 1, 2, 3, 9, 25)) for _ in range(9)]
+            if case % 13 == 0:
+                powers = [powers[0]] * 9
+            expected = centroid_3pt_power(powers, center, peak, exponent)
+            actual = self.fit_tip(powers, peak, center, exponent)
+            if expected < 0:
+                self.assertIsNone(actual, f"tip case {case}")
+                continue
+            self.assertIsNotNone(actual, f"tip case {case}")
+            self.assertLessEqual(abs(actual - round(expected * 2**32)), 1, f"tip case {case}")
+            self.assertEqual(self.scale_position(actual, scale), scale_pen_antenna_centroid(expected, scale),
+                             f"tip case {case}")
+
+        self.assertIsNone(self.fit_tip([1, 2, 3] * 3, 4, 4, 0.0))
+        self.assertIsNone(self.scale_position(-1, 1.0))
+        self.assertIsNone(self.scale_position(2**63 - 1, 2**32))
+        self.assertEqual(self.scale_position(2**31, 1.0), 1)
+        self.assertEqual(self.scale_position(2**31 - 1, 1.0), 0)

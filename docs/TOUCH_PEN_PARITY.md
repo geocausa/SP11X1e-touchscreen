@@ -16,7 +16,7 @@ decoded reports. The live receiver and companion features remain open.
 | Geometry | Feature 0x06 parsed, 46x68 accepted, physical resolution set | Other panels/geometries unsupported; orientation flags are recorded, not a general orientation transform |
 | Power management | OFF by default, asynchronous cold recovery; final Patch 8 cold-booted real `s2idle` + post-wake touch passed (`test7`, 147 ms post-exit init, +1,052 Heat frames, 0 resets); optional SLEEP/warm path | Repeated `s2idle` cycles and battery-draw measurements |
 | Firmware-decoded fallback pen (`Col07`, report 0x01) | No Linux decoding/input path | Descriptor-verified packet layout and live pen test in fallback mode |
-| Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | Kernel position parsing, tracking, power preparation, baseline subtraction and ring fitting. Offline pressure, digital signal, tilt and report formatting components | Tip fitting, tilt, complete report assembly and live tests |
+| Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | Kernel position parsing, tracking, power preparation, baseline subtraction, tip and ring fitting, and conversion to panel units. Offline pressure, digital signal, tilt and report formatting components | Tilt, complete report assembly and live tests |
 | Pen hover/pressure/tilt/barrel/eraser | Kernel input adapter tested with synthetic decoded samples | Live receiver output, caller-supplied panel geometry, live event and lifecycle validation |
 | Pen-aware palm rejection | Finger shape/bezel guards exist; no pen-driven rejection | Valid timestamped pen location/proximity and tested suppression policy |
 | Pen ID, battery, Bluetooth adaptation (`Col05`) | Offline pen ID assembly and preliminary battery parsing | Validate receiver data and battery on hardware, then evaluate host identity and BlueZ/HID integration |
@@ -131,9 +131,13 @@ processor matched the complex residuals and both power arrays in 16,384
 synthetic rows. The kernel also fits the ring before and after conditioning.
 In 16,384 axis comparisons with Windows, it selected the same antennas
 and matched valid positions within one Q32 unit. The replay exercises
-conditioning and fitting after parsing raw windows. The parser, position
-processing and input adapter build against both ARM64 Surface kernel
-trees. Live routing and the standard tip fit remain open.
+conditioning and fitting after parsing raw windows. The standard tip fit
+uses the selected model's exponent and converts its result to panel units
+using local OLED geometry. The installed Windows processor and ARM64 C
+runtime agreed with the kernel on all valid panel coordinates across
+24,576 synthetic axes, including near-flat signals. The parser, position
+processing and input adapter build against both ARM64 Surface kernel trees.
+Live routing remains open.
 
 [`g6ts_pen_input.c`](../src/g6ts_pen_input.c) maps decoded samples to a
 separate direct-input pen device. The caller supplies the oriented panel

@@ -12,10 +12,13 @@
 #define G6TS_F32_MANTISSA_BITS	24
 #define G6TS_F32_FRACTION_MASK	0x7fffff
 #define G6TS_F32_MAX_GAIN	0x4f800000 /* 2^32 */
-#define G6TS_RING_FRACTION_BITS	32
-#define G6TS_RING_AMPLITUDE_BITS	52
+#define G6TS_POSITION_FRACTION_BITS	32
+#define G6TS_POSITION_WEIGHT_BITS	52
 #define G6TS_BASELINE_FRACTION_BITS	55
 #define G6TS_BASELINE_ONE	BIT_ULL(G6TS_BASELINE_FRACTION_BITS)
+#define G6TS_TIP_LOG_BITS	63
+#define G6TS_TIP_LOG_ONE	BIT_ULL(G6TS_TIP_LOG_BITS)
+#define G6TS_TIP_LN2_Q63	0x58b90bfbe8e7bcd6ULL
 
 static u32 g6ts_pen_power(s16 real, s16 imaginary)
 {
@@ -155,7 +158,7 @@ static s64 g6ts_pen_ring_ratio_q32(s32 moment, u32 total)
 	shift = 23 - exponent;
 	sig = div64_u64_rem((u64)magnitude << shift, total, &remainder);
 	sig += remainder * 2 > total || (remainder * 2 == total && (sig & 1));
-	shift = G6TS_RING_FRACTION_BITS - shift;
+	shift = G6TS_POSITION_FRACTION_BITS - shift;
 	sig = shift < 0 ? g6ts_pen_round_shift(sig, -shift) : sig << shift;
 	return moment < 0 ? -(s64)sig : (s64)sig;
 }
@@ -446,7 +449,7 @@ static unsigned __int128 g6ts_pen_fit_amplitude(u32 power)
 
 	if (!power)
 		return 0;
-	fraction = G6TS_RING_AMPLITUDE_BITS - (fls(power) - 1) / 2;
+	fraction = G6TS_POSITION_WEIGHT_BITS - (fls(power) - 1) / 2;
 	root = int_sqrt64(scaled);
 	remainder = scaled - root * root;
 	for (bit = 16; bit < fraction && remainder; bit++) {
@@ -462,7 +465,7 @@ static unsigned __int128 g6ts_pen_fit_amplitude(u32 power)
 	root <<= fraction - bit;
 	root += remainder > root;
 	amplitude = root;
-	return amplitude << (G6TS_RING_AMPLITUDE_BITS - fraction);
+	return amplitude << (G6TS_POSITION_WEIGHT_BITS - fraction);
 }
 
 static __int128 g6ts_pen_fit_power(u32 power)
@@ -478,7 +481,7 @@ static __int128 g6ts_pen_fit_power(u32 power)
 	shift = g6ts_pen_u128_bits(amplitude) - 53;
 	significand = amplitude >> shift;
 	return g6ts_pen_round_f64((__int128)significand * significand) >>
-	       (G6TS_RING_AMPLITUDE_BITS - 2 * shift);
+	       (G6TS_POSITION_WEIGHT_BITS - 2 * shift);
 }
 
 static unsigned int g6ts_pen_ring_center(const u32 *powers)
@@ -514,7 +517,7 @@ static bool g6ts_pen_fit_ratio(__int128 numerator, __int128 denominator, s64 *ra
 		return false;
 	negative = (numerator < 0) != (denominator < 0);
 	dividend = (numerator < 0 ? -numerator : numerator);
-	dividend <<= G6TS_RING_FRACTION_BITS;
+	dividend <<= G6TS_POSITION_FRACTION_BITS;
 	divisor = denominator < 0 ? -denominator : denominator;
 	bit = g6ts_pen_u128_bits(dividend) - g6ts_pen_u128_bits(divisor);
 	if (bit > 63)
@@ -539,7 +542,7 @@ static bool g6ts_pen_ring_centroid(const u32 *powers, unsigned int center,
 				   unsigned int antenna, s64 *centroid)
 {
 	__int128 power[5], baseline, total = 0, moment = 0;
-	s64 origin = (s64)antenna << G6TS_RING_FRACTION_BITS;
+	s64 origin = (s64)antenna << G6TS_POSITION_FRACTION_BITS;
 	s64 offset;
 	int index;
 
@@ -557,7 +560,7 @@ static bool g6ts_pen_ring_centroid(const u32 *powers, unsigned int center,
 	}
 	if (!g6ts_pen_fit_ratio(moment, total, &offset) || offset > S64_MAX - origin)
 		return false;
-	if (origin + offset == -(s64)BIT_ULL(G6TS_RING_FRACTION_BITS))
+	if (origin + offset == -(s64)BIT_ULL(G6TS_POSITION_FRACTION_BITS))
 		return false;
 	*centroid = origin + offset;
 	return true;
@@ -585,4 +588,122 @@ void g6ts_pen_fit_ring(const struct g6ts_pen_position_row *initial,
 		antenna = (u8)antenna;
 	}
 	fit->valid = g6ts_pen_ring_centroid(powers, center, antenna, &fit->centroid_q32);
+}
+
+static u64 g6ts_pen_tip_log_fraction(u32 power, unsigned int exponent)
+{
+	u64 mantissa = (u64)power << (G6TS_TIP_LOG_BITS - exponent);
+	u64 fraction = 0;
+	int bit;
+
+	/* Each squaring exposes the next digit of log2(mantissa). */
+	for (bit = G6TS_TIP_LOG_BITS - 1; bit >= 0 && mantissa != G6TS_TIP_LOG_ONE; bit--) {
+		unsigned __int128 product = mantissa;
+
+		product *= mantissa;
+		mantissa = product >> G6TS_TIP_LOG_BITS;
+		if (product >> 127) {
+			mantissa = product >> (G6TS_TIP_LOG_BITS + 1);
+			fraction |= BIT_ULL(bit);
+		}
+	}
+	return fraction;
+}
+
+static u64 g6ts_pen_tip_mul_q63(u64 left, u64 right)
+{
+	unsigned __int128 product = left;
+
+	return (product * right) >> G6TS_TIP_LOG_BITS;
+}
+
+static u64 g6ts_pen_tip_exp_fraction(u64 fraction)
+{
+	u64 x = g6ts_pen_tip_mul_q63(fraction, G6TS_TIP_LN2_Q63);
+	u64 term = G6TS_TIP_LOG_ONE, sum = term;
+	unsigned int order;
+
+	/* exp(x), where 0 <= x < ln(2). The Q63 terms vanish before order 24. */
+	for (order = 1; term; order++) {
+		term = div_u64(g6ts_pen_tip_mul_q63(term, x), order);
+		sum += term;
+	}
+	return sum;
+}
+
+static __int128 g6ts_pen_tip_weight(u32 power, u32 exponent_bits)
+{
+	unsigned __int128 logarithm, scaled;
+	unsigned int weight_exp, power_exp;
+	u32 mantissa;
+
+	if (!power)
+		return 0;
+	if (exponent_bits == 0x40000000)	/* p = 2 */
+		return (__int128)power << G6TS_POSITION_WEIGHT_BITS;
+	if (exponent_bits == 0x3f800000)	/* p = 1 */
+		return g6ts_pen_fit_amplitude(power);
+
+	power_exp = fls(power) - 1;
+	logarithm = power_exp;
+	logarithm = (logarithm << G6TS_TIP_LOG_BITS) | g6ts_pen_tip_log_fraction(power, power_exp);
+	mantissa = (exponent_bits & G6TS_F32_FRACTION_MASK) | BIT(23);
+	/* The fitted weight is power^(p / 2). */
+	logarithm = (logarithm * mantissa) >> (151 - (exponent_bits >> 23));
+	weight_exp = logarithm >> G6TS_TIP_LOG_BITS;
+	scaled = g6ts_pen_tip_exp_fraction((u64)logarithm & (G6TS_TIP_LOG_ONE - 1));
+	scaled = g6ts_pen_round_f64(scaled);
+	return (scaled << weight_exp) >> (G6TS_TIP_LOG_BITS - G6TS_POSITION_WEIGHT_BITS);
+}
+
+bool g6ts_pen_fit_tip(const struct g6ts_pen_position_row *conditioned,
+		      u8 center, u32 exponent_bits, s64 *centroid)
+{
+	const u32 *powers = conditioned->measured;
+	s64 origin = (s64)conditioned->peak * (s64)BIT_ULL(G6TS_POSITION_FRACTION_BITS);
+	__int128 left, middle, right, baseline, total;
+	s64 offset;
+
+	/* The installed OLED uses normal binary32 exponents in this range. */
+	if (!center || center >= G6TS_PEN_ANTENNAS_PER_ROW - 1 ||
+	    origin < 0 || exponent_bits < 0x3f000000 || exponent_bits > 0x40000000)
+		return false;
+	left = g6ts_pen_tip_weight(powers[center - 1], exponent_bits);
+	middle = g6ts_pen_tip_weight(powers[center], exponent_bits);
+	right = g6ts_pen_tip_weight(powers[center + 1], exponent_bits);
+	baseline = left < middle ? left : middle;
+	if (right < baseline)
+		baseline = right;
+	left = g6ts_pen_round_f64(left - baseline);
+	middle = g6ts_pen_round_f64(middle - baseline);
+	right = g6ts_pen_round_f64(right - baseline);
+	total = g6ts_pen_round_f64(g6ts_pen_round_f64(left + middle) + right);
+	if (!g6ts_pen_fit_ratio(right - left, total, &offset) || origin + offset < 0)
+		return false;
+	*centroid = origin + offset;
+	return true;
+}
+
+bool g6ts_pen_scale_position(s64 centroid, u32 scale_bits, u32 *logical)
+{
+	unsigned __int128 scaled, half = 1;
+	unsigned int exponent, shift;
+	u32 mantissa;
+
+	exponent = scale_bits >> 23;
+	if (centroid < 0 || !exponent || scale_bits > G6TS_F32_MAX_GAIN)
+		return false;
+	shift = G6TS_POSITION_FRACTION_BITS + 150 - exponent;
+	if (shift >= 89) {
+		*logical = 0;
+		return true;
+	}
+	mantissa = (scale_bits & G6TS_F32_FRACTION_MASK) | BIT(23);
+	scaled = centroid;
+	scaled *= mantissa;
+	scaled = g6ts_pen_round_f64(scaled + (half << (shift - 1))) >> shift;
+	if (scaled > U32_MAX)
+		return false;
+	*logical = scaled;
+	return true;
 }

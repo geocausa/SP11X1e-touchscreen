@@ -166,8 +166,11 @@ def main() -> int:
         tuning = read_pen_tuning(args.dll)
         receiver = read_position_receiver_config(args.dll)
         exponents = [standard_position_exponents(receiver, model) for model in range(4)]
+        exponent_bits = [tuple(struct.unpack("<2I", struct.pack("<2f", *mode)) for mode in modes)
+                         for modes in exponents]
         panel = read_position_panel_config(args.dll)
         geometry = position_panel_geometry(panel)
+        scales = geometry.scales()
         edge_gains = read_position_edge_gains(args.dll)
         edge_gain_bits = tuple(tuple(struct.unpack("<2I", struct.pack("<2f", *pair)) for pair in banks)
                                for banks in edge_gains)
@@ -178,13 +181,16 @@ def main() -> int:
             "standard_position_exponents_by_mode": dict(enumerate(exponents[0])),
             "standard_position_exponents_by_model": {
                 model: dict(enumerate(modes)) for model, modes in enumerate(exponents)},
+            "standard_position_exponent_bits_by_model": {
+                model: dict(enumerate(modes)) for model, modes in enumerate(exponent_bits)},
             "standard_tilt_margins": dict(zip(("ring", "tip"), standard_tilt_margins(receiver))),
             "position_edge_gains_by_mode": dict(enumerate(edge_gains)),
             "position_edge_gain_bits_by_mode": dict(enumerate(edge_gain_bits)),
             "position_edge_thresholds": {"upper": upper_edge_threshold, "lower": lower_edge_threshold},
             "position_prefer_ring": position_prefers_ring(receiver),
             "position_report_geometry": asdict(position_report_geometry(panel)),
-            "position_panel_geometry": {**asdict(geometry), "scales": geometry.scales()}}
+            "position_panel_geometry": {**asdict(geometry), "scales": scales,
+                                        "scale_bits": struct.unpack("<2I", struct.pack("<2f", *scales))}}
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     print(json.dumps(result, indent=2))

@@ -978,6 +978,7 @@ def check_pressure_masks(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
+    parser.add_argument("--ucrt", type=Path, help="local ARM64 Windows ucrtbase.dll for the pow import")
     args = parser.parse_args()
     try:
         oracle = WindowsPenOracle(args.dll)
@@ -1019,7 +1020,7 @@ def main() -> int:
         panel_config = read_position_panel_config(args.dll)
         receiver_config = read_position_receiver_config(args.dll)
         check_position_tracking_from_wire(oracle, panel_config, receiver_config)
-        signal = WindowsSignalOracle(args.dll)
+        signal = WindowsSignalOracle(args.dll, args.ucrt)
         check_position_rows(oracle, signal, WindowsReportOracle(args.dll), rng,
                             receiver_config, read_position_edge_gains(args.dll),
                             read_position_edge_thresholds(args.dll),

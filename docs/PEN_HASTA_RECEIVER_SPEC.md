@@ -407,6 +407,17 @@ Given a peak antenna index `k_peak` and local squared-power samples `P[i]` along
    - If `S == 0`, return invalid (`-1.0`); else:
      `pos = ((k_peak - 1) * w_L + k_peak * w_C + (k_peak + 1) * w_R) / S`
 
+   The kernel evaluates fractional powers with integer arithmetic and uses
+   measured, baseline-conditioned samples for this fit. The local tuning
+   exporter supplies `standard_position_exponent_bits_by_model` and the
+   two `position_panel_geometry.scale_bits` encodings. The Windows
+   oracle tools accept `--ucrt` with the installed ARM64
+   `Windows/System32/ucrtbase.dll` to execute the original `pow`
+   import. Across 16,384 ordinary and 8,192 deliberately near-flat
+   synthetic axes, the kernel matched Windows validity and integer panel
+   coordinates. The largest near-flat difference before scaling was
+   962 Q32 units, or about 0.000000224 antenna intervals.
+
 2. **5-Point Squared-Amplitude Interior Ring Centroid:**
    From a 9-sample local amplitude window `a[0..8]`, compute `s[i] = a[i]^2`, take the 5-sample window around center `c` (`c-2..c+2`), subtract outer-edge baseline `base = min(s[c-2], s[c+2])`:
    - `w_m = s[c + m] - base` for `m in {-2, -1, 0, +1, +2}`
