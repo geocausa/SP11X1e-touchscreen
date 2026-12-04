@@ -167,6 +167,15 @@ class Tracker(ct.Structure):
     ]
 
 
+class Stream(ct.Structure):
+    _fields_ = [
+        ("tracker", Tracker), ("position_windows", ct.c_uint64), ("pressure_windows", ct.c_uint64),
+        ("lift_windows", ct.c_uint64), ("malformed_reports", ct.c_uint64),
+        ("last_position_scan", ct.c_uint16), ("last_pressure_scan", ct.c_uint16),
+        ("evidence", ct.c_uint8 * 2), ("ring", ct.c_int),
+    ]
+
+
 class PositionTuning(ct.Structure):
     _fields_ = [
         ("upper_threshold", ct.c_uint32),
@@ -288,6 +297,11 @@ def record(kind, value=b"", flags=0):
     return struct.pack("<BBH", kind, flags, len(value)) + value
 
 
+def capimg(scan, sections, padding=b""):
+    payload = b"".join(struct.pack("<IHB", len(body) + 7, kind, 0) + body for kind, body in sections)
+    return struct.pack("<HIHB", scan, len(payload) + 7, 0, 0) + payload + padding
+
+
 def position_records(rng, kind, window_type, bins, window, chip):
     jnr_size, jnr_offset = (96, 54) if kind == 0x58 else (100, 60)
     jnr = bytearray(jnr_size)
@@ -351,7 +365,7 @@ class KernelPenCcpTests(unittest.TestCase):
             *CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
             "-I", str(scratch), str(SRC / "g6ts_pen_ccp.c"), str(SRC / "g6ts_pen_position.c"),
             str(SRC / "g6ts_pen_pressure.c"), str(SRC / "g6ts_pen_tilt.c"),
-            str(SRC / "g6ts_pen_report.c"), "-o", str(library),
+            str(SRC / "g6ts_pen_report.c"), str(SRC / "g6ts_pen_stream.c"), "-o", str(library),
         ], check=True)
         cls.ccp = ct.CDLL(str(library))
         cls.ccp.g6ts_pen_ccp_parse.argtypes = [ct.c_void_p, ct.c_size_t, ct.POINTER(Frame)]
@@ -419,6 +433,10 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.POINTER(PenReportEvent),
         ]
         cls.ccp.g6ts_pen_build_report.restype = None
+        cls.ccp.g6ts_pen_stream_ingest.argtypes = [ct.POINTER(Stream), ct.c_void_p, ct.c_size_t]
+        cls.ccp.g6ts_pen_stream_ingest.restype = ct.c_int
+        cls.ccp.g6ts_pen_stream_reset.argtypes = [ct.POINTER(Stream)]
+        cls.ccp.g6ts_pen_stream_reset.restype = None
 
     def parse(self, data):
         buffer = ct.create_string_buffer(data)
@@ -1086,3 +1104,42 @@ class KernelPenCcpTests(unittest.TestCase):
             last_scan = result.next_scan_time
             previous = expected
         self.assertEqual(flags, {0, 1, 3, 5, 7, 9, 17, 25})
+
+    def stream_ingest(self, state, data):
+        buffer = ct.create_string_buffer(data)
+        return self.ccp.g6ts_pen_stream_ingest(ct.byref(state), buffer, len(data))
+
+    def test_kernel_stream_routes_complete_heat_reports_and_resets_on_lift(self):
+        state = Stream()
+        touch = (0x0100, bytes(32))
+        nsr = (0xff00, record(0x04, bytes((1, 0, 0, 0, 44, 0, 0, 0))))
+        lift = (0xff00, record(0x63, b"\x01\x00\x00\x00"))
+        records = position_records(random.Random(12), 0x58, 7, 2, 12, 1)
+        jnr = bytearray(96)
+        jnr[54] = 1
+        records[0] = record(0x58, jnr)
+        position = (0xff00, b"".join(records))
+        pressure = (0xff00, b"".join(pressure_records([[0] * 6, [1] * 6], (0x3f, 0x3f), 0x80, 13, 6)))
+        self.assertEqual(self.stream_ingest(state, capimg(10, [touch, nsr], capimg(10, [position]))), 0)
+        self.assertEqual((state.position_windows, state.pressure_windows), (0, 0))
+        self.assertEqual(self.stream_ingest(state, capimg(12, [touch, position, pressure])), 2)
+        self.assertEqual((state.position_windows, state.pressure_windows, state.lift_windows), (1, 1, 0))
+        self.assertEqual((state.last_position_scan, state.last_pressure_scan), (12, 12))
+        self.assertEqual(tuple(state.tracker.hold), (20, 0))
+        self.assertNotEqual(state.ring, 0)
+        self.assertEqual(self.stream_ingest(state, capimg(13, [nsr, lift])), 1)
+        self.assertEqual((state.last_position_scan, state.last_pressure_scan, state.ring), (0, 0, 0))
+        self.assertEqual(tuple(state.tracker.hold), (0, 0))
+        self.assertEqual((state.position_windows, state.pressure_windows, state.lift_windows), (1, 1, 1))
+
+        self.assertEqual(self.stream_ingest(state, capimg(14, [position])), 1)
+        broken_vendor = capimg(15, [position, (0xff00, b"\x63\0\x04\0")])
+        broken_envelope = bytearray(capimg(16, [pressure, touch]))
+        struct.pack_into("<I", broken_envelope, len(broken_envelope) - 39, 4096)
+        for broken in (broken_vendor, bytes(broken_envelope), b""):
+            self.assertLess(self.stream_ingest(state, broken), 0)
+            self.assertEqual((state.position_windows, state.pressure_windows, state.lift_windows), (2, 1, 1))
+            self.assertEqual((state.last_position_scan, state.last_pressure_scan, state.ring), (0, 0, 0))
+        self.assertEqual(state.malformed_reports, 3)
+        self.ccp.g6ts_pen_stream_reset(ct.byref(state))
+        self.assertEqual(state.malformed_reports, 3)

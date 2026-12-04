@@ -16,7 +16,7 @@ decoded reports. The live receiver and companion features remain open.
 | Geometry | Feature 0x06 parsed, 46x68 accepted, physical resolution set | Other panels/geometries unsupported; orientation flags are recorded, not a general orientation transform |
 | Power management | OFF by default, asynchronous cold recovery; final Patch 8 cold-booted real `s2idle` + post-wake touch passed (`test7`, 147 ms post-exit init, +1,052 Heat frames, 0 resets); optional SLEEP/warm path | Repeated `s2idle` cycles and battery-draw measurements |
 | Firmware-decoded fallback pen (`Col07`, report 0x01) | No Linux decoding/input path | Descriptor-verified packet layout and live pen test in fallback mode |
-| Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | Kernel tip and ring fitting, tilt, frequency pressure and selected-carrier pressure decoding. Report assembly from prepared receiver fields | Live receiver state and routing, alternate carrier paths and hardware tests |
+| Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | Isolated driver variant routes pen windows from the finger driver's receive path. Kernel tip and ring fitting, tilt, pressure and report assembly from prepared fields | Contact and tool state, alternate carrier paths and hardware tests |
 | Pen hover/pressure/tilt/barrel/eraser | Kernel input adapter tested with synthetic decoded samples | Live receiver output, caller-supplied panel geometry, live event and lifecycle validation |
 | Pen-aware palm rejection | Finger shape/bezel guards exist; no pen-driven rejection | Valid timestamped pen location/proximity and tested suppression policy |
 | Pen ID, battery, Bluetooth adaptation (`Col05`) | Offline pen ID assembly and preliminary battery parsing | Validate receiver data and battery on hardware, then evaluate host identity and BlueZ/HID integration |
@@ -137,7 +137,12 @@ using local OLED geometry. The installed Windows processor and ARM64 C
 runtime agreed with the kernel on all valid panel coordinates across
 24,576 synthetic axes, including near-flat signals. The parser, position
 processing and input adapter build against both ARM64 Surface kernel trees.
-Live routing remains open.
+The [experimental ingress variant](../native-heat/README.md) routes these
+windows from the production driver's Col02 receive path and records their
+counts and scan times in `pen_stream_stats`. Tests cover mixed finger and
+pen sections, pen-only reports, lift and report validation. The variant
+builds as a separate ARM64 module. The native contact and tool state
+still need to drive the Linux pen reports.
 
 [`g6ts_pen_tilt.c`](../src/g6ts_pen_tilt.c) refits the ring on both axes,
 checks the two panel margins and calculates polar tilt and azimuth in

@@ -1,0 +1,40 @@
+--- a/mshw0485_touch_core.c
++++ b/mshw0485_touch_core.c
+@@ -27,0 +28 @@
++#include "g6ts_pen_stream.h"
+@@ -249,0 +251 @@
++	struct g6ts_pen_stream pen_stream;
+@@ -372 +374 @@
+-			    "profile=production-v1\n"
++			    "profile=native-heat-ingress\n"
+@@ -458,0 +461,20 @@
++static ssize_t pen_stream_stats_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct g6ts *ts = dev_get_drvdata(dev);
++	const struct g6ts_pen_stream *pen = &ts->pen_stream;
++	ssize_t count;
++
++	mutex_lock(&ts->io_lock);
++	count = sysfs_emit(buf,
++			   "position_windows=%llu\npressure_windows=%llu\n"
++			   "lift_windows=%llu\nmalformed_reports=%llu\n"
++			   "last_position_scan=%u\nlast_pressure_scan=%u\n",
++			   pen->position_windows, pen->pressure_windows,
++			   pen->lift_windows, pen->malformed_reports,
++			   pen->last_position_scan, pen->last_pressure_scan);
++	mutex_unlock(&ts->io_lock);
++	return count;
++}
++static DEVICE_ATTR_RO(pen_stream_stats);
++
+@@ -460,0 +483 @@
++	&dev_attr_pen_stream_stats.attr,
+@@ -2163,0 +2187 @@
++	g6ts_pen_stream_reset(&ts->pen_stream);
+@@ -2203,0 +2228,2 @@
++		if (!ret || ret == -ENOENT)
++			g6ts_pen_stream_ingest(&ts->pen_stream, payload, ts->last_content_len);
+@@ -2907 +2933 @@
+-		 "touch controller initialization scheduled profile=production-v1\n");
++		 "touch controller initialization scheduled profile=native-heat-ingress\n");
