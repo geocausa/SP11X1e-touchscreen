@@ -163,10 +163,18 @@ centidegree. Connecting live receiver state to this builder remains open.
 
 [`g6ts_pen_lifecycle.c`](../src/g6ts_pen_lifecycle.c) handles the prepared
 proximity gate, six receiver phases, and the loss and suspension counters.
-The installed Windows receiver matched 53,760 prepared inputs and 16,384
-sequential updates. The tests supply the movement-check result. Live
-movement qualification, contact and tool field construction, and report
-dispatch remain open.
+[`g6ts_pen_motion.c`](../src/g6ts_pen_motion.c) checks the initial position
+and then predicts motion from elapsed frames and the last accepted
+velocity. The gate uses the installed OLED project's radii and speed gain,
+read locally by `tools/read_pen_tuning.py`. The kernel uses integer
+arithmetic to reproduce the processor's single-precision calculations.
+The installed Windows receiver matched 32,768 sequential movement
+decisions and stored states, and 16,384 prepared samples that ran through
+both movement and lifecycle. Run that comparison with
+`python -m tests.replay_pen_motion /path/to/TouchPenProcessor0C83.dll`
+in an environment with Unicorn. Supplying the native qualifiers and
+adjusted coordinates from live HEAT, assembling the contact and tool
+fields, and dispatching reports to Linux input remain open.
 
 [`g6ts_pen_pressure.c`](../src/g6ts_pen_pressure.c) consumes the two banks
 of a type-11 pressure window. It reuses each bank's cached index when

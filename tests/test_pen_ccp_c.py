@@ -52,7 +52,7 @@ typedef int64_t s64;
     "overflow.h": "#define check_sub_overflow(a, b, out) __builtin_sub_overflow(a, b, out)\n",
     "errno.h": "".join(f"#define {name} {getattr(errno, name)}\n"
                      for name in ("EINVAL", "EMSGSIZE", "ENODATA", "EPROTO")),
-    "limits.h": "#include <stdint.h>\n#define U32_MAX UINT32_MAX\n#define S64_MAX INT64_MAX\n",
+    "limits.h": "#include <stdint.h>\n#define U32_MAX UINT32_MAX\n#define S32_MAX INT32_MAX\n#define S32_MIN INT32_MIN\n#define S64_MAX INT64_MAX\n",
     "bitops.h": """
 #include <stdint.h>
 #define BIT(n) (1UL << (n))
@@ -178,6 +178,21 @@ class Stream(ct.Structure):
 
 class Lifecycle(ct.Structure):
     _fields_ = [("loss", ct.c_uint32), ("suspension", ct.c_uint32), ("phase", ct.c_int)]
+
+
+class PenMotion(ct.Structure):
+    _fields_ = [("x", ct.c_int32), ("y", ct.c_int32),
+                ("velocity_x", ct.c_uint32), ("velocity_y", ct.c_uint32),
+                ("last_frame", ct.c_uint8), ("anchored", ct.c_bool)]
+
+
+class MotionTuning(ct.Structure):
+    _fields_ = [("initial_radius", ct.c_uint16), ("base_radius", ct.c_uint16),
+                ("speed_gain", ct.c_uint32)]
+
+
+class PenTracking(ct.Structure):
+    _fields_ = [("lifecycle", Lifecycle), ("motion", PenMotion), ("frame", ct.c_uint8)]
 
 
 class LifecycleTiming(ct.Structure):
@@ -385,7 +400,7 @@ class KernelPenCcpTests(unittest.TestCase):
             "-I", str(scratch), str(SRC / "g6ts_pen_ccp.c"), str(SRC / "g6ts_pen_position.c"),
             str(SRC / "g6ts_pen_pressure.c"), str(SRC / "g6ts_pen_tilt.c"),
             str(SRC / "g6ts_pen_report.c"), str(SRC / "g6ts_pen_stream.c"),
-            str(SRC / "g6ts_pen_lifecycle.c"), "-o", str(library),
+            str(SRC / "g6ts_pen_lifecycle.c"), str(SRC / "g6ts_pen_motion.c"), "-o", str(library),
         ], check=True)
         cls.ccp = ct.CDLL(str(library))
         cls.ccp.g6ts_pen_ccp_parse.argtypes = [ct.c_void_p, ct.c_size_t, ct.POINTER(Frame)]
@@ -461,6 +476,16 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.POINTER(Lifecycle), ct.POINTER(LifecycleTiming), ct.POINTER(LifecycleSample),
         ]
         cls.ccp.g6ts_pen_lifecycle_update.restype = ct.c_bool
+        cls.ccp.g6ts_pen_motion_update.argtypes = [
+            ct.POINTER(PenMotion), ct.POINTER(MotionTuning), ct.c_bool,
+            ct.c_uint8, ct.c_int32, ct.c_int32,
+        ]
+        cls.ccp.g6ts_pen_motion_update.restype = ct.c_bool
+        cls.ccp.g6ts_pen_lifecycle_track.argtypes = [
+            ct.POINTER(PenTracking), ct.POINTER(LifecycleTiming), ct.POINTER(MotionTuning),
+            ct.POINTER(LifecycleSample), ct.c_int32, ct.c_int32,
+        ]
+        cls.ccp.g6ts_pen_lifecycle_track.restype = ct.c_bool
 
     def parse(self, data):
         buffer = ct.create_string_buffer(data)
@@ -1195,3 +1220,47 @@ class KernelPenCcpTests(unittest.TestCase):
         for position, near, role, restrict, motion, expected in seq:
             self.assertEqual(self.lifecycle_update(state, timing,
                              (1, 0, role, 6, position, 0, False, near, restrict, motion)), expected)
+
+    def test_kernel_pen_motion_gate_uses_strict_radius_and_skipped_frames(self):
+        state = PenMotion()
+        config = MotionTuning(10, 5, 0x3F000000)
+
+        def update(waiting, frame, x, y):
+            return self.ccp.g6ts_pen_motion_update(ct.byref(state), ct.byref(config), waiting, frame, x, y)
+
+        self.assertTrue(update(True, 254, 100, 100))
+        self.assertTrue(state.anchored)
+        self.assertFalse(update(False, 255, 106, 108))
+        self.assertEqual((state.x, state.y, state.last_frame, state.anchored), (100, 100, 254, True))
+        self.assertTrue(update(False, 0, 108, 100))
+        self.assertEqual((state.velocity_x, state.velocity_y, state.anchored), (0x40800000, 0, False))
+        # Predict 120 after three frames. The radius is 5 + trunc(4 * 0.5) = 7.
+        self.assertFalse(update(False, 3, 127, 100))
+        self.assertEqual((state.x, state.last_frame), (108, 0))
+        self.assertTrue(update(False, 3, 126, 100))
+        self.assertEqual((state.x, state.velocity_x), (126, 0x40C00000))
+        self.assertTrue(update(False, 3, 127, 100))
+        self.assertEqual((state.velocity_x, state.velocity_y), (0x7F800000, 0x7FC00000))
+        self.assertTrue(update(True, 4, -10, -20))
+        self.assertEqual((state.velocity_x, state.velocity_y, state.anchored), (0, 0, True))
+
+    def test_kernel_pen_tracking_does_not_use_lift_or_idle_as_motion_anchors(self):
+        state = PenTracking()
+        state.frame = 254
+        config = MotionTuning(10, 5, 0x3F000000)
+        timing = LifecycleTiming(2, 3, 4, 3, 5)
+
+        def update(role, x):
+            sample = LifecycleSample(1, 0, role, 6, 0, 0, False, True, False, False)
+            return self.ccp.g6ts_pen_lifecycle_track(ct.byref(state), ct.byref(timing), ct.byref(config),
+                                                    ct.byref(sample), x, 0)
+
+        self.assertTrue(update(0, 100))
+        self.assertEqual((state.frame, state.motion.last_frame), (255, 255))
+        self.assertFalse(update(8, 999))
+        self.assertEqual((state.frame, state.motion.x, state.lifecycle.phase), (0, 100, 1))
+        self.assertFalse(update(7, 999))
+        self.assertEqual((state.frame, state.motion.x, state.lifecycle.phase), (1, 100, 0))
+        self.assertTrue(update(0, 110))
+        self.assertEqual((state.frame, state.motion.x, state.motion.last_frame, state.motion.anchored),
+                         (2, 110, 2, True))

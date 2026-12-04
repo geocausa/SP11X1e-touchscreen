@@ -23,8 +23,8 @@ from tools.pen_hasta_prototype import (
     prepare_pen_sample, scale_pen_antenna_centroid, standard_tilt_from_ring,
 )
 from tools.read_pen_tuning import (
-    position_panel_geometry, position_report_geometry, read_pen_lifecycle_timing, read_position_panel_config,
-    read_position_receiver_config, standard_tilt_margins,
+    position_panel_geometry, position_report_geometry, read_pen_lifecycle_timing, read_pen_motion_tuning,
+    read_position_panel_config, read_position_receiver_config, standard_tilt_margins,
 )
 
 
@@ -44,32 +44,38 @@ class WindowsReportOracle(WindowsPenOracle):
         self.use_native_project = False
         self.use_prepared_centroids = False
         self.cpu.hook_add(UC_HOOK_CODE, self.use_supplied_centroids, begin=centroid, end=centroid)
+        self.capture_lifecycle = False
         self.lifecycle_motion: bool | None = None
         for rva in (0x11B58, 0x12B68, 0x12D0C, 0x12D1C):
             target = self.base + rva
             self.cpu.hook_add(UC_HOOK_CODE, self.lifecycle_boundary, begin=target, end=target)
 
     def lifecycle_boundary(self, cpu, address, _size, _data):
-        if self.lifecycle_motion is None:
+        if not self.capture_lifecycle:
             return
         reg = self.reg
         if address == self.base + 0x11B58:
-            cpu.reg_write(reg.UC_ARM64_REG_W0, self.lifecycle_motion)
-            cpu.reg_write(reg.UC_ARM64_REG_PC, cpu.reg_read(reg.UC_ARM64_REG_LR))
+            if self.lifecycle_motion is not None:
+                cpu.reg_write(reg.UC_ARM64_REG_W0, self.lifecycle_motion)
+                cpu.reg_write(reg.UC_ARM64_REG_PC, cpu.reg_read(reg.UC_ARM64_REG_LR))
         else:
             cpu.reg_write(reg.UC_ARM64_REG_PC, STOP)
 
     def lifecycle_update(
         self, phase: int, loss: int, suspension: int, timing: tuple[int, ...],
         mode: int, proximity_mode: int, role: int, frame_kind: int, position: int,
-        qualifier: int, alternate: bool, proximity: bool, restrict: bool, motion: bool,
+        qualifier: int, alternate: bool, proximity: bool, restrict: bool, motion: bool | None,
+        *, state: bytearray | None = None, xy: tuple[int, int] = (0, 0),
+        adjustment: tuple[int, int] = (0, 0),
     ) -> tuple[int, int, int, bool]:
         """Run native proximity gating and phase transitions through output preparation."""
-        lifecycle = bytearray(72)
+        lifecycle = bytearray(72) if state is None else state
         struct.pack_into("<QII12xI", lifecycle, 8, CONFIG, loss, suspension, phase)
         self.cpu.mem_write(STATE, bytes(lifecycle))
         self.cpu.mem_write(CONFIG + 32, bytes(timing))
         prepared = bytearray(176)
+        struct.pack_into("<ii", prepared, 84, *xy)
+        struct.pack_into("<ii", prepared, 100, *adjustment)
         prepared[112:114] = bytes((role, frame_kind))
         struct.pack_into("<I", prepared, 116, mode)
         prepared[125:127] = bytes((qualifier, position))
@@ -78,15 +84,18 @@ class WindowsReportOracle(WindowsPenOracle):
         struct.pack_into("<I", prepared, 164, proximity_mode)
         self.cpu.mem_write(WINDOW, bytes(prepared))
         self.lifecycle_motion = motion
+        self.capture_lifecycle = True
         try:
             self.call(0x12980, STATE, BANK, WINDOW, TEMP)
         finally:
+            self.capture_lifecycle = False
             self.lifecycle_motion = None
-        losses, suspensions, next_phase = struct.unpack("<II12xI", self.cpu.mem_read(STATE + 16, 24))
+        lifecycle[:] = self.cpu.mem_read(STATE, len(lifecycle))
+        losses, suspensions, next_phase = struct.unpack_from("<II12xI", lifecycle, 16)
         present = bool(self.cpu.reg_read(self.reg.UC_ARM64_REG_W23) & 1)
         return next_phase, losses, suspensions, present
 
-    def lifecycle_timing(self, panel: bytes) -> tuple[int, ...]:
+    def lifecycle_config(self, panel: bytes) -> bytes:
         """Trace the installed project into the lifecycle initializer."""
         project = SCRATCH + 0x6000
         reg = self.reg
@@ -100,7 +109,13 @@ class WindowsReportOracle(WindowsPenOracle):
         source = self.cpu.reg_read(reg.UC_ARM64_REG_X3)
         self.call(0x11A38, STATE, WINDOW, source)
         pointer, = struct.unpack("<Q", self.cpu.mem_read(STATE + 8, 8))
-        return tuple(self.cpu.mem_read(pointer + 32, 5))
+        return bytes(self.cpu.mem_read(pointer, 48))
+
+    def lifecycle_timing(self, panel: bytes) -> tuple[int, ...]:
+        return tuple(self.lifecycle_config(panel)[32:37])
+
+    def lifecycle_motion_tuning(self, panel: bytes) -> tuple[int, int, int]:
+        return struct.unpack_from("<HHI", self.lifecycle_config(panel), 40)
 
     def use_supplied_centroids(self, cpu, _address, _size, _data):
         # The synthetic fixture supplies already computed tip and ring centroids.
@@ -377,6 +392,8 @@ def main() -> int:
         oracle = WindowsReportOracle(args.dll, args.ucrt)
         compare("installed lifecycle timing", oracle.lifecycle_timing(read_position_panel_config(args.dll)),
                 read_pen_lifecycle_timing(args.dll), ())
+        compare("installed lifecycle motion tuning", oracle.lifecycle_motion_tuning(read_position_panel_config(args.dll)),
+                read_pen_motion_tuning(args.dll), ())
         check_prepared_sample_reports(oracle)
         check_report(oracle)
         check_polar_angles(oracle)

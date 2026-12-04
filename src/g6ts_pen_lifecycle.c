@@ -74,25 +74,28 @@ static enum g6ts_pen_phase g6ts_pen_next_phase(struct g6ts_pen_lifecycle *state,
 	return state->phase;
 }
 
-bool g6ts_pen_lifecycle_update(struct g6ts_pen_lifecycle *state,
-			       const struct g6ts_pen_lifecycle_timing *timing,
-			       const struct g6ts_pen_lifecycle_sample *sample)
+static bool g6ts_pen_may_track(const struct g6ts_pen_lifecycle_sample *sample)
 {
-	bool present = sample->proximity && sample->motion_accepted;
+	if (!sample->proximity || sample->role == G6TS_PEN_LIFT_ROLE ||
+	    sample->role == G6TS_PEN_IDLE_ROLE)
+		return false;
+	return !sample->restrict_proximity || sample->proximity_mode == 1 ||
+	       (sample->role && sample->role != G6TS_PEN_PRESSURE_ROLE);
+}
+
+static bool g6ts_pen_lifecycle_advance(struct g6ts_pen_lifecycle *state,
+				       const struct g6ts_pen_lifecycle_timing *timing,
+				       const struct g6ts_pen_lifecycle_sample *sample,
+				       bool present)
+{
 	u8 qualifier;
 
 	if (sample->role == G6TS_PEN_LIFT_ROLE) {
 		state->phase = G6TS_PEN_WAIT;
 		return false;
 	}
-	if (sample->role == G6TS_PEN_IDLE_ROLE) {
-		if (state->phase == G6TS_PEN_WAIT)
-			return false;
-		present = false;
-	}
-	if (sample->restrict_proximity && sample->proximity_mode != 1 &&
-	    (!sample->role || sample->role == G6TS_PEN_PRESSURE_ROLE))
-		present = false;
+	if (sample->role == G6TS_PEN_IDLE_ROLE && state->phase == G6TS_PEN_WAIT)
+		return false;
 
 	qualifier = present ? sample->qualifier : G6TS_PEN_REJECTED;
 	if (qualifier < 2) {
@@ -108,4 +111,28 @@ bool g6ts_pen_lifecycle_update(struct g6ts_pen_lifecycle *state,
 	}
 	state->phase = g6ts_pen_next_phase(state, timing, sample, qualifier);
 	return present;
+}
+
+bool g6ts_pen_lifecycle_update(struct g6ts_pen_lifecycle *state,
+			       const struct g6ts_pen_lifecycle_timing *timing,
+			       const struct g6ts_pen_lifecycle_sample *sample)
+{
+	bool present = g6ts_pen_may_track(sample) && sample->motion_accepted;
+
+	return g6ts_pen_lifecycle_advance(state, timing, sample, present);
+}
+
+bool g6ts_pen_lifecycle_track(struct g6ts_pen_tracking *state,
+			      const struct g6ts_pen_lifecycle_timing *timing,
+			      const struct g6ts_pen_motion_tuning *motion,
+			      const struct g6ts_pen_lifecycle_sample *sample,
+			      s32 x, s32 y)
+{
+	bool waiting = state->lifecycle.phase == G6TS_PEN_WAIT;
+	bool present;
+
+	state->frame++;
+	present = g6ts_pen_may_track(sample) &&
+		  g6ts_pen_motion_update(&state->motion, motion, waiting, state->frame, x, y);
+	return g6ts_pen_lifecycle_advance(&state->lifecycle, timing, sample, present);
 }
