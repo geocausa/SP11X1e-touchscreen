@@ -22,8 +22,8 @@ if __package__ in (None, ""):
 from tools.analyze_spb_etw_csv import iter_buffers
 from tools.pen_hasta_prototype import (
     FskTone, PositionEvidence, PositionTracking, SlotAllocator, decode_pressure_fsk,
-    parse_ccp_magnitude_section, position_peak_matches, position_row_powers, select_position_edge_mode,
-    select_position_mode,
+    estimate_provisional_ring_position, parse_ccp_magnitude_section, position_peak_matches,
+    position_row_powers, select_position_edge_mode, select_position_mode,
 )
 
 HEAT_REPORT_IDS = frozenset((0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x12, 0x1A, 0x1C))
@@ -522,7 +522,15 @@ def replay_windows(
                         )
                         mode, x_state, y_state = select_position_mode(*mode_inputs, effective)
                         if (mode, x_state, y_state) == select_position_mode(*mode_inputs, inputs.banks):
-                            window["initial_position"] = dict(centroid_mode=mode, bank_states=(x_state, y_state))
+                            initial_position = dict(centroid_mode=mode, bank_states=(x_state, y_state))
+                            if ring_available and x_state != 5:
+                                ring = estimate_provisional_ring_position(
+                                    (position[2]["powers"], position[3]["powers"]),
+                                    (position[0]["first_antenna"], position[1]["first_antenna"]),
+                                )
+                                initial_position["provisional_ring"] = ring
+                                initial_position["bank_states_after_ring"] = (6, 6) if ring is None else (x_state, y_state)
+                            window["initial_position"] = initial_position
                 if pressure_tuning is not None:
                     decoded = decode_pressure_records(records_in_section, window, pressure_tuning)
                     if decoded is not None:

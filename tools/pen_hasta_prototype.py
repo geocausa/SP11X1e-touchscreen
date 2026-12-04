@@ -495,6 +495,28 @@ def centroid_5pt_sqrt_hover(
     return num / den
 
 
+def estimate_provisional_ring_position(
+    ring_powers: tuple[Sequence[int], Sequence[int]], primary_first: tuple[int, int],
+) -> tuple[float, float] | None:
+    """Estimate both ring axes before the receiver's conditioned position fit."""
+    positions = []
+    for powers, first in zip(ring_powers, primary_first):
+        if len(powers) != 9:
+            raise ValueError("expected nine ring powers per bank")
+        amplitudes = [int(_f32(math.sqrt(_f32(power)))) for power in powers[2:7]]
+        baseline = min(amplitudes)
+        weights = [amplitude - baseline for amplitude in amplitudes]
+        total = sum(weights)
+        if not total:
+            return None
+        moment = 0.0
+        for index, weight in enumerate(weights, 2):
+            antenna = ((first + index + 128) & 255) - 128
+            moment = _f32(moment + _f32(antenna * weight))
+        positions.append(_f32(moment / _f32(total)))
+    return positions[0], positions[1]
+
+
 # ---------------------------------------------------------------------------
 # Tilt & Azimuth + HID Cartesian Projection
 # ---------------------------------------------------------------------------

@@ -24,7 +24,8 @@ from tools.inspect_pen_ccp import (
 )
 from tools.pen_hasta_prototype import (
     PositionBaseline, PositionEvidence, PositionTracking, SlotAllocator, adjust_position_baseline, centroid_3pt_power,
-    combine_hybrid_pressure_10bit, estimate_pressure_bank, pen_model_class, position_peak_matches,
+    combine_hybrid_pressure_10bit, estimate_pressure_bank, estimate_provisional_ring_position, pen_model_class,
+    position_peak_matches,
     scale_pen_antenna_centroid,
     scale_pressure_internal, select_position_edge_mode, select_position_mode,
     select_pressure_refinement, standard_tilt_from_ring, standard_tip_position,
@@ -329,6 +330,8 @@ def check_position_tracking_from_wire(
     tracking = PositionTracking()
     ring_codes: dict[int, int] = {}
     seen_states: set[int] = set()
+    ring_results: set[bool] = set()
+    ring_frames = 0
     rng = random.Random(0x34608)
     offsets = (65, 69, 67, 71, 73, 75)
 
@@ -356,9 +359,13 @@ def check_position_tracking_from_wire(
         bins = []
         for bank in range(2):
             components = [0, 2, 4, 7, 15, 8, 3, 1, 0] + [0] * 9
-            reported_peak = 20 if case % 5 or bank else 21
-            bins.extend(DFT_BIN.pack(0, 0, *components, first, first + 8, reported, 0)
-                        for first, reported in ((16, reported_peak), (19, 23)))
+            first = 16 + bank
+            reported_peak = first + (4 if case % 5 or bank else 5)
+            bins.append(DFT_BIN.pack(0, 0, *components, first, first + 8, reported_peak, 0))
+            if case % 11 == 0 and bank:
+                components = [4] * 9 + [0] * 9
+            second = 19 + bank
+            bins.append(DFT_BIN.pack(0, 0, *components, second, second + 8, second + 4, 0))
         payload = struct.pack("<IBBHBB2x", case, 2, window_id, 0, 0, window_type) + b"".join(bins)
         chip = receiver_state if phase < 2 or phase % 3 else 0
         ring_code = (2, 0, 3, 4, 5, 255)[case % 6]
@@ -434,8 +441,25 @@ def check_position_tracking_from_wire(
         compare("initial position mode from wire", (mode, x_state, y_state),
                 select_position_mode(slot, peaks_match, ring_available, prefer_ring, effective), (case,))
         seen_states.update((x_state, y_state))
+        if ring_available and peaks_match:
+            # Copy the native secondary powers into the receiver's ring estimation inputs.
+            cpu.mem_write(state + 344, bytes(cpu.mem_read(descriptor + 0x34C, 72)))
+            result = stage_stack + 36
+            cpu.mem_write(result, bytes(8))
+            oracle.call(0x2B9C8, state, prepared, result, result + 4, FRAME_INPUT + 0x54C)
+            ring = estimate_provisional_ring_position(
+                (rows[2]["powers"], rows[3]["powers"]), (rows[0]["first_antenna"], rows[1]["first_antenna"]),
+            )
+            compare("provisional ring coordinates from wire", struct.unpack("<2f", cpu.mem_read(result, 8)),
+                    ring if ring is not None else (0.0, 0.0), (case, x_state, y_state))
+            compare("position states after the ring estimate", tuple(cpu.mem_read(state + 224, 2)),
+                    (x_state, y_state) if ring is not None else (6, 6), (case,))
+            ring_frames += 1
+            ring_results.add(ring is not None)
     compare("position routing fixture coverage", seen_states, {1, 2, 5}, ())
+    compare("provisional ring fixture coverage", ring_results, {False, True}, ())
     print("Position tracking and initial routing: 512 wire frames matched through native tip and ring selection")
+    print(f"Provisional ring position: {ring_frames} wire frames matched through the native estimator")
 
 
 def check_disabled_position_edge_gate(oracle: WindowsPenOracle, panel_config: bytes) -> None:

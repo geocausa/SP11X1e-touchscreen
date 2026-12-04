@@ -371,6 +371,40 @@ def check_ring_position(oracle: WindowsSignalOracle, rng: random.Random) -> None
     print("Ring position: 1,024 initial and 1,024 conditioned two-bank cases matched")
 
 
+def check_provisional_ring_position(oracle: WindowsSignalOracle) -> None:
+    """Compare the two-bank estimate that runs before the conditioned fit."""
+    cpu = oracle.cpu
+    raw_banks = SCRATCH + 0x9000
+    rng = random.Random(0x2B9C8)
+    accepted = 0
+    for case in range(2048):
+        rows = tuple([rng.getrandbits(32) for _ in range(9)] for _ in range(2))
+        if case % 7 == 0:
+            rows[case % 2][2:7] = [rng.randrange(2**32)] * 5
+        elif case % 11 == 0:
+            for row in rows:
+                row[2:7] = [65535**2, 65535**2 - 1, 65536**2 - 1, 0, 1]
+        first = tuple(rng.randint(-128, 127) for _ in range(2))
+        selectors = (2 + case % 5, 9 + case % 5)
+        cpu.mem_write(POSITION_FRAME + 689, bytes(selectors))
+        for bank, start in enumerate(first):
+            offset = (1 - bank) * 0x300 + 48 * selectors[bank] + 44
+            cpu.mem_write(raw_banks + offset, struct.pack("<b", start))
+        cpu.mem_write(STATE + 344, struct.pack("<18I", *rows[0], *rows[1]))
+        cpu.mem_write(STATE + 224, bytes((2, 2)))
+        cpu.mem_write(RESULT, bytes(8))
+        oracle.call(0x2B9C8, STATE, POSITION_FRAME, RESULT, RESULT + 4, raw_banks)
+        expected = hp.estimate_provisional_ring_position(rows, first)
+        states = (6, 6) if expected is None else (2, 2)
+        compare("provisional ring states", tuple(cpu.mem_read(STATE + 224, 2)), states, (case,))
+        compare("provisional ring coordinates", struct.unpack("<2f", cpu.mem_read(RESULT, 8)),
+                expected if expected is not None else (0.0, 0.0), (case,))
+        accepted += expected is not None
+    if not 0 < accepted < 2048:
+        raise ValueError("provisional ring fixtures must accept and reject rows")
+    print("Provisional ring position: 2,048 prepared two-bank cases matched")
+
+
 def check_position_tracking(oracle: WindowsSignalOracle, rng: random.Random) -> None:
     valid = hp.PositionEvidence(primary_present=True)
     missing = hp.PositionEvidence()
@@ -494,6 +528,7 @@ def main() -> int:
         rng = random.Random(0x0C83)
         check_position(oracle, rng)
         check_ring_position(oracle, rng)
+        check_provisional_ring_position(oracle)
         check_position_tracking(oracle, rng)
         check_digital(oracle, rng)
         check_pen_id(oracle, rng)

@@ -297,6 +297,22 @@ starting midstream may lack the detection entry for a receiver state. Replay
 waits for that entry and discards cached entries at lift, reset, and windows
 outside the tracked sequence.
 
+When a position window has valid primary peaks and the ring is eligible, the
+receiver first estimates the ring from samples 2–6 of each corrected secondary
+row. It takes the single-precision square root of each power, truncates to an
+integer amplitude, and subtracts the smallest amplitude in the five-sample
+span. The antennas are counted from the **first antenna in the primary row**.
+Windows accumulates the weighted sum and divides by the total in single
+precision. A zero total in either bank changes both state codes to 6 and
+leaves the provisional XY pair unset. This stage precedes the later
+conditioned fit.
+
+The original routine matched on 2,048 prepared row pairs and followed the
+same decision on 213 synthetic wire frames with valid primary peaks and
+eligible ring rows. Replay exposes these two antenna coordinates and the
+resulting state under `initial_position.provisional_ring` and
+`initial_position.bank_states_after_ring`.
+
 For rows crossing an antenna boundary, Windows estimates the missing powers
 from a reference sample adjacent to the boundary. It uses the mode-specific
 gain for the low or high edge of that bank. The lower edge decreases from

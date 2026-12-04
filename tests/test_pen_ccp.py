@@ -246,32 +246,41 @@ class PenCcpTests(unittest.TestCase):
         }
         tuning = PositionReplayTuning.from_json(data)
 
-        def frame(chip, code, *, peak=14, include_ring=True):
+        def frame(chip, code, *, peak=14, include_ring=True, flat_ring=False):
             selectors = (0, 0, 1, 1) if include_ring else (0, 0, 255, 255)
             selection = record(0x5A, struct.pack("<136x4B5xBBx", *selectors, 7, 9))
             regions = record(0x5D, struct.pack("<4x4B4x", 0, 45, 0, 67))
             meta = record(0x5F, struct.pack("<4xBB10x", 9, 7))
             detection = record(0x62, struct.pack("<10xBxBBBx", code, chip, 9, 7))
             header = struct.pack("<IBBHBB2x", 1, 2, 9, 0, 0, 7)
-            row = struct.pack("<II18h4b", 0, 0, *([0] * 4), 10, *([0] * 13), 10, 18, peak, 0)
+            samples = [0] * 4 + [10] + [0] * 4
+            primary = struct.pack("<II18h4b", 0, 0, *samples, *([0] * 9), 10, 18, peak, 0)
+            ring = struct.pack("<II18h4b", 0, 0, *samples, *([0] * 9), 20, 28, 24, 0)
+            ring_y = bytes(44) + bytes((20, 28, 24, 0)) if flat_ring else ring
             return spb_body(record(0x80, bytes(100)) + regions + selection + meta + detection
-                            + record(0x5C, header + row * 4))
+                            + record(0x5C, header + primary + ring + primary + ring_y))
 
         tip = frame(1, 3, include_ring=False)
         ring = frame(1, 5)
         inherited = frame(0, 3)
         no_signal = frame(1, 5, peak=13)
+        empty_ring = frame(1, 5, flat_ring=True)
         events = list(replay_windows([
             (1, "rx", tip), (2, "rx", ring), (3, "rx", inherited), (4, "rx", no_signal),
-            (5, "rx", spb_body(lift_record(1))), (6, "rx", inherited),
+            (5, "rx", empty_ring), (6, "rx", spb_body(lift_record(1))), (7, "rx", inherited),
         ], position_tuning=tuning))
         windows = [event["windows"][0] for event in events if event["windows"]]
         self.assertEqual([window["position_tracking"]["ring_available"] for window in windows],
-                         [False, True, True, True, None])
+                         [False, True, True, True, True, None])
         self.assertEqual([window["initial_position"]["bank_states"] for window in windows[:-1]],
-                         [(1, 1), (2, 2), (2, 2), (5, 5)])
-        self.assertEqual([len(window["position_inputs"]) for window in windows[:-1]], [2, 4, 4, 4])
-        self.assertEqual([window["position_edge_mode"] for window in windows], [1] * 5)
+                         [(1, 1), (2, 2), (2, 2), (5, 5), (2, 2)])
+        self.assertEqual([len(window["position_inputs"]) for window in windows[:-1]], [2, 4, 4, 4, 4])
+        self.assertEqual([window["position_edge_mode"] for window in windows], [1] * 6)
+        self.assertEqual(windows[1]["initial_position"]["provisional_ring"], (14.0, 14.0))
+        self.assertEqual(windows[2]["initial_position"]["bank_states_after_ring"], (2, 2))
+        self.assertNotIn("provisional_ring", windows[3]["initial_position"])
+        self.assertIsNone(windows[4]["initial_position"]["provisional_ring"])
+        self.assertEqual(windows[4]["initial_position"]["bank_states_after_ring"], (6, 6))
         self.assertNotIn("initial_position", windows[-1])
 
         with TemporaryDirectory() as temp:
