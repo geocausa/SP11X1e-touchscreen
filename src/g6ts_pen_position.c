@@ -13,6 +13,7 @@
 #define G6TS_F32_FRACTION_MASK	0x7fffff
 #define G6TS_F32_MAX_GAIN	0x4f800000 /* 2^32 */
 #define G6TS_RING_FRACTION_BITS	32
+#define G6TS_RING_AMPLITUDE_BITS	52
 #define G6TS_BASELINE_FRACTION_BITS	55
 #define G6TS_BASELINE_ONE	BIT_ULL(G6TS_BASELINE_FRACTION_BITS)
 
@@ -269,24 +270,23 @@ int g6ts_pen_prepare_position(const struct g6ts_pen_ccp_frame *frame,
 	return 0;
 }
 
-/*
- * The linear fit uses binary64 arithmetic. The largest exact intermediate
- * needs fewer than 73 bits in Q55. Q55 also represents the least significant
- * bit of the smallest nonzero step (1 / 6) after binary64 rounding.
- */
-static __int128 g6ts_pen_round_baseline(__int128 value)
+static int g6ts_pen_u128_bits(unsigned __int128 magnitude)
+{
+	u64 high = magnitude >> 64;
+
+	return high ? fls64(high) + 64 : fls64(magnitude);
+}
+
+static __int128 g6ts_pen_round_f64(__int128 value)
 {
 	unsigned __int128 magnitude;
 	u64 significand, remainder, half;
-	unsigned int shift;
+	unsigned int bits, shift;
 	bool negative;
-	u64 high;
-	int bits;
 
 	negative = value < 0;
 	magnitude = negative ? -value : value;
-	high = magnitude >> 64;
-	bits = high ? fls64(high) + 64 : fls64(magnitude);
+	bits = g6ts_pen_u128_bits(magnitude);
 	if (bits <= 53)
 		return value;
 	shift = bits - 53;
@@ -298,6 +298,7 @@ static __int128 g6ts_pen_round_baseline(__int128 value)
 	return negative ? -value : value;
 }
 
+/* Q55 preserves the smallest binary64 step (1 / 6) of the linear fit. */
 static __int128 g6ts_pen_baseline_step(int delta, unsigned int span)
 {
 	unsigned int magnitude = abs(delta);
@@ -322,14 +323,14 @@ static __int128 g6ts_pen_baseline_step(int delta, unsigned int span)
 
 static s16 g6ts_pen_linear_residual(s16 sample, __int128 baseline)
 {
-	__int128 difference = g6ts_pen_round_baseline((__int128)sample * G6TS_BASELINE_ONE -
-						      baseline);
+	__int128 difference = g6ts_pen_round_f64((__int128)sample * G6TS_BASELINE_ONE -
+						 baseline);
 	bool negative = difference < 0;
 	int rounded;
 
 	if (negative)
 		difference = -difference;
-	difference = g6ts_pen_round_baseline(difference + G6TS_BASELINE_ONE / 2);
+	difference = g6ts_pen_round_f64(difference + G6TS_BASELINE_ONE / 2);
 	rounded = difference >> G6TS_BASELINE_FRACTION_BITS;
 	return negative ? (s16)-rounded : (s16)rounded;
 }
@@ -348,8 +349,8 @@ static void g6ts_pen_linear_baseline(struct g6ts_pen_dft_row *row,
 
 	for (index = 0; index < G6TS_PEN_ANTENNAS_PER_ROW; index++) {
 		if (first < index && index < last) {
-			real = g6ts_pen_round_baseline(real + real_step);
-			imaginary = g6ts_pen_round_baseline(imaginary + imaginary_step);
+			real = g6ts_pen_round_f64(real + real_step);
+			imaginary = g6ts_pen_round_f64(imaginary + imaginary_step);
 			row->real[index] = g6ts_pen_linear_residual(row->real[index], real);
 			row->imaginary[index] =
 				g6ts_pen_linear_residual(row->imaginary[index], imaginary);
@@ -433,4 +434,155 @@ int g6ts_pen_subtract_baseline(struct g6ts_pen_dft_row *row,
 		g6ts_pen_edge_baseline(row, power, reference);
 	}
 	return 0;
+}
+
+/* Round sqrt(power) to binary64 before expressing it as an unsigned Q52. */
+static unsigned __int128 g6ts_pen_fit_amplitude(u32 power)
+{
+	unsigned __int128 amplitude;
+	u64 scaled = (u64)power << 32;
+	u64 root, remainder;
+	unsigned int bit, fraction;
+
+	if (!power)
+		return 0;
+	fraction = G6TS_RING_AMPLITUDE_BITS - (fls(power) - 1) / 2;
+	root = int_sqrt64(scaled);
+	remainder = scaled - root * root;
+	for (bit = 16; bit < fraction && remainder; bit++) {
+		u64 trial = (root << 2) | 1;
+
+		remainder <<= 2;
+		root <<= 1;
+		if (remainder >= trial) {
+			remainder -= trial;
+			root++;
+		}
+	}
+	root <<= fraction - bit;
+	root += remainder > root;
+	amplitude = root;
+	return amplitude << (G6TS_RING_AMPLITUDE_BITS - fraction);
+}
+
+static __int128 g6ts_pen_fit_power(u32 power)
+{
+	unsigned __int128 amplitude = g6ts_pen_fit_amplitude(power);
+	u64 significand;
+	int shift;
+
+	if (!power)
+		return 0;
+
+	/* Squaring the normalized significand keeps the product within 128 bits. */
+	shift = g6ts_pen_u128_bits(amplitude) - 53;
+	significand = amplitude >> shift;
+	return g6ts_pen_round_f64((__int128)significand * significand) >>
+	       (G6TS_RING_AMPLITUDE_BITS - 2 * shift);
+}
+
+static unsigned int g6ts_pen_ring_center(const u32 *powers)
+{
+	__int128 amplitude[G6TS_PEN_ANTENNAS_PER_ROW];
+	__int128 score, best;
+	unsigned int candidate, center = 1;
+
+	for (candidate = 0; candidate < G6TS_PEN_ANTENNAS_PER_ROW; candidate++)
+		amplitude[candidate] = g6ts_pen_fit_amplitude(powers[candidate]);
+	score = g6ts_pen_round_f64(amplitude[0] + amplitude[1]);
+	score = g6ts_pen_round_f64(score + amplitude[2]);
+	best = score;
+	for (candidate = 2; candidate < G6TS_PEN_ANTENNAS_PER_ROW - 1; candidate++) {
+		score = g6ts_pen_round_f64(score + amplitude[candidate + 1]);
+		score = g6ts_pen_round_f64(score - amplitude[candidate - 2]);
+		if (score > best) {
+			best = score;
+			center = candidate;
+		}
+	}
+	return center;
+}
+
+static bool g6ts_pen_fit_ratio(__int128 numerator, __int128 denominator, s64 *ratio)
+{
+	unsigned __int128 dividend, divisor;
+	u64 quotient = 0;
+	bool negative;
+	int bit;
+
+	if (!denominator)
+		return false;
+	negative = (numerator < 0) != (denominator < 0);
+	dividend = (numerator < 0 ? -numerator : numerator);
+	dividend <<= G6TS_RING_FRACTION_BITS;
+	divisor = denominator < 0 ? -denominator : denominator;
+	bit = g6ts_pen_u128_bits(dividend) - g6ts_pen_u128_bits(divisor);
+	if (bit > 63)
+		return false;
+	for (; bit >= 0; bit--) {
+		unsigned __int128 shifted = divisor << bit;
+
+		if (dividend >= shifted) {
+			dividend -= shifted;
+			quotient |= BIT_ULL(bit);
+		}
+	}
+	if (dividend * 2 > divisor || (dividend * 2 == divisor && (quotient & 1)))
+		quotient++;
+	if (quotient > S64_MAX)
+		return false;
+	*ratio = negative ? -(s64)quotient : (s64)quotient;
+	return true;
+}
+
+static bool g6ts_pen_ring_centroid(const u32 *powers, unsigned int center,
+				   unsigned int antenna, s64 *centroid)
+{
+	__int128 power[5], baseline, total = 0, moment = 0;
+	s64 origin = (s64)antenna << G6TS_RING_FRACTION_BITS;
+	s64 offset;
+	int index;
+
+	if (center < 2 || center >= G6TS_PEN_ANTENNAS_PER_ROW - 2)
+		return false;
+	for (index = 0; index < 5; index++)
+		power[index] = g6ts_pen_fit_power(powers[center + index - 2]);
+	baseline = power[0] < power[4] ? power[0] : power[4];
+	for (index = 0; index < 5; index++) {
+		__int128 weight = g6ts_pen_round_f64(power[index] - baseline);
+		__int128 term = g6ts_pen_round_f64((index - 2) * weight);
+
+		moment = g6ts_pen_round_f64(moment + term);
+		total = g6ts_pen_round_f64(total + weight);
+	}
+	if (!g6ts_pen_fit_ratio(moment, total, &offset) || offset > S64_MAX - origin)
+		return false;
+	if (origin + offset == -(s64)BIT_ULL(G6TS_RING_FRACTION_BITS))
+		return false;
+	*centroid = origin + offset;
+	return true;
+}
+
+void g6ts_pen_fit_ring(const struct g6ts_pen_position_row *initial,
+		       const struct g6ts_pen_position_row *conditioned,
+		       u8 low, u8 high, bool allow_edge, struct g6ts_pen_ring_fit *fit)
+{
+	const u32 *search = conditioned ? conditioned->corrected : initial->corrected;
+	const u32 *powers = initial->corrected;
+	int center = g6ts_pen_ring_center(search);
+	int antenna = initial->peak + center - 4;
+
+	fit->center = center;
+	fit->antenna = antenna;
+	fit->centroid_q32 = 0;
+	fit->valid = false;
+	fit->measured = false;
+	if (low + 2 > antenna || antenna > high - 2) {
+		if (!allow_edge)
+			return;
+		fit->measured = true;
+		powers = initial->measured;
+		antenna = (u8)antenna;
+	}
+	fit->valid = g6ts_pen_ring_centroid(powers, center, antenna, &fit->centroid_q32);
 }

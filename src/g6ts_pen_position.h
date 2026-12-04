@@ -48,6 +48,14 @@ struct g6ts_pen_position {
 	bool ring_valid;
 };
 
+struct g6ts_pen_ring_fit {
+	s64 centroid_q32;
+	s16 antenna;
+	u8 center;
+	bool valid;
+	bool measured;
+};
+
 /*
  * Prepare a parsed position frame using the caller's local panel tuning.
  * Provisional ring coordinates use signed Q32 antenna units. Consume the
@@ -63,5 +71,10 @@ int g6ts_pen_prepare_position(const struct g6ts_pen_ccp_frame *frame,
 int g6ts_pen_subtract_baseline(struct g6ts_pen_dft_row *row,
 			       struct g6ts_pen_position_row *power,
 			       const struct g6ts_pen_position_baseline *baseline);
+
+/* Search conditioned powers when supplied and always fit the original samples. */
+void g6ts_pen_fit_ring(const struct g6ts_pen_position_row *initial,
+		       const struct g6ts_pen_position_row *conditioned,
+		       u8 low, u8 high, bool allow_edge, struct g6ts_pen_ring_fit *fit);
 
 #endif

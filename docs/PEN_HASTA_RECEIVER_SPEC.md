@@ -388,9 +388,14 @@ baseline-conditioned powers while retaining the first pass's amplitude rows
 for the fit. The oracle matched both ring centers, the edge-fit flag, and
 both centroids on 1,024 synthetic cases per pass. Initial estimates also
 matched on 256 assembled wire frames and second-pass estimates on the 128
-edge frames. The checks supply the prepared eligibility flags. Selecting
-which result to emit and applying the report's tilt validity gates still
-require receiver integration.
+edge frames. The kernel fitter takes that same prepared eligibility flag
+and keeps the initial amplitudes when searching the conditioned powers.
+The independent integer implementation matched Windows antenna
+selection and the edge path over 16,384 axis comparisons. Its
+representable coordinates were within one signed Q32 step. Two synthetic
+fits with almost zero total weight produced coordinates outside signed
+Q32 and return invalid. Selecting which result to emit and applying the
+report's tilt validity gates still require receiver integration.
 
 Given a peak antenna index `k_peak` and local squared-power samples `P[i]` along an axis, three baseline-subtracted centroid estimators are used depending on signal regime (tip vs. interior ring vs. wide-beam hover):
 

@@ -4,6 +4,7 @@
 import ctypes as ct
 from dataclasses import asdict
 import errno
+import math
 import os
 from pathlib import Path
 import random
@@ -17,7 +18,7 @@ import unittest
 from tools.inspect_pen_ccp import DFT_BIN, parse_vendor, position_inputs_from_records, position_tracking_inputs
 from tools.pen_hasta_prototype import (
     PositionBaseline, PositionTracking, adjust_position_baseline, estimate_provisional_ring_position,
-    position_peak_matches, select_position_edge_mode, select_position_mode,
+    estimate_ring_position, position_peak_matches, select_position_edge_mode, select_position_mode,
 )
 
 
@@ -42,7 +43,7 @@ typedef int64_t s64;
     "string.h": "#include <string.h>\n",
     "errno.h": "".join(f"#define {name} {getattr(errno, name)}\n"
                      for name in ("EINVAL", "EMSGSIZE", "ENODATA", "EPROTO")),
-    "limits.h": "#include <stdint.h>\n#define U32_MAX UINT32_MAX\n",
+    "limits.h": "#include <stdint.h>\n#define U32_MAX UINT32_MAX\n#define S64_MAX INT64_MAX\n",
     "bitops.h": """
 #include <stdint.h>
 #define BIT_ULL(n) (1ULL << (n))
@@ -184,6 +185,16 @@ class Position(ct.Structure):
     ]
 
 
+class RingFit(ct.Structure):
+    _fields_ = [
+        ("centroid_q32", ct.c_int64),
+        ("antenna", ct.c_int16),
+        ("center", ct.c_uint8),
+        ("valid", ct.c_bool),
+        ("measured", ct.c_bool),
+    ]
+
+
 def evidence_bits(banks):
     return tuple(sum(getattr(bank, name) << bit for bit, name in enumerate(EVIDENCE_NAMES)) for bank in banks)
 
@@ -243,6 +254,11 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.POINTER(Row), ct.POINTER(PositionRow), ct.POINTER(Baseline),
         ]
         cls.ccp.g6ts_pen_subtract_baseline.restype = ct.c_int
+        cls.ccp.g6ts_pen_fit_ring.argtypes = [
+            ct.POINTER(PositionRow), ct.POINTER(PositionRow), ct.c_uint8, ct.c_uint8, ct.c_bool,
+            ct.POINTER(RingFit),
+        ]
+        cls.ccp.g6ts_pen_fit_ring.restype = None
 
     def parse(self, data):
         buffer = ct.create_string_buffer(data)
@@ -439,6 +455,8 @@ class KernelPenCcpTests(unittest.TestCase):
                     )
                     if ring is None:
                         state = 6
+                    for bank, row in enumerate(expected[2:]):
+                        self.check_wire_ring_fit(frame, actual.secondary[bank], dft, bank, row, limits[bank], case)
                 for native, row in zip(native_rows, expected):
                     self.assertEqual(tuple(native.corrected), tuple(row["powers"]))
                     self.assertEqual(tuple(native.measured), tuple(row.get("measured_powers", row["powers"])))
@@ -449,6 +467,39 @@ class KernelPenCcpTests(unittest.TestCase):
                                  if ring is not None else (0, 0))
                 outcomes.add(state)
         self.assertEqual(outcomes, {1, 2, 5, 6})
+
+    def check_wire_ring_fit(self, frame, initial, dft, bank, row, limits, case):
+        raw = Row()
+        index = frame.secondary_rows[bank]
+        self.assertEqual(self.ccp.g6ts_pen_ccp_read_row(ct.byref(frame), bank, index, ct.byref(raw)), 0)
+        conditioned = PositionRow.from_buffer_copy(initial)
+        flip_edges = case % 4 < 2
+        baseline = Baseline(4, initial.peak, *limits, True, flip_edges)
+        self.assertEqual(self.ccp.g6ts_pen_subtract_baseline(
+            ct.byref(raw), ct.byref(conditioned), ct.byref(baseline),
+        ), 0)
+
+        samples = dft[f"bank{bank}_bins"][index]
+        corrected = tuple(row["powers"])
+        expected_initial = PositionBaseline(samples["real"], samples["imaginary"],
+                                            corrected, tuple(row.get("measured_powers", corrected)))
+        expected_fit = adjust_position_baseline(expected_initial, row["peak_antenna"], 4,
+                                                row["peak_antenna"], limits, secondary=True,
+                                                flip_edges=flip_edges)
+        self.assertEqual(tuple(conditioned.corrected), expected_fit.powers)
+        edge = case % 2 == 0
+        native = RingFit()
+        self.ccp.g6ts_pen_fit_ring(ct.byref(initial), ct.byref(conditioned), *limits, edge, ct.byref(native))
+        expected = estimate_ring_position(
+            expected_fit.powers, list(map(math.sqrt, expected_initial.powers)),
+            list(map(math.sqrt, expected_initial.measured_powers)), row["peak_antenna"], limits,
+            allow_edge_fit=edge,
+        )
+        self.assertEqual((native.center, native.antenna, native.measured),
+                         (expected.center, expected.antenna, expected.measured_fit))
+        self.assertEqual(native.valid, expected.centroid != -1.0)
+        if native.valid:
+            self.assertLessEqual(abs(native.centroid_q32 - round(expected.centroid * 2**32)), 1)
 
     def baseline(self, row, peak, center, anchor, limits, secondary, flip_edges):
         raw, powers = Row(), PositionRow()
@@ -486,3 +537,42 @@ class KernelPenCcpTests(unittest.TestCase):
                              (0, expected), f"baseline case {case}")
         self.assertEqual(self.baseline(row, 20, 2, 20, limits, False, False), (-errno.EINVAL, row))
         self.assertEqual(self.baseline(row, 20, 4, 20, limits[::-1], False, False), (-errno.EINVAL, row))
+
+    def fit_ring(self, corrected, measured, conditioned, peak, limits, edge):
+        initial, search = PositionRow(), PositionRow()
+        initial.corrected[:], initial.measured[:], initial.peak = corrected, measured, peak
+        if conditioned is not None:
+            search.corrected[:] = conditioned
+        actual = RingFit()
+        self.ccp.g6ts_pen_fit_ring(ct.byref(initial), ct.byref(search) if conditioned is not None else None,
+                                 *limits, edge, ct.byref(actual))
+        return actual
+
+    def test_kernel_ring_fit_preserves_search_and_centroid_inputs(self):
+        rng = random.Random(0x2D408)
+        limits = 0, 67
+        for case in range(4096):
+            peak = (0, 1, 12, 64, 67)[case % 5]
+            correct = [rng.getrandbits(32) for _ in range(9)]
+            if case % 11 == 0:
+                correct = [rng.choice((0, 1, 2, 3, 4, 9, 16, 25)) for _ in range(9)]
+            if case % 13 == 0:
+                correct = [correct[0]] * 9
+            measured = [power if 0 <= peak + i - 4 <= 67 else 0 for i, power in enumerate(correct)]
+            conditioned = [rng.getrandbits(32) for _ in range(9)] if case & 1 else None
+            edge = bool(case & 2)
+            expected = estimate_ring_position(
+                correct if conditioned is None else conditioned, list(map(math.sqrt, correct)),
+                list(map(math.sqrt, measured)), peak, limits, allow_edge_fit=edge,
+            )
+            actual = self.fit_ring(correct, measured, conditioned, peak, limits, edge)
+            self.assertEqual((actual.center, actual.antenna, actual.measured),
+                             (expected.center, expected.antenna, expected.measured_fit), f"ring case {case}")
+            if expected.centroid == -1.0 and (not actual.valid or actual.centroid_q32 == -2**32):
+                continue
+            if not -2**31 < expected.centroid < 2**31:
+                self.assertFalse(actual.valid, f"degenerate ring case {case}")
+                continue
+            self.assertTrue(actual.valid, f"ring case {case}")
+            self.assertLessEqual(abs(actual.centroid_q32 - round(expected.centroid * 2**32)), 1,
+                                 f"ring case {case}")
