@@ -486,6 +486,11 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.POINTER(LifecycleSample), ct.c_int32, ct.c_int32,
         ]
         cls.ccp.g6ts_pen_lifecycle_track.restype = ct.c_bool
+        cls.ccp.g6ts_pen_lifecycle_queue.argtypes = [
+            ct.POINTER(PenTracking), ct.POINTER(LifecycleTiming), ct.POINTER(MotionTuning),
+            ct.POINTER(LifecycleSample), ct.c_int32, ct.c_int32, ct.POINTER(ReportSample),
+        ]
+        cls.ccp.g6ts_pen_lifecycle_queue.restype = ct.c_bool
 
     def parse(self, data):
         buffer = ct.create_string_buffer(data)
@@ -1264,3 +1269,33 @@ class KernelPenCcpTests(unittest.TestCase):
         self.assertTrue(update(0, 110))
         self.assertEqual((state.frame, state.motion.x, state.motion.last_frame, state.motion.anchored),
                          (2, 110, 2, True))
+
+    def test_kernel_queues_a_single_release_after_tracked_ink(self):
+        state = PenTracking()
+        config = MotionTuning(10, 5, 0x3F000000)
+        timing = LifecycleTiming(2, 3, 4, 3, 5)
+        previous = ReportState()
+        geometry = ReportGeometry(27388, 18258)
+        steps = (
+            (8, 0, 0, 0, None),
+            (0, 0, 2, 0, (1, 0, 5, 0)),
+            (5, 1, 3, 1, (3, 2, 9, 0)),
+            (5, 1, 3, 1, (2, 1, 25, 400)),
+            (5, 1, 1, 0, (2, 1, 3, 400)),
+            (7, 0, 0, 0, (0, 0, 0, 0)),
+            (8, 0, 0, 0, None),
+        )
+        for scan, (role, position, mode, eraser, expected) in enumerate(steps):
+            sample = LifecycleSample(mode, eraser, role, 6, position, 0, False, True, False, False)
+            pen = ReportSample(x=100, y=200, pressure=400, scan_time=scan, status=7)
+            queued = self.ccp.g6ts_pen_lifecycle_queue(
+                ct.byref(state), ct.byref(timing), ct.byref(config), ct.byref(sample), 6, -5, ct.byref(pen),
+            )
+            self.assertEqual(queued, expected is not None)
+            if not queued:
+                continue
+            report = PenReportEvent()
+            self.ccp.g6ts_pen_build_report(ct.byref(previous), ct.byref(pen), 0, ct.byref(geometry),
+                                          ct.byref(report))
+            self.assertEqual((pen.kind, pen.contact_state, report.flags, report.pressure), expected)
+            self.assertEqual((report.x, report.y, previous.previous.status), (100, 200, 7))

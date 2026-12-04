@@ -170,11 +170,16 @@ read locally by `tools/read_pen_tuning.py`. The kernel uses integer
 arithmetic to reproduce the processor's single-precision calculations.
 The installed Windows receiver matched 32,768 sequential movement
 decisions and stored states, and 16,384 prepared samples that ran through
-both movement and lifecycle. Run that comparison with
+both movement and lifecycle. The queue stage connects those states to
+the report builder. It forces hover and transition states, assembles
+the tool fields and issues one release when tracking returns to idle.
+An additional 16,384 prepared inputs matched the Windows queue and
+report builder across all six phases, including tip, barrel and eraser
+flags. Run these comparisons with
 `python -m tests.replay_pen_motion /path/to/TouchPenProcessor0C83.dll`
-in an environment with Unicorn. Supplying the native qualifiers and
-adjusted coordinates from live HEAT, assembling the contact and tool
-fields, and dispatching reports to Linux input remain open.
+in an environment with Unicorn. Supplying the native qualifiers,
+coordinate adjustments and tool mode from live HEAT and dispatching
+reports to Linux input remain open.
 
 [`g6ts_pen_pressure.c`](../src/g6ts_pen_pressure.c) consumes the two banks
 of a type-11 pressure window. It reuses each bank's cached index when

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include "g6ts_pen_lifecycle.h"
+#include "g6ts_pen_report.h"
 
 enum g6ts_pen_position_status {
 	G6TS_PEN_POSITION_HOVER = 0,
@@ -135,4 +136,39 @@ bool g6ts_pen_lifecycle_track(struct g6ts_pen_tracking *state,
 	present = g6ts_pen_may_track(sample) &&
 		  g6ts_pen_motion_update(&state->motion, motion, waiting, state->frame, x, y);
 	return g6ts_pen_lifecycle_advance(&state->lifecycle, timing, sample, present);
+}
+
+bool g6ts_pen_lifecycle_queue(struct g6ts_pen_tracking *state,
+			      const struct g6ts_pen_lifecycle_timing *timing,
+			      const struct g6ts_pen_motion_tuning *motion,
+			      const struct g6ts_pen_lifecycle_sample *sample,
+			      s32 adjust_x, s32 adjust_y, struct g6ts_pen_sample *pen)
+{
+	enum g6ts_pen_phase old_phase = state->lifecycle.phase;
+	enum g6ts_pen_phase phase;
+
+	g6ts_pen_lifecycle_track(state, timing, motion, sample, (u32)pen->x + adjust_x,
+				 (u32)pen->y + adjust_y);
+	phase = state->lifecycle.phase;
+	if (old_phase == G6TS_PEN_WAIT && phase == G6TS_PEN_WAIT)
+		return false;
+
+	pen->kind = phase;
+	pen->button = sample->receiver_mode;
+	pen->eraser_switch = sample->proximity_mode;
+	switch (phase) {
+	case G6TS_PEN_WAIT:
+	case G6TS_PEN_HOVER:
+		pen->contact_state = G6TS_PEN_POSITION_HOVER;
+		break;
+	case G6TS_PEN_INK_PENDING:
+	case G6TS_PEN_INK_TO_HOVER:
+		pen->contact_state = G6TS_PEN_POSITION_SUSPEND;
+		break;
+	case G6TS_PEN_INK:
+	case G6TS_PEN_INK_SUSPENDED:
+		pen->contact_state = sample->position_state;
+		break;
+	}
+	return true;
 }

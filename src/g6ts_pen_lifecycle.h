@@ -67,4 +67,17 @@ bool g6ts_pen_lifecycle_track(struct g6ts_pen_tracking *state,
 			      const struct g6ts_pen_lifecycle_sample *sample,
 			      s32 x, s32 y);
 
+struct g6ts_pen_sample;
+
+/*
+ * Advance tracking and fill in the report builder's tool and phase fields.
+ * Coordinates, pressure, tilt, status and scan time are supplied in pen.
+ * Return false when the receiver remains idle and has nothing to queue.
+ */
+bool g6ts_pen_lifecycle_queue(struct g6ts_pen_tracking *state,
+			      const struct g6ts_pen_lifecycle_timing *timing,
+			      const struct g6ts_pen_motion_tuning *motion,
+			      const struct g6ts_pen_lifecycle_sample *sample,
+			      s32 adjust_x, s32 adjust_y, struct g6ts_pen_sample *pen);
+
 #endif
