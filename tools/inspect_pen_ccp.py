@@ -21,7 +21,8 @@ if __package__ in (None, ""):
 
 from tools.analyze_spb_etw_csv import iter_buffers
 from tools.pen_hasta_prototype import (
-    FskTone, SlotAllocator, decode_pressure_fsk, parse_ccp_magnitude_section, position_row_powers,
+    FskTone, SlotAllocator, decode_pressure_fsk, parse_ccp_magnitude_section, position_peak_matches,
+    position_row_powers,
 )
 
 HEAT_REPORT_IDS = frozenset((0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x12, 0x1A, 0x1C))
@@ -175,9 +176,8 @@ def parse_vendor(data: bytes, *, include_dft_bins: bool = False) -> list[Record]
             if size != 0x10:
                 raise ValueError("unsupported pen detection payload size")
             chip, window, window_type = struct.unpack_from("<BBB", data, start + 12)
-            # Preserve raw metadata; these ranges are hypotheses to check on
-            # real captures, not a reason to manufacture or emit a pen event.
-            fields = dict(chip=chip, window=window, window_type=window_type)
+            fields = dict(chip=chip, window=window, window_type=window_type,
+                          payload_prefix=tuple(data[start:start + 12]))
         elif kind == 0x63:
             if size != 4:
                 raise ValueError("unsupported pen lift payload size")
@@ -406,6 +406,10 @@ def replay_windows(
             position = position_inputs_from_records(records_in_section, window, position_edge_gains)
             if position is not None:
                 window["position_inputs"] = position
+                window["primary_peaks_match"] = all(
+                    position_peak_matches(row["powers"], row["first_antenna"], row["peak_antenna"])
+                    for row in position[:2]
+                )
             if pressure_tuning is not None:
                 decoded = decode_pressure_records(records_in_section, window, pressure_tuning)
                 if decoded is not None:
@@ -421,13 +425,15 @@ def replay_windows(
                      for offset, record in records if record["kind"] in REFERENCE_RECORDS and record["fields"]]
         regions = [dict(section_offset=offset, record_offset=record["offset"], **record["fields"])
                    for offset, record in records if record["kind"] == 0x5D and record["fields"]]
+        detections = [dict(section_offset=offset, record_offset=record["offset"], **record["fields"])
+                      for offset, record in records if record["kind"] == 0x62]
         lift_notifications = []
         for offset, section_records in sections.items():
             notification = last_pen_lift_record(section_records)
             if notification is not None:
                 lift_notifications.append(dict(section_offset=offset, record_offset=notification["offset"],
                                                **notification["fields"]))
-        if not (windows or jnr or reference or regions or lift_notifications):
+        if not (windows or jnr or reference or regions or detections or lift_notifications):
             continue
         frame_counter = next((record["fields"]["frame"] for _, record in records
                               if record["kind"] == 0x57), None)
@@ -441,6 +447,8 @@ def replay_windows(
             event["reference"] = reference
         if regions:
             event["antenna_regions"] = regions
+        if detections:
+            event["detections"] = detections
         if lift_notifications:
             event["lift_notifications"] = lift_notifications
         yield event

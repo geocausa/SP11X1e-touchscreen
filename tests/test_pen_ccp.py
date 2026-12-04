@@ -81,7 +81,20 @@ class PenCcpTests(unittest.TestCase):
         detection = struct.pack("<4xBBB5xBBBB", 9, 80, 11, 2, 3, 6, 0)
         records = parse_vendor(record(0x57, general) + record(0x62, detection))
         self.assertEqual(records[0].fields, dict(frame=1234, timestamp=5678, cycle=6, lf_gain=9, hf_gain=10))
-        self.assertEqual(records[1].fields, dict(chip=2, window=3, window_type=6))
+        self.assertEqual(records[1].fields, dict(chip=2, window=3, window_type=6,
+                                                 payload_prefix=tuple(detection[:12])))
+
+    def test_replay_preserves_detection_without_dft(self):
+        first = record(0x62, bytes(range(12)) + bytes((2, 3, 7, 0)))
+        second = record(0x62, bytes(range(1, 13)) + bytes((1, 3, 7, 0)))
+        event, = replay_windows([(1, "rx", spb_body(first + second))])
+        self.assertEqual(event["windows"], [])
+        self.assertEqual(event["detections"], [
+            dict(section_offset=10, record_offset=0, chip=2, window=3, window_type=7,
+                 payload_prefix=tuple(range(12))),
+            dict(section_offset=10, record_offset=len(first), chip=1, window=3, window_type=7,
+                 payload_prefix=tuple(range(1, 13))),
+        ])
 
     def test_unknown_records_preserve_flags_and_size(self):
         records = parse_vendor(record(0x95, b"abc", flags=19) + lift_record(7))
@@ -225,6 +238,15 @@ class PenCcpTests(unittest.TestCase):
                          [(0, 0), (1, 1), (0, 2), (1, 3)])
         self.assertEqual([row["peak_antenna"] for row in position], [9, 16, 9, 16])
         self.assertEqual([row["powers"] for row in position], [[value] * 9 for value in (2, 145, 10, 197)])
+        self.assertFalse(events[2]["windows"][0]["primary_peaks_match"])
+
+        # On equal powers Windows accepts the first sample.
+        tied_rows = bytearray(banks)
+        tied_rows[46] = 5
+        tied_rows[5 * 48 + 46] = 12
+        tied_dft = record(0x5C, dft_header + tied_rows)
+        tied, = replay_windows([(4, "rx", spb_body(regions + selection + tied_dft))])
+        self.assertTrue(tied["windows"][0]["primary_peaks_match"])
         self.assertEqual(parse_vendor(record(0x5D, bytes(11)))[0].fields, {})
 
     def test_replay_ties_windows_to_wire_order_and_drops_latch_on_resets(self):

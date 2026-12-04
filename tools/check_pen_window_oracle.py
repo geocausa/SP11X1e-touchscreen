@@ -24,7 +24,8 @@ from tools.inspect_pen_ccp import (
 )
 from tools.pen_hasta_prototype import (
     PositionBaseline, PositionEvidence, SlotAllocator, adjust_position_baseline, centroid_3pt_power,
-    combine_hybrid_pressure_10bit, estimate_pressure_bank, pen_model_class, scale_pen_antenna_centroid,
+    combine_hybrid_pressure_10bit, estimate_pressure_bank, pen_model_class, position_peak_matches,
+    scale_pen_antenna_centroid,
     scale_pressure_internal, select_position_edge_mode, select_position_mode,
     select_pressure_refinement, standard_tilt_from_ring, standard_tip_position,
 )
@@ -161,7 +162,32 @@ def check_detection_routing(oracle: WindowsPenOracle, rng: random.Random) -> Non
             slot = slots[expected_slot]
             compare("metadata window ID", cpu.mem_read(slot + 34, 1)[0], fields["window"], (case,))
             compare("metadata window type", cpu.mem_read(slot + 42, 1)[0], fields["window_type"], (case,))
-    print("Detection routing: 256 packets matched")
+            start = slot + 0xDC8
+            chip = fields["chip"]
+            stored = (*cpu.mem_read(start, 9), cpu.mem_read(start + 10 + chip, 1)[0],
+                      cpu.mem_read(start + 19 + chip, 1)[0], cpu.mem_read(start + 28, 1)[0])
+            compare("detection payload bytes", stored, fields["payload_prefix"], (case, chip))
+            compare("detection chip", cpu.mem_read(start + 9, 1)[0], chip, (case,))
+    print("Detection routing and retained fields: 256 packets matched")
+
+
+def check_position_peak_agreement(oracle: WindowsPenOracle) -> None:
+    for case in range(1024):
+        bank = case % 2
+        group = (case // 2) % 2
+        first = case % 64 - 8
+        powers = [0] * 9
+        peak = case // 4 % 9
+        if case % 7:
+            powers[peak] = 2**31 + case
+            if case % 3 == 0:
+                powers[(peak + 1) % 9] = powers[peak]
+        reported = first + (peak if case % 5 else (peak + 1) % 9)
+        oracle.cpu.mem_write(PEN_STATE + 5264 + 36 * (2 * group + bank), struct.pack("<9I", *powers))
+        oracle.call(0x379F0, PEN_STATE, group, bank, first, reported)
+        compare("first strongest position antenna", bool(oracle.cpu.reg_read(oracle.reg.UC_ARM64_REG_W0)),
+                position_peak_matches(powers, first, reported), (case, group, bank))
+    print("Position peak agreement: 1,024 rows matched across both banks and row groups")
 
 
 def decode_frame_pressure_symbols(oracle: WindowsPenOracle, signal: PressureSignal) -> None:
@@ -404,13 +430,14 @@ def check_position_rows(
                     imaginary[4] = 0
                 rows.append(DFT_BIN.pack(0, 0, *real, *imaginary, first, first + 8, first + peak, 0))
         payload = struct.pack("<IBBHBB2x", 1, 16, case, 0, 0, window_type) + b"".join(rows)
+        detection_prefix = bytes((case + index) & 0xFF for index in range(9)) + bytes((case, 0, case ^ 0xFF))
         records = (
             (0x80, struct.pack("<52xII38xBx", 0xFFFF, 0xFFFF, 3)),
             (0x5D, struct.pack("<4x4B4x", *ranges)),
             (0x5A, struct.pack("<136x4B4xBBBx", *selection, 0, window_type, case)),
             (0x5C, payload),
             (0x5F, struct.pack("<4xBB10x", case, window_type)),
-            (0x62, struct.pack("<12xBBBx", 0, case, window_type)),
+            (0x62, detection_prefix + struct.pack("<BBBx", 0, case, window_type)),
         )
         block = b"".join(struct.pack("<BBH", kind, 0, len(data)) + data for kind, data in records)
         read_ccp_block(oracle, block)
@@ -418,6 +445,11 @@ def check_position_rows(
         compare("position frame ready", cpu.reg_read(oracle.reg.UC_ARM64_REG_W0), 1, (case,))
         compare("position row selectors", tuple(cpu.mem_read(FRAME_INPUT + 0x12D8, 4)), tuple(selection), (case,))
         compare("position antenna limits", tuple(cpu.mem_read(FRAME_INPUT + 7, 4)), ranges, (case,))
+        detection = FRAME_INPUT + 0x12E0
+        compare("detection chip forwarded to position frame", cpu.mem_read(detection + 9, 1)[0], 0, (case,))
+        forwarded = (*cpu.mem_read(detection, 9), cpu.mem_read(detection + 10, 1)[0],
+                     cpu.mem_read(detection + 19, 1)[0], cpu.mem_read(detection + 28, 1)[0])
+        compare("detection fields forwarded to position frame", forwarded, tuple(detection_prefix), (case,))
         parsed_records = [asdict(record) for record in parse_vendor(block)]
         parsed_window = dft_fields(payload, include_bins=True)
         expected = position_inputs_from_records(
@@ -427,6 +459,10 @@ def check_position_rows(
         if expected is None:
             raise ValueError(f"synthetic position frame {case} did not provide all four complete rows")
         oracle.call(0x35F28, PEN_STATE, PRESSURE_REPORT, FRAME_INPUT, instruction_limit=50000)
+        primary_peaks_match = all(position_peak_matches(row["powers"], row["first_antenna"],
+                                                       row["peak_antenna"]) for row in expected[:2])
+        compare("both primary peaks match", bool(cpu.mem_read(PEN_STATE + 5561, 1)[0]),
+                primary_peaks_match, (case,))
         compare("position peaks", list(cpu.mem_read(PEN_STATE + 5552, 4)),
                 [axis["peak_antenna"] for axis in expected], (case,))
         for offset, key in ((5264, "powers"), (5408, "measured_powers")):
@@ -765,6 +801,7 @@ def main() -> int:
                 packet_count += 1
         print(f"DFT header and bank extraction: {packet_count} packets matched")
         check_detection_routing(oracle, rng)
+        check_position_peak_agreement(oracle)
         check_registered_handlers(oracle)
         check_lift_frames(oracle)
         check_lift_reset(oracle)

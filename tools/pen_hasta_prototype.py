@@ -242,6 +242,13 @@ def position_row_powers(
     return powers, measured
 
 
+def position_peak_matches(powers: Sequence[int], first: int, reported_peak: int) -> bool:
+    """Check the reported antenna against the first strongest sample in a position row."""
+    if len(powers) != 9:
+        raise ValueError("expected nine position powers")
+    return first + max(range(9), key=powers.__getitem__) == reported_peak
+
+
 def select_position_edge_mode(
     bank_powers: tuple[int, int], active_slot: int, upper_threshold: int, lower_threshold: int,
 ) -> int:

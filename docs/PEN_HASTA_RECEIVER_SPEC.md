@@ -57,7 +57,7 @@ Offset  Size  Field
 | `0x5C` | Complex DFT window | **`12 + 96 * NumOfFreq` bytes**: `+0x04 u32 Timestamp`, `+0x08 u8 NumOfFreq`, `+0x09 u8 WindowId`, `+0x0A u16 Status`, `+0x0C u8 Meta`, `+0x0D u8 WindowType`, followed at `+0x10` by two axis banks of `48 * NumOfFreq` bytes each (`48` bytes per frequency bin; `u32` squared power at entry `+0x04`). |
 | `0x5D` | Antenna ranges | **12-byte payload** with the inclusive low and high antenna numbers for each wire bank at payload offsets 4–7. |
 | `0x5F` | Window metadata | **16-byte payload**. Window ID and type at payload offsets 4 and 5. Two auxiliary bytes follow. |
-| `0x62` | Pen detection | **16-byte payload**. Chip index, window ID, and window type at payload offsets 12, 13, and 14. |
+| `0x62` | Pen detection | **16-byte payload**. Bytes 0–11 carry receiver data. Chip index, window ID, and window type are at offsets 12, 13, and 14. |
 | `0x63` | Pen lift notification | **4-byte payload**. Payload offset 0 carries the reason byte. The native lift flag is true only for value `1`. |
 | `0x80` | Pen JNR metadata v2 | **100-byte payload**. Frequency masks are little-endian `u32` values at payload offsets 52 and 56 in DFT wire-bank order. |
 | `0x81` | Digital reference thresholds | **16-byte payload** containing eight little-endian `u16` values. |
@@ -108,6 +108,15 @@ the digital pressure receiver uses. The verifier checks eleven record
 handlers against the original Windows dispatch table and compares 256
 `0x62` packets. Each pressure fixture then runs through the original CCP
 block parser, its registered record handlers, and the frame builder.
+
+The Windows handler copies detection bytes 0–8 and 11 to shared fields in
+the routed slot. It stores bytes 9 and 10 in two arrays indexed by the
+chip byte. The handler accepts chip indices 0–8. The frame builder forwards
+the shared bytes, the selected chip, and that chip's two values. The
+oracle checks the slot copies for valid packets in the 256-packet routing
+set and the frame copies on 256 position fixtures. Capture replay keeps
+the 12 raw bytes under `detections` with their wire locations, including
+reports without a DFT window.
 
 The Windows parser resets pressure slot and frame readiness at the start of
 each CCP block. Splitting a complete fixture into two parser calls fails to
@@ -190,6 +199,15 @@ antenna range for each bank. The capture tool exposes these bounds under
 samples and the first, last, and reported peak antenna numbers for each row.
 When the complete nine-sample rows are within their ranges, replay exposes
 their squared powers and antenna indices under `position_inputs`.
+
+The position preparer also checks each primary row's reported peak against
+the strongest sample after edge correction. Equal powers select the first
+sample, including all-zero rows. Its combined flag requires both banks to
+agree. Replay exposes this as `primary_peaks_match` whenever all four
+selected rows can be prepared. The original checker matched on 1,024
+synthetic rows, and the combined flag matched on the same 256 wire
+fixtures used for position preparation. Separate receiver gates determine
+whether a matching peak is enough to produce a sample.
 
 The original Windows parser and position preparation matched both groups in
 both banks on 128 synthetic wire frames. For the same frames, the oracle fed
