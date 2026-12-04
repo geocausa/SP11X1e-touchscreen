@@ -14,7 +14,7 @@ stage:
 	mkdir -p "$(BUILD_DIR)"
 	cp Kbuild ../production-v1/g6ts_classifier_profile.h ../src/g6ts_pen_ccp.[ch] \
 		../src/g6ts_pen_stream.[ch] ../src/g6ts_pen_controls.[ch] \
-		../src/g6ts_pen_pressure.[ch] "$(BUILD_DIR)/"
+		../src/g6ts_pen_physical.[ch] ../src/g6ts_pen_pressure.[ch] "$(BUILD_DIR)/"
 	@if [ -n "$$PEN_DLL" ]; then \
 		$(PYTHON) ../tools/read_pen_tuning.py --button-header "$$PEN_DLL"; \
 	else \

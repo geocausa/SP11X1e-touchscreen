@@ -150,6 +150,7 @@ static void g6ts_pen_digital_controls(struct g6ts_pen_controls *state,
 		state->tool = G6TS_PEN_TOOL_IDLE;
 	if (sample->physical_override && message->code != G6TS_PEN_BUTTON_SELECT_ERASER)
 		state->tool = state->physical_tool;
+	state->phase_gate = message->code == G6TS_PEN_BUTTON_SELECT_ERASER;
 }
 
 static u8 g6ts_pen_physical_mapping(const struct g6ts_pen_control_tuning *tuning,

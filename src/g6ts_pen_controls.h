@@ -65,6 +65,7 @@ struct g6ts_pen_controls {
 	u8 invert_idle_frames;
 	u8 physical_loss_frames;
 	bool legacy_tool_valid;
+	bool phase_gate;
 };
 
 struct g6ts_pen_control_sample {

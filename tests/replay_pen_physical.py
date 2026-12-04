@@ -8,14 +8,21 @@ from pathlib import Path
 import random
 import struct
 
-from tests.replay_pen_button_wire import WindowsButtonWireOracle, general_record
-from tests.test_pen_ccp_c import Frame, KernelPenCcpTests, fsk_pressure_records, record
-from tests.test_pen_physical import PhysicalReceiver, PhysicalSample, packet_samples, receiver_sample
+from tests.replay_pen_button_wire import HALF_ORDER, WindowsButtonWireOracle, general_record, make_half
+from tests.test_pen_ccp_c import (
+    ButtonFskConfig, ButtonProfile, ControlTuning, Frame, KernelPenCcpTests, Stream,
+    capimg, fsk_pressure_records, record,
+)
+from tests.test_pen_physical import PhysicalReceiver, PhysicalSample, PhysicalTuning, packet_samples, receiver_sample
 from tools.check_pen_pressure_oracle import CONFIG, SCRATCH, STATE, WindowsPenOracle, compare
-from tools.check_pen_window_oracle import FRAME_INPUT, REPLAY_STATE, read_ccp_block
-from tools.pen_hasta_prototype import FskTone
+from tools.check_pen_signal_oracle import bits
+from tools.check_pen_window_oracle import (
+    FRAME_AREA, FRAME_INPUT, FSK_DESCRIPTOR, FSK_FRAME, PRESSURE_SIGNAL, REPLAY_STATE, read_ccp_block,
+)
+from tools.pen_hasta_prototype import FskTone, encode_hamming16_11_odd
 from tools.read_pen_tuning import (
-    read_pen_control_tuning, read_pen_physical_minimum_power, read_pen_tuning, read_position_panel_config,
+    TUNING_FIELDS, carrier_pairs, read_pen_control_tuning, read_pen_physical_minimum_power,
+    read_pen_tuning, read_position_panel_config,
 )
 
 
@@ -162,6 +169,173 @@ def check_wire(dll, kernel, minimum, mapping):
     print("Native HEAT physical wire handoff: 1,024 type-9 and 147 detector-0 reference windows matched")
 
 
+def check_stream_controls(dll: Path, kernel, minimum: int, mapping: tuple[int, int]) -> None:
+    tuning = read_pen_tuning(dll)
+    oracle = WindowsButtonWireOracle(dll, tuning)
+    reg, cpu = oracle.reg, oracle.cpu
+    pairs = carrier_pairs(tuning, 4)
+    fsk = ButtonFskConfig(gain=tuning[TUNING_FIELDS["fsk_power_gain"]])
+    for index, pair in enumerate(pairs):
+        fsk.carriers[index][:] = pair
+    profile = ButtonProfile(fsk, *oracle.thresholds, PhysicalTuning(minimum, ControlTuning(*mapping)))
+    stream = Stream()
+
+    scratch = SCRATCH + 0x2a000
+    cpu.mem_map(scratch, 0x8000)
+    host = scratch
+    manager = host + 0x540
+    manager_out = host + 0x36c
+    receiver_out = host + 0x200
+    receiver_state = scratch + 0x2000
+    project = scratch + 0x4000
+    cpu.mem_write(project, read_position_panel_config(dll))
+    cpu.mem_write(project + 0x2ca0, struct.pack("<HH", *oracle.thresholds))
+
+    def init_native() -> None:
+        cpu.mem_write(host, bytes(0x2000))
+        cpu.mem_write(receiver_state, bytes(0x1600))
+        cpu.reg_write(reg.UC_ARM64_REG_X19, host)
+        cpu.reg_write(reg.UC_ARM64_REG_X20, project)
+        cpu.reg_write(reg.UC_ARM64_REG_SP, SCRATCH + 0x8000)
+        for start, stop in ((0x6c514, 0x6c544), (0xa008, 0xa164)):
+            cpu.emu_start(oracle.base + start, oracle.base + stop, count=200)
+            compare("native stream controls init", cpu.reg_read(reg.UC_ARM64_REG_PC), oracle.base + stop, (start,))
+        oracle.call(0x234c8, manager + 0x1468, project + 0x2ca0)
+        oracle.call(0x25308, receiver_state + 0xd30, project + 0x490)
+        cpu.mem_write(manager + 5624, b"\x01")
+        cpu.mem_write(manager + 5628, struct.pack("<I", 0xffffffff))
+
+    def execute(start: int, stop: int, context: tuple) -> None:
+        cpu.emu_start(oracle.base + start, oracle.base + stop, count=1500)
+        compare("native stream controls handoff", cpu.reg_read(reg.UC_ARM64_REG_PC), oracle.base + stop, context)
+
+    def step_common(block: bytes, expected_role: int, context: tuple) -> None:
+        read_ccp_block(oracle, block)
+        oracle.call(0x67730, REPLAY_STATE)
+        compare("stream wire frame ready", cpu.reg_read(reg.UC_ARM64_REG_W0), 1, context)
+        compare("stream wire frame role", cpu.mem_read(FRAME_INPUT + 24, 1)[0], expected_role, context)
+        cpu.reg_write(reg.UC_ARM64_REG_X19, host)
+        cpu.reg_write(reg.UC_ARM64_REG_X20, FRAME_INPUT)
+        execute(0x6daec, 0x6daf4, context)
+        execute(0x6db24, 0x6db2c, context)
+        cpu.reg_write(reg.UC_ARM64_REG_X0, manager)
+        cpu.reg_write(reg.UC_ARM64_REG_X2, receiver_out)
+        execute(0xadbc, 0xadf0, context)
+        cpu.reg_write(reg.UC_ARM64_REG_X19, 0)
+        cpu.reg_write(reg.UC_ARM64_REG_X20, receiver_state)
+        cpu.reg_write(reg.UC_ARM64_REG_X21, FRAME_INPUT)
+        execute(0x3664c, 0x36660, context)
+        cpu.reg_write(reg.UC_ARM64_REG_X19, receiver_out)
+        execute(0x36f68, 0x3702c, context)
+
+    init_native()
+    rng = random.Random(0x6db24)
+    button_frames = physical_frames = 0
+    for case in range(192):
+        cycle = 100 + case
+        scan = case * 5 + 1
+        kind = (0x58, 0x80)[case % 2]
+        # Cycle start (type 6, detector 0): seeds FSK mode=3 and detector-0 phase reference.
+        ref_real, ref_imag = rng.randrange(-250, 250), rng.randrange(-250, 250)
+        ref_tone = FskTone(10, (ref_real,) * 9, (ref_imag,) * 9)
+        marker_rows = ([ref_tone] * 16, [ref_tone] * 16)
+        marker_powers = [ref_tone.power_at(4)] * 32
+        marker = general_record(scan) + record(0x5b, bytes(464)) + b"".join(fsk_pressure_records(
+            marker_rows, marker_powers, [30] * 32, [1] * 8, kind, 0,
+            digital_mode=3, window_type=6, cycle=cycle, chip=0, qualifier=0,
+        ))
+        step_common(marker, 0, (case, "marker"))
+        cpu.reg_write(reg.UC_ARM64_REG_X19, receiver_out)
+        cpu.reg_write(reg.UC_ARM64_REG_X20, receiver_state)
+        cpu.reg_write(reg.UC_ARM64_REG_X21, FRAME_INPUT)
+        execute(0x37038, 0x37074, (case, "marker-ref"))
+        cpu.mem_write(FSK_FRAME, bytes(96))
+        cpu.mem_write(FSK_DESCRIPTOR, bytes(104))
+        oracle.call(0x26830, SCRATCH, FRAME_INPUT, FSK_FRAME, FSK_DESCRIPTOR)
+        oracle.call(0x25fc0, SCRATCH, FSK_DESCRIPTOR, PRESSURE_SIGNAL)
+        report = capimg(scan, [(0xff00, marker)])
+        compare("stream marker ingest",
+                kernel.g6ts_pen_stream_ingest(ct.byref(stream), report, len(report), ct.byref(profile)),
+                0, (case,))
+
+        # Digital button pair (or rejected-qualifier miss): cycles through eraser(2), barrel(1), release(0), invalid.
+        payload_bits = bits((0, 0x10, 0x20, 0x20, 0x30)[case % 5], 6)
+        word = encode_hamming16_11_odd(6, payload_bits)
+        if case % 11 == 0:
+            word[3] ^= 1
+        rejected_button = case % 13 == 12
+        for half, order in enumerate(HALF_ORDER):
+            if rejected_button and half == 1:
+                break
+            rows, powers = make_half(rng, pairs, word, order, (case + half) & 1)
+            qual = 2 if rejected_button else (half & 1)
+            block = general_record(scan + 1 + half) + b"".join(fsk_pressure_records(
+                rows, powers, [30] * 32, [1] * 8, kind, (case * 2 + half) & 255,
+                digital_mode=0, window_type=10, cycle=cycle, chip=4, qualifier=qual,
+            ))
+            step_common(block, 4, (case, "btn", half))
+            if qual <= 1:
+                cpu.mem_write(FSK_FRAME, bytes(96))
+                cpu.mem_write(FSK_DESCRIPTOR, bytes(104))
+                oracle.call(0x26830, SCRATCH, FRAME_INPUT, FSK_FRAME, FSK_DESCRIPTOR)
+                oracle.call(0x26910, SCRATCH, PRESSURE_SIGNAL, FSK_DESCRIPTOR, instruction_limit=50000)
+                prepared = bytearray(cpu.mem_read(PRESSURE_SIGNAL, 52))
+                prepared[41] = cpu.mem_read(FRAME_INPUT + 30, 1)[0]
+                cpu.mem_write(receiver_out + 228, bytes(prepared))
+            oracle.call(0xa5d0, manager, manager_out, receiver_out)
+            report = capimg(scan + 1 + half, [(0xff00, block)])
+            compare("stream button ingest",
+                    kernel.g6ts_pen_stream_ingest(ct.byref(stream), report, len(report), ct.byref(profile)),
+                    1, (case, half))
+            button_frames += 1
+
+        # Physical type-9 window: observes phase gate latched from previous digital eraser selection!
+        mode = rng.choice((1, 2, 3, 3, 3))
+        qual = rng.choice((0, 0, 1, 2, 3))
+        phys_block = wire_block(rng, case + 9000, 9, 3, qual, mode)
+        step_common(phys_block, 3, (case, "phys"))
+        oracle.call(0x367e0, receiver_state, FRAME_INPUT, receiver_out)
+        oracle.call(0xa5d0, manager, manager_out, receiver_out)
+        report = capimg(scan + 3, [(0xff00, phys_block)])
+        compare("stream physical ingest",
+                kernel.g6ts_pen_stream_ingest(ct.byref(stream), report, len(report), ct.byref(profile)),
+                1, (case,))
+        physical_frames += 1
+
+        native_state = cpu.mem_read(manager, 0x1640)
+        tool, invert = struct.unpack_from("<II", native_state, 5504)
+        valid, physical = struct.unpack_from("<II", native_state, 5544)
+        native_host_gate = bool(cpu.mem_read(host + 1334, 1)[0])
+        native_recv_gate = cpu.mem_read(receiver_state + 0x15ba, 1)[0]
+        compare("stream unified control & phase-gate state",
+                (tool, invert, physical, native_state[5556], native_state[5664],
+                 bool(valid), native_host_gate, native_recv_gate, read_result(cpu, receiver_out)),
+                (stream.controls.tool, stream.controls.invert, stream.controls.physical_tool,
+                 stream.controls.invert_idle_frames, stream.controls.physical_loss_frames,
+                 stream.controls.legacy_tool_valid, stream.controls.phase_gate,
+                 stream.physical_phase_gate, stream.physical_result.values()),
+                (case,))
+
+        if case % 48 == 47:
+            lift = record(0x63, b"\x01\0\0\0")
+            report = capimg(scan + 4, [(0xff00, lift)])
+            compare("stream lift ingest",
+                    kernel.g6ts_pen_stream_ingest(ct.byref(stream), report, len(report), ct.byref(profile)),
+                    1, (case,))
+            # Native lift resets receiver (+0x15ba and physical hold) and session controls.
+            oracle.call(0x258a0, receiver_state + 0xd30)
+            cpu.mem_write(receiver_state + 0x15ba, bytes(1))
+            cpu.mem_write(receiver_out, bytes(368))
+            cpu.mem_write(host + 1334, bytes(1))
+            oracle.call(0x234c8, manager + 0x1468, project + 0x2ca0)
+            cpu.mem_write(manager + 5504, bytes(60))
+            cpu.mem_write(manager + 5664, bytes(1))
+            cpu.mem_write(manager + 5624, b"\x01")
+            cpu.mem_write(manager + 5628, struct.pack("<I", 0xffffffff))
+    print(f"Native HEAT stream controls & phase-gate feedback: "
+          f"{button_frames} button and {physical_frames} physical windows matched")
+
+
 def check(oracle, receiver, samples):
     count = 0
     for sample in samples:
@@ -223,6 +397,7 @@ def main():
             for data in (*range(0x80, 0xd1, 8), 0, 1, 0, 7):
                 count += check(oracle, receiver, packet_samples(data))
         check_wire(args.dll, KernelPenCcpTests.ccp, minimum, installed)
+        check_stream_controls(args.dll, KernelPenCcpTests.ccp, minimum, installed)
     finally:
         KernelPenCcpTests.doClassCleanups()
     print(f"Native HEAT physical pen receiver: {count:,} samples matched")

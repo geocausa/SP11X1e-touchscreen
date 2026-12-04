@@ -218,10 +218,18 @@ wire bank order, centre powers, phase and the resulting tool fields.
 Run both comparisons with
 `python -m tests.replay_pen_physical /path/to/TouchPenProcessor0C83.dll`.
 
-The experimental driver exposes complete type-9 windows through
-`physical_windows`. The replay supplies the host phase flag separately
-from HEAT and exercises its native latch. Connecting that flag and the
-receiver handoff to live controls, position and Linux input remains open.
+The experimental driver now decodes type-9 physical tool windows alongside
+paired type-10 digital buttons and detector-0 phase references when built with
+the local OLED profile, exposing `physical_decoded`, `control_tool`,
+`control_invert` and `phase_gate` in `pen_stream_stats`. The host phase gate
+comes directly from the digital button control update when eraser selection
+(`code == 2`) is active, and latches in the physical receiver on the next
+non-lift window until reset. An end-to-end replay exercised both paths together
+through the original CCP parser, frame builder, host phase-gate copy, receiver
+latch, physical decoder and manager controls across 370 digital button windows
+and 192 physical windows, plus all 16,384 sequential control updates.
+Connecting position, pressure and tilt into the lifecycle and Linux input
+remains open.
 
 [`g6ts_pen_pressure.c`](../src/g6ts_pen_pressure.c) consumes the two banks
 of a type-11 pressure window. It reuses each bank's cached index when

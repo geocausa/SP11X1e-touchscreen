@@ -13,7 +13,9 @@
 void g6ts_pen_stream_reset(struct g6ts_pen_stream *stream)
 {
 	g6ts_pen_ccp_reset(&stream->tracker);
+	g6ts_pen_physical_reset(&stream->physical);
 	memset(stream->evidence, 0, sizeof(stream->evidence));
+	memset(stream->physical_reference, 0, sizeof(stream->physical_reference));
 	stream->last_position_scan = 0;
 	stream->last_pressure_scan = 0;
 	stream->last_button_scan = 0;
@@ -21,6 +23,9 @@ void g6ts_pen_stream_reset(struct g6ts_pen_stream *stream)
 	stream->button = (struct g6ts_pen_button_receiver) {
 		.state.code = G6TS_PEN_BUTTON_USE_PHYSICAL,
 	};
+	stream->physical_result = (struct g6ts_pen_physical_result){};
+	stream->controls = (struct g6ts_pen_controls){};
+	stream->physical_phase_gate = 0;
 }
 
 static void g6ts_pen_stream_button(struct g6ts_pen_stream *stream,
@@ -28,11 +33,30 @@ static void g6ts_pen_stream_button(struct g6ts_pen_stream *stream,
 				   const struct g6ts_pen_ccp_frame *frame)
 {
 	struct g6ts_pen_button_receiver *receiver = &stream->button;
+	struct g6ts_pen_control_sample control = {
+		.role = frame->chip,
+		.qualifier = frame->qualifier,
+		.physical_override = stream->physical_result.override == 1,
+	};
 	struct g6ts_pen_button_message message;
 	struct g6ts_pen_button_half next;
 	int ret;
 
-	if (!profile || !receiver->mode_known || frame->chip != G6TS_PEN_BUTTON_ROLE)
+	if (!profile || frame->chip != G6TS_PEN_BUTTON_ROLE)
+		return;
+
+	if (frame->qualifier > 1) {
+		g6ts_pen_button_update(&receiver->state, G6TS_PEN_BUTTON_MISSING,
+				       G6TS_PEN_BUTTON_RELEASE);
+		message = (struct g6ts_pen_button_message){
+			.code = receiver->state.code,
+			.valid = true,
+		};
+		g6ts_pen_controls_update(&stream->controls, &profile->physical.map,
+					 &control, &message);
+		return;
+	}
+	if (!receiver->mode_known)
 		return;
 
 	ret = g6ts_pen_decode_button_half(frame, &profile->fsk, receiver->mode, &next);
@@ -48,8 +72,39 @@ static void g6ts_pen_stream_button(struct g6ts_pen_stream *stream,
 				       profile->one_power, profile->zero_power, &message);
 		stream->button_pairs++;
 		stream->button_messages += message.decoded;
+		g6ts_pen_controls_update(&stream->controls, &profile->physical.map,
+					 &control, &message);
 	}
 	receiver->first_ready = false;
+}
+
+static void g6ts_pen_stream_physical(struct g6ts_pen_stream *stream,
+				     const struct g6ts_pen_button_profile *profile,
+				     const struct g6ts_pen_ccp_frame *frame)
+{
+	struct g6ts_pen_physical_sample sample;
+	struct g6ts_pen_control_sample control;
+	struct g6ts_pen_button_message empty = {};
+
+	if (!profile ||
+	    g6ts_pen_physical_prepare(frame, stream->physical_reference,
+				      stream->physical_phase_gate, &sample))
+		return;
+
+	g6ts_pen_physical_update(&stream->physical, &profile->physical,
+				 &sample, &stream->physical_result);
+	stream->physical_decoded++;
+	control = (struct g6ts_pen_control_sample){
+		.invert = stream->physical_result.invert,
+		.role = frame->chip,
+		.qualifier = frame->qualifier,
+		.primary = stream->physical_result.primary,
+		.secondary = stream->physical_result.secondary,
+		.physical_override = stream->physical_result.override == 1,
+		.legacy_tool_valid = stream->physical_result.legacy_data != 0,
+	};
+	g6ts_pen_controls_update(&stream->controls, &profile->physical.map,
+				 &control, &empty);
 }
 
 static int g6ts_pen_stream_section(struct g6ts_pen_stream *stream, const u8 *data, size_t len,
@@ -58,11 +113,14 @@ static int g6ts_pen_stream_section(struct g6ts_pen_stream *stream, const u8 *dat
 	struct g6ts_pen_ccp_frame frame;
 	int result = g6ts_pen_ccp_parse(data, len, &frame);
 
-	if (result > G6TS_PEN_CCP_NONE && result != G6TS_PEN_CCP_LIFT &&
-	    frame.cycle != stream->button.cycle) {
-		stream->button.cycle = frame.cycle;
-		stream->button.expect_second = false;
-		stream->button.first_ready = false;
+	if (result > G6TS_PEN_CCP_NONE && result != G6TS_PEN_CCP_LIFT) {
+		if (stream->controls.phase_gate)
+			stream->physical_phase_gate = 1;
+		if (frame.cycle != stream->button.cycle) {
+			stream->button.cycle = frame.cycle;
+			stream->button.expect_second = false;
+			stream->button.first_ready = false;
+		}
 	}
 
 	switch (result) {
@@ -71,9 +129,12 @@ static int g6ts_pen_stream_section(struct g6ts_pen_stream *stream, const u8 *dat
 			stream->button.state.code = G6TS_PEN_BUTTON_USE_PHYSICAL;
 		stream->button.mode = frame.digital_receiver_mode;
 		stream->button.mode_known = true;
+		g6ts_pen_physical_reference(&frame, stream->physical_reference);
 		return G6TS_PEN_CCP_NONE;
 	case G6TS_PEN_CCP_POSITION:
 		stream->ring = g6ts_pen_ccp_track(&stream->tracker, &frame, stream->evidence);
+		if (!frame.chip)
+			g6ts_pen_physical_reference(&frame, stream->physical_reference);
 		stream->last_position_scan = scan;
 		stream->position_windows++;
 		break;
@@ -83,6 +144,7 @@ static int g6ts_pen_stream_section(struct g6ts_pen_stream *stream, const u8 *dat
 		break;
 	case G6TS_PEN_CCP_PHYSICAL:
 		stream->physical_windows++;
+		g6ts_pen_stream_physical(stream, profile, &frame);
 		break;
 	case G6TS_PEN_CCP_BUTTON:
 		stream->last_button_scan = scan;

@@ -56,6 +56,7 @@ class WindowsControlsOracle(WindowsPenOracle):
                 raise RuntimeError("Windows did not initialize the pen control project")
         config, = struct.unpack("<Q", cpu.mem_read(self.manager, 8))
         compare("controls selected by the native initializer", tuple(cpu.mem_read(config + 588, 2)), mapping, ())
+        cpu.mem_write(BANK, bytes(512))
 
     def update(self, sample: ControlSample, message: bytes) -> tuple:
         frame = bytearray(368)
@@ -66,14 +67,14 @@ class WindowsControlsOracle(WindowsPenOracle):
         struct.pack_into("<I", frame, 180, sample.invert)
         struct.pack_into("<I", frame, 356, sample.physical_override)
         self.cpu.mem_write(WINDOW, bytes(frame))
-        self.cpu.mem_write(BANK, bytes(512))
         self.cpu.mem_write(self.manager + 5496, struct.pack("<I", sample.session))
         self.message = message
         self.call(0xA5D0, self.manager, BANK, WINDOW)
         state = self.cpu.mem_read(self.manager, 0x1640)
         tool, invert = struct.unpack_from("<II", state, 5504)
         valid, physical = struct.unpack_from("<II", state, 5544)
-        return tool, invert, physical, state[5556], state[5664], bool(valid)
+        phase_gate = bool(self.cpu.mem_read(BANK + 458, 1)[0])
+        return tool, invert, physical, state[5556], state[5664], bool(valid), phase_gate
 
 
 def check_downlink(dll: Path, kernel) -> list[tuple[ButtonMessage, bytes]]:

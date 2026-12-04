@@ -85,6 +85,8 @@ def button_profile_header(dll: Path, tuning: bytes) -> str:
     if len(pairs) != 8 or any(row is None or row >= 16 for pair in pairs for row in pair):
         raise ValueError("expected eight paired carriers in the reviewed button project")
     one, zero = read_pen_button_thresholds(dll)
+    minimum_power = read_pen_physical_minimum_power(dll)
+    primary, secondary = read_pen_control_tuning(dll)
     gain = tuning[TUNING_FIELDS["fsk_power_gain"]]
     rows = "\n".join(f"\t\t\t{{ {a}, {b} }}," for a, b in pairs)
     return f"""/* Generated from the local OLED project. */
@@ -97,6 +99,13 @@ static const struct g6ts_pen_button_profile g6ts_pen_button_profile = {{
 	}},
 	.one_power = {one},
 	.zero_power = {zero},
+	.physical = {{
+		.minimum_relative_power = {minimum_power},
+		.map = {{
+			.primary = {primary},
+			.secondary = {secondary},
+		}},
+	}},
 }};
 #define G6TS_PEN_BUTTON_PROFILE (&g6ts_pen_button_profile)"""
 

@@ -16,8 +16,8 @@ to a separate step. The module identifies itself as `native-heat-ingress`.
 The offset-based patch verifies its production source against the archived
 checksum before staging.
 
-For button decoding, supply the installed OLED Windows processor when
-building.
+For button and physical tool decoding, supply the installed OLED Windows
+processor when building.
 
 ```sh
 make -C native-heat KDIR=/lib/modules/$(uname -r)/build \
@@ -25,21 +25,22 @@ make -C native-heat KDIR=/lib/modules/$(uname -r)/build \
 ```
 
 The build verifies the local DLL hash and writes only the carrier mapping,
-gain and button confidence limits to a generated header in the build
-directory. A build without `PEN_DLL` counts complete HEAT windows and
-leaves button decoding disabled.
+gain, button confidence limits, physical minimum power and tool mappings to
+a generated header in the build directory. A build without `PEN_DLL` counts
+complete HEAT windows and leaves button and physical decoding disabled.
 
 On a system running this variant, `pen_stream_stats` on the SPI device
 reports complete position, pressure, digital button and physical tool
 windows, lift notifications, malformed reports, and the most recent
 position, pressure and digital button scan times. The
 `physical_windows` count comes from complete type-9 HEAT windows.
-A build with a button profile also reports `button_pairs`, `button_messages`
-and `button_code`. The saved code is 0 for release, 1 to use the physical
-selection, 2 for eraser selection and 3 for barrel selection. These fields
-track the native digital decoder. The physical tool decoder and Linux pen
-reports are exercised offline. Live pen events still need the receiver
-and input handoff.
+A build with a profile also reports `button_pairs`, `button_messages`,
+`button_code`, `physical_decoded`, `control_tool`, `control_invert` and
+`phase_gate`. The saved `button_code` is 0 for release, 1 to use the physical
+selection, 2 for eraser selection and 3 for barrel selection; digital eraser
+selection sets the host phase gate that latches on the next non-lift window
+for the type-9 physical tool decoder. Live pen events still need the
+position/pressure/tilt receiver handoff and Linux input integration.
 
 Lift, suspend, recovery and malformed input clear the decoder state and
 retain cumulative counts. Pen-only HEAT reports also reach this path.

@@ -4,11 +4,13 @@
 
 #include "g6ts_pen_ccp.h"
 #include "g6ts_pen_controls.h"
+#include "g6ts_pen_physical.h"
 
 struct g6ts_pen_button_profile {
 	struct g6ts_pen_button_fsk_tuning fsk;
 	u16 one_power;
 	u16 zero_power;
+	struct g6ts_pen_physical_tuning physical;
 };
 
 struct g6ts_pen_button_receiver {
@@ -37,6 +39,12 @@ struct g6ts_pen_stream {
 	u64 button_pairs;
 	u64 button_messages;
 	u64 physical_windows;
+	u64 physical_decoded;
+	struct g6ts_pen_physical_state physical;
+	struct g6ts_pen_physical_result physical_result;
+	struct g6ts_pen_controls controls;
+	s16 physical_reference[2];
+	u8 physical_phase_gate;
 };
 
 /* Clear live state across lift, suspend and receive faults, retaining counts. */

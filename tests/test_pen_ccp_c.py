@@ -224,8 +224,43 @@ class ButtonMessage(ct.Structure):
     _fields_ = [("code", ct.c_uint32), ("valid", ct.c_bool), ("suppress_tip", ct.c_bool), ("decoded", ct.c_bool)]
 
 
+class ControlTuning(ct.Structure):
+    _fields_ = [("primary", ct.c_uint8), ("secondary", ct.c_uint8)]
+
+
+class Controls(ct.Structure):
+    _fields_ = [("tool", ct.c_uint32), ("invert", ct.c_uint32), ("physical_tool", ct.c_uint32),
+                ("invert_idle_frames", ct.c_uint8), ("physical_loss_frames", ct.c_uint8),
+                ("legacy_tool_valid", ct.c_bool), ("phase_gate", ct.c_bool)]
+
+
+class PhysicalState(ct.Structure):
+    _fields_ = [
+        ("legacy_data", ct.c_uint32), ("legacy_slots", ct.c_uint32),
+        ("word", ct.c_uint16), ("word_bits", ct.c_uint16),
+        ("invert_data", ct.c_uint16), ("invert_slots", ct.c_uint16),
+        ("hold_count", ct.c_uint8 * 2), ("hold_confirmed", ct.c_bool),
+        ("override", ct.c_uint8),
+    ]
+
+
+class PhysicalTuning(ct.Structure):
+    _fields_ = [("minimum_relative_power", ct.c_uint32), ("map", ControlTuning)]
+
+
+class PhysicalResult(ct.Structure):
+    _fields_ = [
+        ("legacy_data", ct.c_uint32), ("invert", ct.c_uint8), ("primary", ct.c_bool),
+        ("secondary", ct.c_bool), ("override", ct.c_uint8),
+    ]
+
+    def values(self):
+        return tuple(getattr(self, field) for field, _ in self._fields_)
+
+
 class ButtonProfile(ct.Structure):
-    _fields_ = [("fsk", ButtonFskConfig), ("one_power", ct.c_uint16), ("zero_power", ct.c_uint16)]
+    _fields_ = [("fsk", ButtonFskConfig), ("one_power", ct.c_uint16), ("zero_power", ct.c_uint16),
+                ("physical", PhysicalTuning)]
 
 
 class ButtonReceiver(ct.Structure):
@@ -241,17 +276,9 @@ class Stream(ct.Structure):
         ("last_position_scan", ct.c_uint16), ("last_pressure_scan", ct.c_uint16), ("last_button_scan", ct.c_uint16),
         ("evidence", ct.c_uint8 * 2), ("ring", ct.c_int), ("button", ButtonReceiver),
         ("button_pairs", ct.c_uint64), ("button_messages", ct.c_uint64), ("physical_windows", ct.c_uint64),
+        ("physical_decoded", ct.c_uint64), ("physical", PhysicalState), ("physical_result", PhysicalResult),
+        ("controls", Controls), ("physical_reference", ct.c_int16 * 2), ("physical_phase_gate", ct.c_uint8),
     ]
-
-
-class ControlTuning(ct.Structure):
-    _fields_ = [("primary", ct.c_uint8), ("secondary", ct.c_uint8)]
-
-
-class Controls(ct.Structure):
-    _fields_ = [("tool", ct.c_uint32), ("invert", ct.c_uint32), ("physical_tool", ct.c_uint32),
-                ("invert_idle_frames", ct.c_uint8), ("physical_loss_frames", ct.c_uint8),
-                ("legacy_tool_valid", ct.c_bool)]
 
 
 class ControlSample(ct.Structure):
