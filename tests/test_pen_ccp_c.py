@@ -23,7 +23,7 @@ from tools.pen_hasta_prototype import (
     FskTone, PEN_MODEL_GEOMETRY, PenReceiverSample, PositionBaseline, PositionTracking, PreparedPenSample,
     RingPosition, adjust_position_baseline,
     calculate_standard_polar_tilt_azimuth, centroid_3pt_power, combine_hybrid_pressure_10bit,
-    estimate_pressure_bank, estimate_provisional_ring_position, estimate_ring_position, pen_model_class,
+    encode_hamming16_11_odd, estimate_pressure_bank, estimate_provisional_ring_position, estimate_ring_position, pen_model_class,
     polar_to_cartesian_tilt_centideg, position_peak_matches, prepare_pen_report, prepare_pen_sample,
     pressure_symbol_confidence, scale_pen_antenna_centroid, scale_pressure_internal,
     select_position_edge_mode, select_position_mode, select_pressure_refinement, standard_tilt_from_ring,
@@ -35,6 +35,7 @@ CC = shlex.split(os.environ.get("HOSTCC") or "cc")
 EVIDENCE_NAMES = ("primary_present", "secondary_present", "primary_rejected",
                   "secondary_rejected", "refresh_hold", "keep_secondary")
 HEADERS = {
+    "array_size.h": "#define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))\n",
     "types.h": """
 #include <stdbool.h>
 #include <stddef.h>
@@ -57,6 +58,10 @@ typedef int64_t s64;
 #include <stdint.h>
 #define BIT(n) (1UL << (n))
 #define BIT_ULL(n) (1ULL << (n))
+static inline int hweight16(uint16_t value)
+{
+    return __builtin_popcount(value);
+}
 static inline int fls(unsigned int value)
 {
     return value ? 32 - __builtin_clz(value) : 0;
@@ -208,6 +213,34 @@ class LifecycleSample(ct.Structure):
         ("frame_kind", ct.c_uint8), ("position", ct.c_uint8), ("qualifier", ct.c_uint8),
         ("alternate", ct.c_bool), ("proximity", ct.c_bool), ("restrict", ct.c_bool), ("motion", ct.c_bool),
     ]
+
+
+class ButtonHalf(ct.Structure):
+    _fields_ = [("strength", ct.c_int32 * 8), ("bits", ct.c_uint8)]
+
+
+class ButtonState(ct.Structure):
+    _fields_ = [("code", ct.c_int), ("passive_seen", ct.c_bool), ("misses", ct.c_uint8)]
+
+
+class ButtonMessage(ct.Structure):
+    _fields_ = [("code", ct.c_uint32), ("valid", ct.c_bool), ("suppress_tip", ct.c_bool), ("decoded", ct.c_bool)]
+
+
+class ControlTuning(ct.Structure):
+    _fields_ = [("primary", ct.c_uint8), ("secondary", ct.c_uint8)]
+
+
+class Controls(ct.Structure):
+    _fields_ = [("tool", ct.c_uint32), ("invert", ct.c_uint32), ("physical_tool", ct.c_uint32),
+                ("invert_idle_frames", ct.c_uint8), ("physical_loss_frames", ct.c_uint8),
+                ("legacy_tool_valid", ct.c_bool)]
+
+
+class ControlSample(ct.Structure):
+    _fields_ = [("invert", ct.c_uint32), ("session", ct.c_uint32), ("role", ct.c_uint8),
+                ("qualifier", ct.c_uint8), ("primary", ct.c_uint8), ("secondary", ct.c_uint8),
+                ("physical_override", ct.c_bool), ("legacy_tool_valid", ct.c_bool)]
 
 
 class PositionTuning(ct.Structure):
@@ -400,7 +433,8 @@ class KernelPenCcpTests(unittest.TestCase):
             "-I", str(scratch), str(SRC / "g6ts_pen_ccp.c"), str(SRC / "g6ts_pen_position.c"),
             str(SRC / "g6ts_pen_pressure.c"), str(SRC / "g6ts_pen_tilt.c"),
             str(SRC / "g6ts_pen_report.c"), str(SRC / "g6ts_pen_stream.c"),
-            str(SRC / "g6ts_pen_lifecycle.c"), str(SRC / "g6ts_pen_motion.c"), "-o", str(library),
+            str(SRC / "g6ts_pen_lifecycle.c"), str(SRC / "g6ts_pen_motion.c"),
+            str(SRC / "g6ts_pen_controls.c"), "-o", str(library),
         ], check=True)
         cls.ccp = ct.CDLL(str(library))
         cls.ccp.g6ts_pen_ccp_parse.argtypes = [ct.c_void_p, ct.c_size_t, ct.POINTER(Frame)]
@@ -491,6 +525,23 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.POINTER(LifecycleSample), ct.c_int32, ct.c_int32, ct.POINTER(ReportSample),
         ]
         cls.ccp.g6ts_pen_lifecycle_queue.restype = ct.c_bool
+        cls.ccp.g6ts_pen_decode_button.argtypes = [
+            ct.POINTER(ButtonState), ct.POINTER(ButtonHalf), ct.POINTER(ButtonHalf),
+            ct.c_uint16, ct.c_uint16, ct.POINTER(ButtonMessage),
+        ]
+        cls.ccp.g6ts_pen_decode_button.restype = None
+        cls.ccp.g6ts_pen_button_update.argtypes = [ct.POINTER(ButtonState), ct.c_int, ct.c_int]
+        cls.ccp.g6ts_pen_button_update.restype = None
+        cls.ccp.g6ts_pen_controls_update.argtypes = [
+            ct.POINTER(Controls), ct.POINTER(ControlTuning), ct.POINTER(ControlSample), ct.POINTER(ButtonMessage),
+        ]
+        cls.ccp.g6ts_pen_controls_update.restype = None
+
+    def decode_button(self, state, first, second, one_power, zero_power):
+        message = ButtonMessage()
+        self.ccp.g6ts_pen_decode_button(ct.byref(state), ct.byref(first), ct.byref(second), one_power, zero_power,
+                                        ct.byref(message))
+        return message
 
     def parse(self, data):
         buffer = ct.create_string_buffer(data)
@@ -1299,3 +1350,49 @@ class KernelPenCcpTests(unittest.TestCase):
                                           ct.byref(report))
             self.assertEqual((pen.kind, pen.contact_state, report.flags, report.pressure), expected)
             self.assertEqual((report.x, report.y, previous.previous.status), (100, 200, 7))
+
+    def test_kernel_button_downlink_holds_tool_over_three_failed_words(self):
+        state = ButtonState()
+        first = (15, 14, 13, 12, 7, 6, 5, 4)
+        second = (11, 10, 9, 8, 3, 2, 1, 0)
+
+        def decode(word, strengths):
+            halves = [ButtonHalf((ct.c_int32 * 8)(*(strengths[i] for i in order)),
+                                 sum(word[i] << j for j, i in enumerate(order)))
+                      for order in (first, second)]
+            return self.decode_button(state, *halves, 100, 100)
+
+        pressed = encode_hamming16_11_odd(6, (0, 1, 0, 0, 0, 0))
+        good, weak = [64] * 16, [0] * 16
+        decoded = decode(pressed, good)
+        self.assertEqual((decoded.valid, decoded.decoded, decoded.code), (True, True, 3))
+        for expected in (3, 3, 3, 1):
+            decoded = decode(pressed, weak)
+            self.assertEqual((decoded.valid, decoded.decoded, decoded.code), (True, False, expected))
+        released = encode_hamming16_11_odd(6, (0, 0, 0, 0, 0, 0))
+        self.assertEqual(decode(released, good).code, 0)
+        other = encode_hamming16_11_odd(4, (0, 1, 0, 0, 0, 0))
+        self.assertFalse(decode(other, good).valid)
+
+    def test_kernel_pen_tool_selection_drives_lifecycle_report(self):
+        tuning = ControlTuning(4, 8)
+        controls, tracking, report_state = Controls(), PenTracking(), ReportState()
+        timing, motion = LifecycleTiming(2, 3, 4, 3, 5), MotionTuning(10, 5, 0)
+        geometry = ReportGeometry(27388, 18258)
+        physical = ControlSample(1, 1, 0, 0, 1, 0, False, False)
+        self.ccp.g6ts_pen_controls_update(ct.byref(controls), ct.byref(tuning), ct.byref(physical),
+                                         ct.byref(ButtonMessage()))
+        self.assertEqual((controls.tool, controls.physical_tool, controls.invert), (0, 2, 1))
+        digital = ControlSample(role=4)
+        for code, expected in ((1, 5), (3, 5), (2, 9), (0, 1)):
+            self.ccp.g6ts_pen_controls_update(ct.byref(controls), ct.byref(tuning), ct.byref(digital),
+                                             ct.byref(ButtonMessage(code, True)))
+            lifecycle = LifecycleSample(controls.tool, controls.invert, 0, 6, 0, 0, False, True, False, False)
+            pen = ReportSample(x=100, y=200)
+            self.assertTrue(self.ccp.g6ts_pen_lifecycle_queue(
+                ct.byref(tracking), ct.byref(timing), ct.byref(motion), ct.byref(lifecycle), 0, 0, ct.byref(pen),
+            ))
+            event = PenReportEvent()
+            self.ccp.g6ts_pen_build_report(ct.byref(report_state), ct.byref(pen), 0, ct.byref(geometry),
+                                          ct.byref(event))
+            self.assertEqual(event.flags, expected)

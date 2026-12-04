@@ -785,6 +785,17 @@ all eight upper bits to meet their thresholds and, if the Hamming check ran,
 the upper half to pass its odd-parity check. This fallback cannot recover the
 lower payload bits needed for a full pen ID.
 
+The kernel button decoder takes the bits and signed strengths from the
+two demodulated halves. An accepted button word can request release or
+update the digital selection. A held digital button survives the first
+three missing updates. The fourth uses the receiver's cached physical
+selection. The tool selector applies the installed project's two physical
+button mappings and the receiver's eraser switch. The intermediate
+message codes pass through this selector before becoming barrel or
+eraser flags in the Linux report. The comparison runs the Windows
+dispatcher, button hold and tool manager against the kernel code using
+prepared symbols and receiver fields.
+
 ### 6.2 Extended Hamming(16, 11) Odd-Parity Verification
 
 The 16 received bits `word[0..15]` map to Hamming buffer `h[0..15]` as:

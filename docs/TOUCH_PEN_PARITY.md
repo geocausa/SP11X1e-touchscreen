@@ -16,7 +16,7 @@ decoded reports. The live receiver and companion features remain open.
 | Geometry | Feature 0x06 parsed, 46x68 accepted, physical resolution set | Other panels/geometries unsupported; orientation flags are recorded, not a general orientation transform |
 | Power management | OFF by default, asynchronous cold recovery; final Patch 8 cold-booted real `s2idle` + post-wake touch passed (`test7`, 147 ms post-exit init, +1,052 Heat frames, 0 resets); optional SLEEP/warm path | Repeated `s2idle` cycles and battery-draw measurements |
 | Firmware-decoded fallback pen (`Col07`, report 0x01) | No Linux decoding/input path | Descriptor-verified packet layout and live pen test in fallback mode |
-| Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | Isolated driver variant routes pen windows from the finger driver's receive path. Kernel tip and ring fitting, tilt, pressure and report assembly from prepared fields | Contact and tool state, alternate carrier paths and hardware tests |
+| Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | Isolated driver variant routes pen windows from the finger driver's receive path. Kernel tip and ring fitting, tilt, pressure, tool selection and report assembly from prepared fields | Live receiver integration, alternate carrier paths and hardware tests |
 | Pen hover/pressure/tilt/barrel/eraser | Kernel input adapter tested with synthetic decoded samples | Live receiver output, caller-supplied panel geometry, live event and lifecycle validation |
 | Pen-aware palm rejection | Finger shape/bezel guards exist; no pen-driven rejection | Valid timestamped pen location/proximity and tested suppression policy |
 | Pen ID, battery, Bluetooth adaptation (`Col05`) | Offline pen ID assembly and preliminary battery parsing | Validate receiver data and battery on hardware, then evaluate host identity and BlueZ/HID integration |
@@ -178,8 +178,20 @@ report builder across all six phases, including tip, barrel and eraser
 flags. Run these comparisons with
 `python -m tests.replay_pen_motion /path/to/TouchPenProcessor0C83.dll`
 in an environment with Unicorn. Supplying the native qualifiers,
-coordinate adjustments and tool mode from live HEAT and dispatching
-reports to Linux input remain open.
+coordinate adjustments from live HEAT and dispatching reports to Linux
+input remain open.
+
+[`g6ts_pen_controls.c`](../src/g6ts_pen_controls.c) assembles the button
+message from two demodulated HEAT windows. It checks parity and symbol
+strengths, reproduces the native button hold during weak reception, and
+combines the digital result with the receiver's physical tool state.
+The installed processor matched 8,192 paired windows, 16,384 button-hold
+updates and 16,384 tool-selection updates. The host test passes these
+tool values into the lifecycle and checks the resulting Linux report
+flags. Run the installed-processor comparison with
+`python -m tests.replay_pen_controls /path/to/TouchPenProcessor0C83.dll`.
+The kernel still needs to obtain the eight button symbols and physical
+tool fields from live HEAT windows.
 
 [`g6ts_pen_pressure.c`](../src/g6ts_pen_pressure.c) consumes the two banks
 of a type-11 pressure window. It reuses each bank's cached index when

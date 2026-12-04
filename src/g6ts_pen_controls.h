@@ -1,0 +1,96 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef _G6TS_PEN_CONTROLS_H
+#define _G6TS_PEN_CONTROLS_H
+
+#include <linux/types.h>
+
+#define G6TS_PEN_BUTTON_SYMBOLS	8
+
+struct g6ts_pen_button_half {
+	s32 strength[G6TS_PEN_BUTTON_SYMBOLS];
+	u8 bits;		/* Bit 0 is the first received symbol. */
+};
+
+enum g6ts_pen_button_code {
+	G6TS_PEN_BUTTON_RELEASE,
+	G6TS_PEN_BUTTON_USE_PHYSICAL,
+	G6TS_PEN_BUTTON_SELECT_ERASER,
+	G6TS_PEN_BUTTON_SELECT_BARREL,
+};
+
+enum g6ts_pen_button_signal {
+	G6TS_PEN_BUTTON_PRESSED,
+	G6TS_PEN_BUTTON_RELEASED,
+	G6TS_PEN_BUTTON_PASSIVE,
+	G6TS_PEN_BUTTON_MISSING,
+};
+
+struct g6ts_pen_button_state {
+	enum g6ts_pen_button_code code;
+	bool passive_seen;
+	u8 misses;
+};
+
+struct g6ts_pen_button_message {
+	u32 code;
+	bool valid;
+	bool suppress_tip;
+	bool decoded;
+};
+
+enum g6ts_pen_tool_mode {
+	G6TS_PEN_TOOL_IDLE,
+	G6TS_PEN_TOOL_TIP,
+	G6TS_PEN_TOOL_BARREL,
+	G6TS_PEN_TOOL_ERASER,
+};
+
+struct g6ts_pen_control_tuning {
+	u8 primary;
+	u8 secondary;
+};
+
+struct g6ts_pen_controls {
+	u32 tool;
+	u32 invert;
+	u32 physical_tool;
+	u8 invert_idle_frames;
+	u8 physical_loss_frames;
+	bool legacy_tool_valid;
+};
+
+struct g6ts_pen_control_sample {
+	u32 invert;
+	u32 session;
+	u8 role;
+	u8 qualifier;
+	u8 primary;
+	u8 secondary;
+	bool physical_override;
+	bool legacy_tool_valid;
+};
+
+void g6ts_pen_button_update(struct g6ts_pen_button_state *state,
+			    enum g6ts_pen_button_signal signal, enum g6ts_pen_button_code code);
+
+/*
+ * Decode a paired downlink message from the demodulated type-6 and type-7
+ * windows. Apply the receiver's hold on invalid button words. Other
+ * message types are handled by their respective decoders.
+ */
+void g6ts_pen_decode_button(struct g6ts_pen_button_state *state,
+			    const struct g6ts_pen_button_half *first,
+			    const struct g6ts_pen_button_half *second,
+			    u16 one_power, u16 zero_power,
+			    struct g6ts_pen_button_message *message);
+
+/*
+ * Update the values used as receiver_mode and proximity_mode at the
+ * lifecycle handoff. The caller resets state at receiver session reset.
+ */
+void g6ts_pen_controls_update(struct g6ts_pen_controls *state,
+			      const struct g6ts_pen_control_tuning *tuning,
+			      const struct g6ts_pen_control_sample *sample,
+			      const struct g6ts_pen_button_message *message);
+
+#endif

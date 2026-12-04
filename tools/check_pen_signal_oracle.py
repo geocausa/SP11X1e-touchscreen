@@ -277,9 +277,11 @@ class WindowsSignalOracle(WindowsPenOracle):
         self.assembled_word = bytes(cpu.mem_read(STATE + 80, 16))
 
     def downlink_pair(
-        self, windows: list[tuple[list[int], list[int]]], one_power: int, zero_power: int
+        self, windows: list[tuple[list[int], list[int]]], one_power: int, zero_power: int,
+        *, retain_button_state: bool = False,
     ) -> tuple[bytes, int, int, str]:
-        self.cpu.mem_write(STATE, bytes(512))
+        button_state = bytes(self.cpu.mem_read(STATE + 200, 6)) if retain_button_state else bytes(6)
+        self.cpu.mem_write(STATE, bytes(200) + button_state + bytes(306))
         self.cpu.mem_write(STATE + 208, struct.pack("<Q", CONFIG))
         self.cpu.mem_write(CONFIG, struct.pack("<HH60x", one_power, zero_power))
         self.assembled_word = b""
