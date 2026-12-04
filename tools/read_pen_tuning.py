@@ -103,23 +103,43 @@ class PositionPanelGeometry:
         return single_panel_position_scales(self.antenna_counts, self.logical_extents, self.edge_trim)
 
 
+@dataclass(frozen=True)
+class PositionReportGeometry:
+    axis_maxima: tuple[int, int]
+    orientation: tuple[bool, bool, bool]
+    swap_tilt_axes: bool
+
+
 def read_position_panel_config(dll: Path) -> bytes:
     """Read the panel initialization inputs from the verified local OLED project."""
     return _read_project_fields(dll, 0, 0x77A)
 
 
-def position_panel_geometry(config: bytes) -> PositionPanelGeometry:
-    """Resolve logical coordinate spans and antenna counts in native axis order."""
+def _position_panel_offset(config: bytes) -> int:
     if len(config) < 0x77A or struct.unpack_from("<I", config, 0x100)[0] != 1 or config[0x38] == 0:
         raise ValueError("expected an initialized single-panel OLED geometry")
     panel = (config[0x38] - 1) * 52
-    if panel + 92 > len(config):
+    if panel + 112 > len(config):
         raise ValueError("the selected OLED panel geometry is missing")
+    return panel
+
+
+def position_panel_geometry(config: bytes) -> PositionPanelGeometry:
+    """Resolve logical coordinate spans and antenna counts in native axis order."""
+    panel = _position_panel_offset(config)
     counts = (config[0x109] + 1, struct.unpack_from("<H", config, panel + 60)[0])
     extent1, extent0 = struct.unpack_from("<2I", config, panel + 84)
     trim, = struct.unpack_from("<H", config, 0xDA)
     return PositionPanelGeometry(counts, (extent0, extent1),
                                  (0 if config[0x778] else trim, 0 if config[0x779] else trim))
+
+
+def position_report_geometry(config: bytes) -> PositionReportGeometry:
+    """Read the report bounds and axis transform used by the native pen formatter."""
+    panel = _position_panel_offset(config)
+    y_max, x_max = struct.unpack_from("<2I", config, panel + 104)
+    orientation = (config[panel + 71] == 1, config[panel + 70] == 1, config[panel + 72] == 1)
+    return PositionReportGeometry((x_max, y_max), orientation, config[72] == 1)
 
 
 def carrier_pairs(tuning: bytes, role: int) -> tuple[tuple[int | None, int | None], ...]:
@@ -146,7 +166,8 @@ def main() -> int:
         tuning = read_pen_tuning(args.dll)
         receiver = read_position_receiver_config(args.dll)
         exponents = [standard_position_exponents(receiver, model) for model in range(4)]
-        geometry = position_panel_geometry(read_position_panel_config(args.dll))
+        panel = read_position_panel_config(args.dll)
+        geometry = position_panel_geometry(panel)
         upper_edge_threshold, lower_edge_threshold = read_position_edge_thresholds(args.dll)
         result = {"project_id": PROJECT, "carrier_pairs_by_role": {
             role: carrier_pairs(tuning, role) for role in ROLE_TABLES
@@ -158,6 +179,7 @@ def main() -> int:
             "position_edge_gains_by_mode": dict(enumerate(read_position_edge_gains(args.dll))),
             "position_edge_thresholds": {"upper": upper_edge_threshold, "lower": lower_edge_threshold},
             "position_prefer_ring": position_prefers_ring(receiver),
+            "position_report_geometry": asdict(position_report_geometry(panel)),
             "position_panel_geometry": {**asdict(geometry), "scales": geometry.scales()}}
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")

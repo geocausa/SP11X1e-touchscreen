@@ -228,8 +228,8 @@ divided by its antenna count minus one. The oracle executes the original
 geometry selection and initializer, matches both installed scales bit for
 bit, and uses them for the interior frame checks. The scale and its
 geometry inputs can be read locally with `tools/read_pen_tuning.py`.
-Full position replay still needs the later estimator branches, their position
-adjustments, and final report orientation.
+Full position replay still needs the later estimator branches and the
+receiver's position adjustments before host formatting.
 
 The prepared position flags have a per-bank hold counter. On prepared
 windows in states 1 and 2, a valid primary detection or a refresh flag
@@ -465,6 +465,20 @@ contact or a button transition from the presence of a CCP packet.
 The host report caps pressure at 4,095. For a scan time at most 149 ticks
 behind or equal to the previous value, it reports `(last + 1) & 0xffff`.
 A report with zero flags clears the saved scan time for the next report.
+
+The installed OLED project's pen axes have inclusive maxima of 27,388 and
+18,258. The antenna estimator scales use spans of 27,189 and 18,053. The
+initialized default formatter uses the native X and Y order, with both
+position flips clear and the Cartesian tilt axes in their default order.
+The local tuning extractor includes these settings under
+`position_report_geometry`.
+
+The oracle runs the original panel selector and geometry initializer, then
+passes 1,024 prepared centroid pairs through single-panel scaling and the
+normal Windows host pen formatter with the installed project active. It
+checks coordinates, pressure, tilt, flags, and scan time, including samples
+at the antenna boundaries. It supplies the centroids, so the check leaves
+the earlier signal-dependent position adjustments to the receiver work.
 
 ```sh
 python3 tools/check_pen_report_oracle.py /private/TouchPenProcessor0C83.dll

@@ -107,7 +107,9 @@ and the limits of each check.
 
 [`g6ts_pen_input.c`](../src/g6ts_pen_input.c) maps decoded samples to a
 separate direct-input pen device. The caller supplies the oriented panel
-coordinates, axis limits and resolution. The adapter exposes pressure up to
+coordinates, axis limits and resolution. The installed Windows OLED project
+initializes pen report maxima of 27,388 and 18,258 and leaves the axes in
+native order. The adapter exposes pressure up to
 4095 and tilt in hundredths of a degree. It reports the tip state first and
 releases the old tool in a separate event frame when changing between pen and
 eraser. [Linux input event codes](https://docs.kernel.org/input/event-codes.html)

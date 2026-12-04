@@ -15,14 +15,15 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.check_pen_pressure_oracle import BANK, CONFIG, SCRATCH, STATE, TEMP, WINDOW, WindowsPenOracle, compare
-from tools.check_pen_signal_oracle import WindowsSignalOracle
+from tools.check_pen_signal_oracle import WindowsSignalOracle, initialize_panel_position_geometry
 from tools.pen_hasta_prototype import (
     PEN_MODEL_GEOMETRY, SP11_PITCH_X_MM, SP11_PITCH_Y_MM, PenReceiverSample, PenReport, PreparedPenSample,
     RingPosition, calculate_standard_polar_tilt_azimuth, pen_model_class, prepare_pen_report,
-    prepare_pen_sample, standard_tilt_from_ring,
+    prepare_pen_sample, scale_pen_antenna_centroid, standard_tilt_from_ring,
 )
 from tools.read_pen_tuning import (
-    position_panel_geometry, read_position_panel_config, read_position_receiver_config, standard_tilt_margins,
+    position_panel_geometry, position_report_geometry, read_position_panel_config,
+    read_position_receiver_config, standard_tilt_margins,
 )
 
 
@@ -37,6 +38,7 @@ class WindowsReportOracle(WindowsPenOracle):
             self.cpu.hook_add(UC_HOOK_CODE, self.platform_call, user_data=function,
                               begin=self.base + rva, end=self.base + rva)
         centroid = self.base + 0x2A7F8
+        self.use_native_project = False
         self.use_prepared_centroids = False
         self.cpu.hook_add(UC_HOOK_CODE, self.use_supplied_centroids, begin=centroid, end=centroid)
 
@@ -48,6 +50,8 @@ class WindowsReportOracle(WindowsPenOracle):
     def platform_call(self, cpu, _address, _size, function):
         # Supply the UCRT math imports and the pointer normally held in TLS.
         if function is None:
+            if self.use_native_project:
+                return
             cpu.reg_write(self.reg.UC_ARM64_REG_X0, CONFIG)
         else:
             register = self.reg.UC_ARM64_REG_D0
@@ -235,6 +239,57 @@ def check_tilt_from_ring(oracle: WindowsReportOracle, signal: WindowsSignalOracl
     print(f"Windows tilt from ring refit and margins: 4,096 cases matched ({accepted:,} accepted)")
 
 
+def check_installed_panel_report(oracle: WindowsReportOracle, signal: WindowsSignalOracle, dll: Path) -> None:
+    """Follow prepared centroids through scaling and the installed single-panel host report path."""
+    project = read_position_panel_config(dll)
+    panel = position_panel_geometry(project)
+    geometry = position_report_geometry(project)
+    cpu, reg = oracle.cpu, oracle.reg
+    manager, host_context = SCRATCH + 0xA000, SCRATCH + 0x2600
+    initialize_panel_position_geometry(oracle, project, manager)
+    oracle.use_native_project = True
+    oracle.call(0x5F480)
+    config_address, = struct.unpack("<Q", cpu.mem_read(cpu.reg_read(reg.UC_ARM64_REG_X0), 8))
+    axes = struct.unpack("<2I", cpu.mem_read(manager + 368, 8))
+    pointers = struct.unpack("<3Q", cpu.mem_read(manager + 480, 24))
+    flips = tuple(cpu.mem_read(pointer, 1)[0] == 1 for pointer in pointers)
+    swap_tilt = cpu.mem_read(config_address + 72, 1)[0] == 1
+    compare("installed native pen axis maxima", axes, geometry.axis_maxima, ())
+    compare("installed native pen coordinate orientation", flips, geometry.orientation, ())
+    compare("installed native pen tilt orientation", swap_tilt, geometry.swap_tilt_axes, ())
+    scales = struct.unpack("<2f", cpu.mem_read(manager + 464, 8))
+    compare("installed native centroid scales", scales, panel.scales(), ())
+
+    cpu.mem_write(manager + 13128, struct.pack("<Q", host_context))
+    cpu.mem_write(manager + 1166, b"\x01")
+    rng = random.Random(0x6FD50)
+    previous = 0
+    for case in range(1024):
+        centroids = tuple(rng.choice((0.0, count - 1.0, rng.uniform(0, count - 1)))
+                          for count in panel.antenna_counts)
+        native_coordinates = tuple(signal.scale_panel_position(value, bank, scales[bank])
+                                   for bank, value in enumerate(centroids))
+        coordinates = tuple(scale_pen_antenna_centroid(value, scale) for value, scale in zip(centroids, scales))
+        compare("panel report coordinate scaling", native_coordinates, coordinates, (case, centroids))
+        polar = (rng.choice((0, 8999, 0xFFFF, rng.randrange(9000))),
+                 rng.choice((0, 9000, 18000, 27000, 0xFFFF, rng.randrange(36001))))
+        flags = rng.choice((0, 1, 3, 5, 7, 9, 17, 25))
+        pressure = rng.choice((0, 4095, 4096, 65535, rng.randrange(4096)))
+        scan = (previous + rng.choice((-150, -1, 0, 1, rng.randrange(65536)))) & 0xFFFF
+        cpu.mem_write(manager + 876, struct.pack("<HBBII3H2x", scan, flags, 0, *native_coordinates,
+                                                 pressure, *polar))
+        oracle.call(0x6FD50, manager, instruction_limit=10000)
+        native = PenReport(*struct.unpack("<xB2xIIHhhH", cpu.mem_read(manager + 4, 20)))
+        expected = prepare_pen_report(coordinates, pressure, polar, flags, scan, previous,
+                                      swap_tilt_axes=geometry.swap_tilt_axes, orientation=geometry.orientation,
+                                      axis_maxima=geometry.axis_maxima)
+        compare("installed host pen path", native, expected, (case, centroids, polar))
+        previous = expected.next_scan_time
+        saved, = struct.unpack("<I", cpu.mem_read(oracle.base + 0x915DD4, 4))
+        compare("installed host scan time state", saved, previous, (case,))
+    print("Installed OLED panel orientation and host path: 1,024 centroid-to-report cases matched")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
@@ -244,7 +299,9 @@ def main() -> int:
         check_prepared_sample_reports(oracle)
         check_report(oracle)
         check_polar_angles(oracle)
-        check_tilt_from_ring(oracle, WindowsSignalOracle(args.dll), args.dll)
+        signal = WindowsSignalOracle(args.dll)
+        check_tilt_from_ring(oracle, signal, args.dll)
+        check_installed_panel_report(WindowsReportOracle(args.dll), signal, args.dll)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0

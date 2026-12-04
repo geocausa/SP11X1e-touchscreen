@@ -33,6 +33,26 @@ def bits(value: int, width: int) -> bytes:
     return bytes((value >> shift) & 1 for shift in range(width - 1, -1, -1))
 
 
+def initialize_panel_position_geometry(oracle: WindowsPenOracle, project_config: bytes, state: int) -> None:
+    """Run the native panel selector and geometry initializer with an initialized TLS slot."""
+    cpu, reg = oracle.cpu, oracle.reg
+    project = SCRATCH + 0x3000
+    thread_environment, tls_vector, tls_slot = (SCRATCH + offset for offset in (0x1100, 0x1200, 0x1300))
+    cpu.mem_write(project, project_config)
+    cpu.mem_write(oracle.base + 0x909648, struct.pack("<Q", project))
+    tls_index, = struct.unpack("<I", cpu.mem_read(oracle.base + 0x9160B8, 4))
+    cpu.reg_write(reg.UC_ARM64_REG_X18, thread_environment)
+    cpu.mem_write(thread_environment + 88, struct.pack("<Q", tls_vector))
+    cpu.mem_write(tls_vector + tls_index * 8, struct.pack("<Q", tls_slot))
+    cpu.reg_write(reg.UC_ARM64_REG_X19, state)
+    cpu.reg_write(reg.UC_ARM64_REG_X21, oracle.base + 0x909000)
+    before_geometry_init = oracle.base + 0x6D190
+    cpu.emu_start(oracle.base + 0x6D158, before_geometry_init, count=60)
+    if cpu.reg_read(reg.UC_ARM64_REG_PC) != before_geometry_init:
+        raise RuntimeError("DLL routine did not select the panel geometry")
+    oracle.call(0x6C6A0, state)
+
+
 class WindowsSignalOracle(WindowsPenOracle):
     def __init__(self, dll: Path):
         from unicorn import UC_HOOK_CODE
@@ -218,25 +238,7 @@ class WindowsSignalOracle(WindowsPenOracle):
         return hp.signed_32(self.cpu.reg_read(self.reg.UC_ARM64_REG_W0))
 
     def init_panel_position_scales(self, project_config: bytes) -> tuple[float, float]:
-        # Supply the project pointer and an initialized Windows TLS slot.
-        project = SCRATCH + 0x3000
-        self.cpu.mem_write(project, project_config)
-        self.cpu.mem_write(self.base + 0x909648, struct.pack("<Q", project))
-        thread_environment = SCRATCH + 0x1100
-        tls_vector = SCRATCH + 0x1200
-        tls_slot = SCRATCH + 0x1300
-        tls_index, = struct.unpack("<I", self.cpu.mem_read(self.base + 0x9160B8, 4))
-        self.cpu.reg_write(self.reg.UC_ARM64_REG_X18, thread_environment)
-        self.cpu.mem_write(thread_environment + 88, struct.pack("<Q", tls_vector))
-        self.cpu.mem_write(tls_vector + tls_index * 8, struct.pack("<Q", tls_slot))
-
-        self.cpu.reg_write(self.reg.UC_ARM64_REG_X19, STATE)
-        self.cpu.reg_write(self.reg.UC_ARM64_REG_X21, self.base + 0x909000)
-        before_geometry_init = self.base + 0x6D190
-        self.cpu.emu_start(self.base + 0x6D158, before_geometry_init, count=60)
-        if self.cpu.reg_read(self.reg.UC_ARM64_REG_PC) != before_geometry_init:
-            raise RuntimeError("DLL routine did not select the panel geometry")
-        self.call(0x6C6A0, STATE)
+        initialize_panel_position_geometry(self, project_config, STATE)
         return struct.unpack("<2f", self.cpu.mem_read(STATE + 464, 8))
 
     def centroid_ring(self, amplitudes: list[float], center: int, antenna: int) -> float:

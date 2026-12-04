@@ -11,7 +11,9 @@ import unittest
 from tools.inspect_pen_ccp import (
     HEAT_REPORT_IDS, PositionReplayTuning, PressureFskTuning, inspect_report, parse_vendor, replay_windows,
 )
-from tools.read_pen_tuning import carrier_pairs, position_panel_geometry, standard_position_exponents
+from tools.read_pen_tuning import (
+    carrier_pairs, position_panel_geometry, position_report_geometry, standard_position_exponents,
+)
 
 
 def record(kind, data=b"", flags=0):
@@ -65,6 +67,20 @@ class PenCcpTests(unittest.TestCase):
         struct.pack_into("<I", config, 0x100, 2)
         with self.assertRaisesRegex(ValueError, "single-panel"):
             position_panel_geometry(config)
+
+    def test_pen_report_geometry_uses_the_selected_panel_and_global_tilt_order(self):
+        config = bytearray(0x77A)
+        config[0x38] = 2
+        struct.pack_into("<I", config, 0x100, 1)
+        panel = 52
+        struct.pack_into("<2I", config, panel + 104, 499, 799)
+        config[panel + 70:panel + 73] = bytes((1, 2, 1))
+        geometry = position_report_geometry(config)
+        self.assertEqual(geometry.axis_maxima, (799, 499))
+        self.assertEqual(geometry.orientation, (False, True, True))
+        self.assertFalse(geometry.swap_tilt_axes)
+        config[72] = 1
+        self.assertTrue(position_report_geometry(config).swap_tilt_axes)
 
     def test_tuning_keeps_role_row_order_and_missing_carrier(self):
         tuning = bytearray(298)
