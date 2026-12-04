@@ -63,6 +63,23 @@ class WindowsPenOracle:
         # A zero logging level avoids entering Windows-only ETW callbacks.
         self.cpu.mem_write(self.base + 0x7FDE88, struct.pack("<Q", DIAGNOSTICS))
 
+    def map_ucrt_exports(self, path: Path, names: tuple[str, ...]) -> dict[str, int]:
+        import pefile
+
+        image = pefile.PE(str(path))
+        if image.FILE_HEADER.Machine != 0xAA64:
+            raise ValueError("expected the installed ARM64 ucrtbase.dll")
+        exports = getattr(getattr(image, "DIRECTORY_ENTRY_EXPORT", None), "symbols", ())
+        base = 0x280000000
+        desired = {name.encode("ascii"): name for name in names}
+        addresses = {desired[symbol.name]: base + symbol.address for symbol in exports
+                     if symbol.name in desired and not symbol.forwarder}
+        if set(addresses) != set(names):
+            raise ValueError("ucrtbase.dll is missing one or more requested math exports")
+        self.cpu.mem_map(base, (image.OPTIONAL_HEADER.SizeOfImage + 4095) & ~4095)
+        self.cpu.mem_write(base, image.get_memory_mapped_image(ImageBase=base))
+        return addresses
+
     def call(self, rva: int, *args: int, instruction_limit: int = 5000) -> None:
         registers = (self.reg.UC_ARM64_REG_X0, self.reg.UC_ARM64_REG_X1,
                      self.reg.UC_ARM64_REG_X2, self.reg.UC_ARM64_REG_X3,

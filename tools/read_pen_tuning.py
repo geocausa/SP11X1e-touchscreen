@@ -16,7 +16,7 @@ if __package__ in (None, ""):
 
 from tools.check_pen_pressure_oracle import DLL_SHA256
 from tools.extract_windows_classifier import find_project_blob
-from tools.pen_hasta_prototype import single_panel_position_scales
+from tools.pen_hasta_prototype import PEN_MODEL_GEOMETRY, single_panel_position_scales
 
 PROJECT = 0x0C83
 TUNING_OFFSET = 0x20F0
@@ -171,6 +171,14 @@ def main() -> int:
         panel = read_position_panel_config(args.dll)
         geometry = position_panel_geometry(panel)
         scales = geometry.scales()
+        margins = standard_tilt_margins(receiver)
+        tilt_bits = {
+            "pitch_mm": struct.unpack("<2I", struct.pack("<2f", *(x / 100 for x in scales))),
+            "margins": dict(zip(("ring", "tip"), struct.unpack("<2I", struct.pack("<2f", *margins)))),
+            "inverse_length_by_model": {
+                model: struct.unpack("<I", struct.pack("<f", values[0]))[0]
+                for model, values in PEN_MODEL_GEOMETRY.items()},
+        }
         edge_gains = read_position_edge_gains(args.dll)
         edge_gain_bits = tuple(tuple(struct.unpack("<2I", struct.pack("<2f", *pair)) for pair in banks)
                                for banks in edge_gains)
@@ -183,7 +191,8 @@ def main() -> int:
                 model: dict(enumerate(modes)) for model, modes in enumerate(exponents)},
             "standard_position_exponent_bits_by_model": {
                 model: dict(enumerate(modes)) for model, modes in enumerate(exponent_bits)},
-            "standard_tilt_margins": dict(zip(("ring", "tip"), standard_tilt_margins(receiver))),
+            "standard_tilt_margins": dict(zip(("ring", "tip"), margins)),
+            "standard_tilt_bits": tilt_bits,
             "position_edge_gains_by_mode": dict(enumerate(edge_gains)),
             "position_edge_gain_bits_by_mode": dict(enumerate(edge_gain_bits)),
             "position_edge_thresholds": {"upper": upper_edge_threshold, "lower": lower_edge_threshold},

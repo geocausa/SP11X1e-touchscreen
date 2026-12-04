@@ -77,6 +77,10 @@ void g6ts_pen_fit_ring(const struct g6ts_pen_position_row *initial,
 		       const struct g6ts_pen_position_row *conditioned,
 		       u8 low, u8 high, bool allow_edge, struct g6ts_pen_ring_fit *fit);
 
+/* Refit a selected ring center with the original corrected powers for tilt. */
+bool g6ts_pen_refit_ring(const struct g6ts_pen_position_row *initial,
+			 const struct g6ts_pen_ring_fit *fit, u8 low, u8 high, s64 *centroid);
+
 /* The exponent and scale are local binary32 tuning encodings. */
 bool g6ts_pen_fit_tip(const struct g6ts_pen_position_row *conditioned,
 		      u8 center, u32 exponent_bits, s64 *centroid);

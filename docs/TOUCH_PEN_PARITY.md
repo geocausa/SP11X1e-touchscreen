@@ -16,7 +16,7 @@ decoded reports. The live receiver and companion features remain open.
 | Geometry | Feature 0x06 parsed, 46x68 accepted, physical resolution set | Other panels/geometries unsupported; orientation flags are recorded, not a general orientation transform |
 | Power management | OFF by default, asynchronous cold recovery; final Patch 8 cold-booted real `s2idle` + post-wake touch passed (`test7`, 147 ms post-exit init, +1,052 Heat frames, 0 resets); optional SLEEP/warm path | Repeated `s2idle` cycles and battery-draw measurements |
 | Firmware-decoded fallback pen (`Col07`, report 0x01) | No Linux decoding/input path | Descriptor-verified packet layout and live pen test in fallback mode |
-| Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | Kernel tip and ring fitting, pressure-window parsing, frequency pressure and selected-carrier pressure decoding | Tilt, alternate carrier paths, complete report assembly and live tests |
+| Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | Kernel tip and ring fitting, polar tilt, frequency pressure and selected-carrier pressure decoding | Cartesian tilt for Linux input, alternate carrier paths, complete report assembly and live tests |
 | Pen hover/pressure/tilt/barrel/eraser | Kernel input adapter tested with synthetic decoded samples | Live receiver output, caller-supplied panel geometry, live event and lifecycle validation |
 | Pen-aware palm rejection | Finger shape/bezel guards exist; no pen-driven rejection | Valid timestamped pen location/proximity and tested suppression policy |
 | Pen ID, battery, Bluetooth adaptation (`Col05`) | Offline pen ID assembly and preliminary battery parsing | Validate receiver data and battery on hardware, then evaluate host identity and BlueZ/HID integration |
@@ -138,6 +138,14 @@ runtime agreed with the kernel on all valid panel coordinates across
 24,576 synthetic axes, including near-flat signals. The parser, position
 processing and input adapter build against both ARM64 Surface kernel trees.
 Live routing remains open.
+
+[`g6ts_pen_tilt.c`](../src/g6ts_pen_tilt.c) refits the ring on both axes,
+checks the two panel margins and calculates polar tilt and azimuth in
+centidegrees. Tests exercise this path after raw HEAT position decoding.
+The installed Windows processor and ARM64 C runtime matched the kernel
+on 32,768 offsets, including 8,192 rounding-boundary cases, and 8,192
+prepared ring refits. Cartesian conversion and the live input path
+remain open.
 
 [`g6ts_pen_pressure.c`](../src/g6ts_pen_pressure.c) consumes the two banks
 of a type-11 pressure window. It reuses each bank's cached index when

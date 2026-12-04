@@ -454,6 +454,19 @@ and ring positions calculated from those frames. The oracle selects the
 standard tilt route explicitly. Report-level selection and tilt handling
 across successive live pen frames remain open.
 
+The kernel uses fixed-point arithmetic for the standard ring refit, margin
+checks and polar angles. The local tuning exporter supplies the binary32
+pitch, margin and model inverse-length encodings under
+`standard_tilt_bits`. The panel and model initializers verify those values.
+The kernel matched exact integer angles on 32,768 offsets and matched
+the validity and angles of 8,192 prepared ring refits. The comparison ran
+the installed ARM64 Windows `asin` and `pow` math routines.
+
+The report oracle also accepts `--ucrt` for the installed ARM64 runtime.
+In 20,000 formatter cases, it found one one-centidegree difference at a
+cardinal azimuth in the existing Python Cartesian conversion. Polar
+angle comparisons require exact matches.
+
 ### 4.1 Pen Model Geometry Table (`inv_L = 1 / L_tip_ring`)
 
 | Pen Geometry Class | Model IDs | `inv_L` (`mm^-1`) | Implied Tip-to-Ring Separation `L` (`mm`) | Neighbor Window | Scale |

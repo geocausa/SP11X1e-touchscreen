@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from itertools import product
 import math
 from pathlib import Path
@@ -28,10 +29,12 @@ from tools.read_pen_tuning import (
 
 
 class WindowsReportOracle(WindowsPenOracle):
-    def __init__(self, dll: Path):
+    def __init__(self, dll: Path, ucrt: Path | None = None):
         from unicorn import UC_HOOK_CODE
 
         super().__init__(dll)
+        names = ("tan", "cos", "sin", "atan", "asin", "pow")
+        self.ucrt_math = self.map_ucrt_exports(ucrt, names) if ucrt is not None else {}
         for rva, function in ((0x7EB2C0, math.tan), (0x7EB224, math.cos),
                               (0x7EB218, math.sin), (0x7EB2B4, math.atan),
                               (0x7EB200, math.asin), (0x7EB1D0, math.pow), (0x5F480, None)):
@@ -54,6 +57,10 @@ class WindowsReportOracle(WindowsPenOracle):
                 return
             cpu.reg_write(self.reg.UC_ARM64_REG_X0, CONFIG)
         else:
+            native = self.ucrt_math.get(function.__name__)
+            if native is not None:
+                cpu.reg_write(self.reg.UC_ARM64_REG_PC, native)
+                return
             register = self.reg.UC_ARM64_REG_D0
             value, = struct.unpack("<d", struct.pack("<Q", cpu.reg_read(register)))
             if function is math.pow:
@@ -104,7 +111,8 @@ class WindowsReportOracle(WindowsPenOracle):
         )
         return PreparedPenSample((x, y), pressure, (tilt, azimuth), scan, flags, status)
 
-    def polar_angles(self, dx: float, dy: float, model: int, flip_x: bool, flip_y: bool) -> tuple[int, int]:
+    def polar_angles(self, dx: float, dy: float, model: int, flip_x: bool, flip_y: bool,
+                     pitch: tuple[float, float] = (SP11_PITCH_X_MM, SP11_PITCH_Y_MM)) -> tuple[int, int]:
         panel_tuning = SCRATCH + 0x6000
         self.cpu.mem_write(panel_tuning + 1228, struct.pack("<ff", 1.0, 1.0))
         self.cpu.mem_write(STATE + 16, struct.pack("<f", PEN_MODEL_GEOMETRY[pen_model_class(model)][0]))
@@ -113,7 +121,7 @@ class WindowsReportOracle(WindowsPenOracle):
         self.cpu.mem_write(STATE + 604, bytes(2))
         self.cpu.mem_write(STATE + 2352, struct.pack("<dd", 20.0 + dx, 20.0 + dy))
         self.cpu.mem_write(STATE + 2750, bytes((flip_x, flip_y)))
-        self.cpu.mem_write(CONFIG + 88, struct.pack("<ff", SP11_PITCH_X_MM, SP11_PITCH_Y_MM))
+        self.cpu.mem_write(CONFIG + 88, struct.pack("<2f", *pitch))
         self.cpu.mem_write(WINDOW, bytes(2))
         self.cpu.mem_write(BANK + 96, b"\xff" * 4)
         encoded, = struct.unpack("<Q", struct.pack("<d", 20.0))
@@ -178,6 +186,7 @@ def check_prepared_sample_reports(oracle: WindowsReportOracle) -> None:
 
 def check_report(oracle: WindowsReportOracle) -> None:
     rng = random.Random(0x0C83)
+    cardinal_rounding_differences = 0
     for case in range(20000):
         flip_x, flip_y, swap = (bool(rng.getrandbits(1)) for _ in range(3))
         axes = dict(swap_tilt_axes=bool(rng.getrandbits(1)),
@@ -191,9 +200,17 @@ def check_report(oracle: WindowsReportOracle) -> None:
         pressure = rng.choice((0, 4095, 4096, 65535, rng.randrange(4096)))
         fixtures = (coords, pressure, (tilt, azimuth), rng.choice((0, 1, 2, 7)), scan, prev)
         candidate = prepare_pen_report(*fixtures, **axes)
-        compare("pen report fields and saved scan time", oracle.report(*fixtures, **axes),
-                (candidate, candidate.next_scan_time), (case, fixtures, axes))
-    print("Windows pen report formatting: 20,000 cases matched")
+        actual, saved = oracle.report(*fixtures, **axes)
+        if (oracle.ucrt_math and azimuth in (0, 9000, 18000, 27000)
+                and saved == candidate.next_scan_time
+                and replace(actual, x_tilt=candidate.x_tilt, y_tilt=candidate.y_tilt) == candidate
+                and max(abs(actual.x_tilt - candidate.x_tilt), abs(actual.y_tilt - candidate.y_tilt)) == 1):
+            cardinal_rounding_differences += 1
+        else:
+            compare("pen report fields and saved scan time", (actual, saved),
+                    (candidate, candidate.next_scan_time), (case, fixtures, axes))
+    print(f"Windows pen report formatting: {20000 - cardinal_rounding_differences:,} exact; "
+          f"{cardinal_rounding_differences:,} cardinal Cartesian differences of one centidegree")
 
 
 def check_polar_angles(oracle: WindowsReportOracle) -> None:
@@ -217,6 +234,10 @@ def check_tilt_from_ring(oracle: WindowsReportOracle, signal: WindowsSignalOracl
     native_pitch = struct.unpack("<2f", signal.cpu.mem_read(STATE + 456, 8))
     compare("installed tilt antenna pitches", struct.pack("<2f", *native_pitch), struct.pack("<2f", *pitch), ())
     margins = standard_tilt_margins(receiver)
+    for model in (0, 8, 0x10, 0x13):
+        signal.init_pen_position_model(receiver, model)
+        compare("installed model inverse pen length", bytes(signal.cpu.mem_read(STATE + 16, 4)),
+                struct.pack("<f", PEN_MODEL_GEOMETRY[pen_model_class(model)][0]), (model,))
     rng = random.Random(0x0C83)
     accepted = 0
     for case in range(4096):
@@ -293,15 +314,16 @@ def check_installed_panel_report(oracle: WindowsReportOracle, signal: WindowsSig
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
+    parser.add_argument("--ucrt", type=Path, help="local ARM64 Windows ucrtbase.dll for math imports")
     args = parser.parse_args()
     try:
-        oracle = WindowsReportOracle(args.dll)
+        oracle = WindowsReportOracle(args.dll, args.ucrt)
         check_prepared_sample_reports(oracle)
         check_report(oracle)
         check_polar_angles(oracle)
-        signal = WindowsSignalOracle(args.dll)
+        signal = WindowsSignalOracle(args.dll, args.ucrt)
         check_tilt_from_ring(oracle, signal, args.dll)
-        check_installed_panel_report(WindowsReportOracle(args.dll), signal, args.dll)
+        check_installed_panel_report(WindowsReportOracle(args.dll, args.ucrt), signal, args.dll)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0

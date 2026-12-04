@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: GPL-2.0
+#include <linux/bitops.h>
+#include <linux/math64.h>
+#include <linux/overflow.h>
+
+#include "g6ts_pen_tilt.h"
+
+#define G6TS_TILT_POS_BITS	32
+#define G6TS_ANGLE_FRAC_BITS	48
+#define G6TS_ANGLE_ONE		((s64)BIT_ULL(G6TS_ANGLE_FRAC_BITS))
+#define G6TS_TILT_MAX		8000
+#define G6TS_ANGLE_PI		884279719003555LL
+/* Q48 representations used by the standard azimuth approximation. */
+#define G6TS_AZ_QUARTER_PI	221069935902720LL
+#define G6TS_AZ_DEGREES		16127327755279947LL
+#define G6TS_AZ_C0		68876926801098LL
+#define G6TS_AZ_C1		18661790955916LL
+
+static unsigned __int128 g6ts_tilt_round_f32(unsigned __int128 value)
+{
+	u64 high = value >> 64;
+	int bits = high ? fls64(high) + 64 : fls64(value);
+	unsigned __int128 half, mantissa, remainder;
+	int shift;
+
+	if (bits <= 24)
+		return value;
+	shift = bits - 24;
+	half = 1;
+	half <<= shift - 1;
+	mantissa = value >> shift;
+	remainder = value & ((half << 1) - 1);
+	mantissa += remainder > half || (remainder == half && (mantissa & 1));
+	return mantissa << shift;
+}
+
+/* The caller bounds the nonnegative binary32 encoding before conversion. */
+static u64 g6ts_tilt_q32(u32 bits)
+{
+	u64 mantissa = (bits & 0x7fffff) | BIT(23);
+	int shift = (int)(bits >> 23) - (150 - G6TS_TILT_POS_BITS);
+
+	if (shift <= -24)
+		return 0;
+	return shift < 0 ? mantissa >> -shift : mantissa << shift;
+}
+
+static s64 g6ts_angle_mul(s64 a, s64 b)
+{
+	return ((__int128)a * b) >> G6TS_ANGLE_FRAC_BITS;
+}
+
+static u64 g6ts_angle_ratio(unsigned __int128 a, unsigned __int128 b)
+{
+	u64 ratio = 0;
+	int bit;
+
+	/* The caller supplies a < b. Long division avoids a 128-bit divide. */
+	for (bit = 0; bit < G6TS_ANGLE_FRAC_BITS; bit++) {
+		a <<= 1;
+		ratio <<= 1;
+		if (a >= b) {
+			a -= b;
+			ratio++;
+		}
+	}
+	return ratio + (2 * a > b || (2 * a == b && (ratio & 1)));
+}
+
+static u64 g6ts_angle_sine(unsigned int angle)
+{
+	s64 radians = div_u64(G6TS_ANGLE_PI * angle, 18000);
+	s64 square = g6ts_angle_mul(radians, radians);
+	s64 term = radians, result = radians;
+	unsigned int order;
+
+	/* Alternating sine series over 0..80 degrees. */
+	for (order = 2; order <= 20 && term; order += 2) {
+		term = div_u64(g6ts_angle_mul(term, square), order * (order + 1));
+		result += (order & 2) ? -term : term;
+	}
+	return result;
+}
+
+static u16 g6ts_angle_tilt(unsigned __int128 x, unsigned __int128 y, u64 inverse)
+{
+	unsigned __int128 max_mm = 16;
+	unsigned __int128 sx, sy, squared;
+	unsigned int low = 0, high = G6TS_TILT_MAX;
+
+	max_mm <<= 2 * G6TS_TILT_POS_BITS;
+	if (x >= max_mm || y >= max_mm)
+		return G6TS_TILT_MAX;
+	/* Keep the two normalised components in Q48. */
+	sx = (x * inverse) >> G6TS_ANGLE_FRAC_BITS;
+	sy = (y * inverse) >> G6TS_ANGLE_FRAC_BITS;
+	squared = sx * sx + sy * sy;
+
+	/*
+	 * Find the largest whole centidegree whose sine does not exceed the
+	 * offset. The receiver's minimum distance lies below one centidegree
+	 * for every supported inverse length.
+	 */
+	while (low < high) {
+		unsigned int mid = (low + high + 1) / 2;
+		unsigned __int128 sine = g6ts_angle_sine(mid);
+
+		if (sine * sine <= squared)
+			low = mid;
+		else
+			high = mid - 1;
+	}
+	return low;
+}
+
+static u16 g6ts_angle_azimuth(__int128 px, __int128 py)
+{
+	unsigned __int128 x = g6ts_tilt_round_f32(px < 0 ? -px : px);
+	unsigned __int128 y = g6ts_tilt_round_f32(py < 0 ? -py : py);
+	s64 angle, degrees, ratio, linear, remainder;
+	unsigned __int128 scaled;
+
+	if (x == y) {
+		angle = 45 * G6TS_ANGLE_ONE;
+	} else {
+		ratio = y > x ? g6ts_angle_ratio(x, y) : g6ts_angle_ratio(y, x);
+		ratio = g6ts_tilt_round_f32(ratio);
+		linear = g6ts_tilt_round_f32(g6ts_angle_mul(ratio, G6TS_AZ_QUARTER_PI));
+		remainder = g6ts_tilt_round_f32(G6TS_ANGLE_ONE - ratio);
+		remainder = g6ts_tilt_round_f32(g6ts_angle_mul(ratio, remainder));
+		degrees = g6ts_angle_mul(linear + g6ts_angle_mul(remainder, G6TS_AZ_C0 +
+							       g6ts_angle_mul(G6TS_AZ_C1, ratio)),
+					G6TS_AZ_DEGREES);
+		angle = g6ts_tilt_round_f32(y > x ? 90 * G6TS_ANGLE_ONE - degrees : degrees);
+	}
+	if (px <= 0)
+		angle = py < 0 ? 180 * G6TS_ANGLE_ONE + angle : 180 * G6TS_ANGLE_ONE - angle;
+	else if (py <= 0)
+		angle = 360 * G6TS_ANGLE_ONE - angle;
+	scaled = g6ts_tilt_round_f32(angle);
+	return g6ts_tilt_round_f32(scaled * 100) >> G6TS_ANGLE_FRAC_BITS;
+}
+
+bool g6ts_pen_polar_angles(const s64 offset[G6TS_PEN_BANKS],
+			   const struct g6ts_pen_tilt_tuning *tuning,
+			   struct g6ts_pen_tilt *angles)
+{
+	__int128 x, y;
+	u64 inverse;
+
+	angles->tilt = G6TS_PEN_TILT_INVALID;
+	angles->azimuth = G6TS_PEN_TILT_INVALID;
+	if (tuning->pitch_mm[0] < 0x3e800000 || tuning->pitch_mm[0] > 0x41800000 ||
+	    tuning->pitch_mm[1] < 0x3e800000 || tuning->pitch_mm[1] > 0x41800000 ||
+	    tuning->inverse_length < 0x3d800000 || tuning->inverse_length > 0x3f800000)
+		return false;
+	x = (__int128)offset[0] * g6ts_tilt_q32(tuning->pitch_mm[0]);
+	y = (__int128)offset[1] * g6ts_tilt_q32(tuning->pitch_mm[1]);
+	inverse = g6ts_tilt_q32(tuning->inverse_length);
+	angles->tilt = g6ts_angle_tilt(x < 0 ? -x : x, y < 0 ? -y : y, inverse);
+	angles->azimuth = g6ts_angle_azimuth(tuning->flip_x ? -x : x, tuning->flip_y ? y : -y);
+	return true;
+}
+
+static bool g6ts_tilt_inside(s64 position, u8 low, u8 high, u64 margin)
+{
+	s64 minimum = g6ts_tilt_round_f32(((u64)low << G6TS_TILT_POS_BITS) + margin);
+	s64 maximum = (s64)high << G6TS_TILT_POS_BITS;
+
+	if (maximum < (s64)margin)
+		return false;
+	maximum = g6ts_tilt_round_f32(maximum - margin);
+	return minimum < position && position < maximum;
+}
+
+bool g6ts_pen_tilt_from_ring(const s64 tip[G6TS_PEN_BANKS], const struct g6ts_pen_ring_fit *rings,
+			     const struct g6ts_pen_position_row *initial,
+			     const u8 low[G6TS_PEN_BANKS],
+			     const u8 high[G6TS_PEN_BANKS],
+			     const struct g6ts_pen_tilt_tuning *tuning,
+			     struct g6ts_pen_tilt *angles)
+{
+	bool ring_inside = true, tip_inside = true;
+	s64 difference[G6TS_PEN_BANKS], ring;
+	u64 ring_margin, tip_margin;
+	unsigned int bank;
+
+	angles->tilt = G6TS_PEN_TILT_INVALID;
+	angles->azimuth = G6TS_PEN_TILT_INVALID;
+	if (tuning->ring_margin > 0x43800000 || tuning->tip_margin > 0x43800000)
+		return false;
+	ring_margin = g6ts_tilt_q32(tuning->ring_margin);
+	tip_margin = g6ts_tilt_q32(tuning->tip_margin);
+	for (bank = 0; bank < G6TS_PEN_BANKS; bank++) {
+		u8 lo = low[bank], hi = high[bank];
+
+		if (lo >= hi ||
+		    !g6ts_pen_refit_ring(&initial[bank], &rings[bank], lo, hi, &ring) ||
+		    check_sub_overflow(ring, tip[bank], &difference[bank]))
+			return false;
+		ring_inside &= g6ts_tilt_inside(ring, lo, hi, ring_margin);
+		tip_inside &= g6ts_tilt_inside(tip[bank], lo, hi, tip_margin);
+	}
+	return (ring_inside || tip_inside) && g6ts_pen_polar_angles(difference, tuning, angles);
+}

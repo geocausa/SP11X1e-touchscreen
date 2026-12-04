@@ -58,29 +58,13 @@ class WindowsSignalOracle(WindowsPenOracle):
         from unicorn import UC_HOOK_CODE
 
         super().__init__(dll)
-        self.ucrt_pow_entry = self.map_ucrt_pow(ucrt) if ucrt is not None else None
+        self.ucrt_pow_entry = self.map_ucrt_exports(ucrt, ("pow",))["pow"] if ucrt is not None else None
         pow_thunk = self.base + 0x7EB1D0
         self.cpu.hook_add(UC_HOOK_CODE, self.ucrt_pow, begin=pow_thunk, end=pow_thunk)
         before_confidence = self.base + 0x240A4
         self.assembled_word = b""
         self.cpu.hook_add(UC_HOOK_CODE, self.read_downlink_word,
                           begin=before_confidence, end=before_confidence)
-
-    def map_ucrt_pow(self, path: Path) -> int:
-        import pefile
-
-        image = pefile.PE(str(path))
-        if image.FILE_HEADER.Machine != 0xAA64:
-            raise ValueError("expected the installed ARM64 ucrtbase.dll")
-        exports = getattr(getattr(image, "DIRECTORY_ENTRY_EXPORT", None), "symbols", ())
-        export = next((symbol for symbol in exports
-                       if symbol.name == b"pow" and not symbol.forwarder), None)
-        if export is None:
-            raise ValueError("ucrtbase.dll has no local pow implementation")
-        base = 0x280000000
-        self.cpu.mem_map(base, (image.OPTIONAL_HEADER.SizeOfImage + 4095) & ~4095)
-        self.cpu.mem_write(base, image.get_memory_mapped_image(ImageBase=base))
-        return base + export.address
 
     def read_double(self, register: int) -> float:
         return struct.unpack("<d", struct.pack("<Q", self.cpu.reg_read(register)))[0]

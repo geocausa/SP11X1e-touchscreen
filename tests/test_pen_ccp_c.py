@@ -20,11 +20,11 @@ from tools.inspect_pen_ccp import (
     position_tracking_inputs,
 )
 from tools.pen_hasta_prototype import (
-    FskTone, PositionBaseline, PositionTracking, adjust_position_baseline, centroid_3pt_power,
-    combine_hybrid_pressure_10bit, estimate_pressure_bank, estimate_provisional_ring_position,
-    estimate_ring_position, position_peak_matches, pressure_symbol_confidence, scale_pen_antenna_centroid,
-    scale_pressure_internal,
-    select_position_edge_mode, select_position_mode, select_pressure_refinement,
+    FskTone, PEN_MODEL_GEOMETRY, PositionBaseline, PositionTracking, RingPosition, adjust_position_baseline,
+    calculate_standard_polar_tilt_azimuth, centroid_3pt_power, combine_hybrid_pressure_10bit,
+    estimate_pressure_bank, estimate_provisional_ring_position, estimate_ring_position, pen_model_class,
+    position_peak_matches, pressure_symbol_confidence, scale_pen_antenna_centroid, scale_pressure_internal,
+    select_position_edge_mode, select_position_mode, select_pressure_refinement, standard_tilt_from_ring,
 )
 
 
@@ -47,6 +47,7 @@ typedef uint64_t u64;
 typedef int64_t s64;
 """,
     "string.h": "#include <string.h>\n",
+    "overflow.h": "#define check_sub_overflow(a, b, out) __builtin_sub_overflow(a, b, out)\n",
     "errno.h": "".join(f"#define {name} {getattr(errno, name)}\n"
                      for name in ("EINVAL", "EMSGSIZE", "ENODATA", "EPROTO")),
     "limits.h": "#include <stdint.h>\n#define U32_MAX UINT32_MAX\n#define S64_MAX INT64_MAX\n",
@@ -211,6 +212,18 @@ class RingFit(ct.Structure):
     ]
 
 
+class TiltTuning(ct.Structure):
+    _fields_ = [
+        ("pitch_mm", ct.c_uint32 * 2), ("inverse_length", ct.c_uint32),
+        ("ring_margin", ct.c_uint32), ("tip_margin", ct.c_uint32),
+        ("flip_x", ct.c_bool), ("flip_y", ct.c_bool),
+    ]
+
+
+class Tilt(ct.Structure):
+    _fields_ = [("tilt", ct.c_uint16), ("azimuth", ct.c_uint16)]
+
+
 class PressureBank(ct.Structure):
     _fields_ = [("index", ct.c_uint16), ("peak", ct.c_uint8), ("present", ct.c_bool)]
 
@@ -297,7 +310,7 @@ class KernelPenCcpTests(unittest.TestCase):
         subprocess.run([
             *CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
             "-I", str(scratch), str(SRC / "g6ts_pen_ccp.c"), str(SRC / "g6ts_pen_position.c"),
-            str(SRC / "g6ts_pen_pressure.c"), "-o", str(library),
+            str(SRC / "g6ts_pen_pressure.c"), str(SRC / "g6ts_pen_tilt.c"), "-o", str(library),
         ], check=True)
         cls.ccp = ct.CDLL(str(library))
         cls.ccp.g6ts_pen_ccp_parse.argtypes = [ct.c_void_p, ct.c_size_t, ct.POINTER(Frame)]
@@ -347,6 +360,15 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.c_uint16, ct.POINTER(PressureSymbols), ct.c_uint32, ct.c_bool, ct.c_bool,
         ]
         cls.ccp.g6ts_pen_finish_pressure.restype = ct.c_uint16
+        cls.ccp.g6ts_pen_polar_angles.argtypes = [
+            ct.POINTER(ct.c_int64), ct.POINTER(TiltTuning), ct.POINTER(Tilt),
+        ]
+        cls.ccp.g6ts_pen_polar_angles.restype = ct.c_bool
+        cls.ccp.g6ts_pen_tilt_from_ring.argtypes = [
+            ct.POINTER(ct.c_int64), ct.POINTER(RingFit), ct.POINTER(PositionRow), ct.POINTER(ct.c_uint8),
+            ct.POINTER(ct.c_uint8), ct.POINTER(TiltTuning), ct.POINTER(Tilt),
+        ]
+        cls.ccp.g6ts_pen_tilt_from_ring.restype = ct.c_bool
 
     def parse(self, data):
         buffer = ct.create_string_buffer(data)
@@ -473,6 +495,7 @@ class KernelPenCcpTests(unittest.TestCase):
     def test_kernel_integer_position_processing_matches_replay(self):
         rng = random.Random(0x35F28)
         outcomes = set()
+        tilt_samples = 0
         limits = ((0, 67), (0, 45))
         for case in range(768):
             kind, window_type, window = (0x58, 0x80)[case % 2], 7 + case % 2, case & 255
@@ -482,7 +505,8 @@ class KernelPenCcpTests(unittest.TestCase):
             rows = []
             for bank, (low, high) in enumerate(limits):
                 for group in range(2):
-                    peak = (low, high, 18 + 3 * bank + 2 * group)[(case // 3 + bank + group) % 3]
+                    interior = 18 + 3 * bank + 2 * group
+                    peak = interior if case % 4 == 0 else (low, high, interior)[(case // 3 + bank + group) % 3]
                     first = peak - 4
                     real = [rng.randint(-800, 800) for _ in range(9)]
                     imaginary = [rng.randint(-800, 800) for _ in range(9)]
@@ -535,8 +559,8 @@ class KernelPenCcpTests(unittest.TestCase):
                                                   prefer_ring, inputs.banks)
                 native_rows = tuple(actual.primary)
                 if peaks_match:
-                    for bank, row in enumerate(expected[:2]):
-                        self.check_wire_tip_fit(frame, actual.primary[bank], dft, bank, row, limits[bank], case)
+                    tip = [self.check_wire_tip_fit(frame, actual.primary[bank], dft, bank, row, limits[bank], case)
+                           for bank, row in enumerate(expected[:2])]
                 ring = None
                 if ring_enabled and peaks_match:
                     native_rows += tuple(actual.secondary)
@@ -546,8 +570,10 @@ class KernelPenCcpTests(unittest.TestCase):
                     )
                     if ring is None:
                         state = 6
-                    for bank, row in enumerate(expected[2:]):
-                        self.check_wire_ring_fit(frame, actual.secondary[bank], dft, bank, row, limits[bank], case)
+                    fits = [self.check_wire_ring_fit(frame, actual.secondary[bank], dft, bank, row, limits[bank], case)
+                            for bank, row in enumerate(expected[2:])]
+                    if all(axis is not None for axis in tip) and ring is not None:
+                        tilt_samples += self.check_wire_tilt(tip, fits, actual.secondary, limits, case)
                 for native, row in zip(native_rows, expected):
                     self.assertEqual(tuple(native.corrected), tuple(row["powers"]))
                     self.assertEqual(tuple(native.measured), tuple(row.get("measured_powers", row["powers"])))
@@ -558,6 +584,7 @@ class KernelPenCcpTests(unittest.TestCase):
                                  if ring is not None else (0, 0))
                 outcomes.add(state)
         self.assertEqual(outcomes, {1, 2, 5, 6})
+        self.assertGreater(tilt_samples, 0)
 
     def check_wire_tip_fit(self, frame, initial, dft, bank, row, limits, case):
         raw = Row()
@@ -587,6 +614,7 @@ class KernelPenCcpTests(unittest.TestCase):
             self.assertIsNotNone(fitted)
             self.assertLessEqual(abs(fitted - round(expected * 2**32)), 1)
             self.assertEqual(self.scale_position(fitted, 407.0), scale_pen_antenna_centroid(expected, 407.0))
+        return fitted
 
     def check_wire_ring_fit(self, frame, initial, dft, bank, row, limits, case):
         raw = Row()
@@ -620,6 +648,7 @@ class KernelPenCcpTests(unittest.TestCase):
         self.assertEqual(native.valid, expected.centroid != -1.0)
         if native.valid:
             self.assertLessEqual(abs(native.centroid_q32 - round(expected.centroid * 2**32)), 1)
+        return native, expected
 
     def baseline(self, row, peak, center, anchor, limits, secondary, flip_edges):
         raw, powers = Row(), PositionRow()
@@ -873,3 +902,74 @@ class KernelPenCcpTests(unittest.TestCase):
                                  scale_pressure_internal(expected))
         self.assertEqual(self.finish_pressure(85, None, 16.0, True, False), 0)
         self.assertEqual(self.finish_pressure(85, None, 16.0, True, True), 0xffff)
+
+    def tilt_tuning(self, pitch, margins, model, flip):
+        values = (*pitch, PEN_MODEL_GEOMETRY[pen_model_class(model)][0], *margins)
+        px, py, inverse, ring_margin, tip_margin = struct.unpack("<5I", struct.pack("<5f", *values))
+        return TiltTuning((ct.c_uint32 * 2)(px, py), inverse, ring_margin, tip_margin, *flip)
+
+    def polar_angles(self, offset, pitch, model, flip):
+        tuning = self.tilt_tuning(pitch, (0.0, 0.0), model, flip)
+        difference = (ct.c_int64 * 2)(*(round(value * 2**32) for value in offset))
+        out = Tilt()
+        result = self.ccp.g6ts_pen_polar_angles(difference, ct.byref(tuning), ct.byref(out))
+        return result, (out.tilt, out.azimuth)
+
+    def tilt_from_ring(self, tip, rings, powers, limits, margins, pitch, model, flip):
+        tuning = self.tilt_tuning(pitch, margins, model, flip)
+        reference = (ct.c_int64 * 2)(*(round(value * 2**32) for value in tip))
+        fits = (RingFit * 2)(*(RingFit(0, ring.antenna, ring.center, False, False) for ring in rings))
+        rows = (PositionRow * 2)()
+        for row, power in zip(rows, powers):
+            row.corrected[:] = power
+        low, high = ((ct.c_uint8 * 2)(*bounds) for bounds in zip(*limits))
+        out = Tilt()
+        result = self.ccp.g6ts_pen_tilt_from_ring(reference, fits, rows, low, high,
+                                                 ct.byref(tuning), ct.byref(out))
+        return result, (out.tilt, out.azimuth)
+
+    def check_wire_tilt(self, tip, fits, rows, limits, case):
+        margins, pitch = (1.0, 1.5), (4.0879, 4.0576)
+        model = (0, 8, 0x10, 0x13)[case % 4]
+        flip = bool(case & 4), bool(case & 8)
+        tuning = self.tilt_tuning(pitch, margins, model, flip)
+        native, expected = zip(*fits)
+        low, high = ((ct.c_uint8 * 2)(*bounds) for bounds in zip(*limits))
+        out = Tilt()
+        result = self.ccp.g6ts_pen_tilt_from_ring((ct.c_int64 * 2)(*tip), (RingFit * 2)(*native),
+                                                 rows, low, high, ct.byref(tuning), ct.byref(out))
+        reference = standard_tilt_from_ring(
+            tuple(value / 2**32 for value in tip), expected, tuple(row.corrected for row in rows), limits,
+            margins, pitch, model, flip_x=flip[0], flip_y=flip[1],
+        )
+        self.assertEqual((out.tilt, out.azimuth), reference)
+        return result
+
+    def test_kernel_tilt_angles_match_the_standard_route(self):
+        rng = random.Random(0x2D650)
+        pitch = 4.0879, 4.0576
+        for case in range(8192):
+            offset = tuple(rng.choice((0.0, rng.randrange(-12288, 12289) / 4096.0)) for _ in range(2))
+            model = (0, 8, 0x10, 0x13)[case % 4]
+            flip = bool(case & 4), bool(case & 8)
+            expected = calculate_standard_polar_tilt_azimuth(*offset, model, *pitch, *flip)
+            self.assertEqual(self.polar_angles(offset, pitch, model, flip), (True, expected), f"tilt case {case}")
+
+    def test_kernel_refits_ring_and_checks_both_tilt_margins(self):
+        rng = random.Random(0x2D650)
+        limits, margins, pitch = ((0, 67), (2, 45)), (0.75, 1.5), (4.0879, 4.0576)
+        accepted = 0
+        for case in range(4096):
+            rings = tuple(RingPosition(rng.randrange(1, 8), rng.choice((lo, lo + 1, hi - 1, hi, 20)),
+                                       -1.0, False) for lo, hi in limits)
+            tip = tuple(ring.antenna + rng.randrange(-256, 257) / 256 for ring in rings)
+            powers = tuple([rng.getrandbits(32) for _ in range(9)] for _ in range(2))
+            model = (0, 8, 0x10, 0x13)[case % 4]
+            flip = bool(case & 4), bool(case & 8)
+            expected = standard_tilt_from_ring(tip, rings, powers, limits, margins, pitch, model,
+                                               flip_x=flip[0], flip_y=flip[1])
+            result, actual = self.tilt_from_ring(tip, rings, powers, limits, margins, pitch, model, flip)
+            self.assertEqual(actual, expected, f"ring tilt case {case}")
+            self.assertIs(result, actual != (0xffff, 0xffff))
+            accepted += result
+        self.assertTrue(0 < accepted < 4096)

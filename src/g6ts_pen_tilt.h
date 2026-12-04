@@ -1,0 +1,36 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef _G6TS_PEN_TILT_H
+#define _G6TS_PEN_TILT_H
+
+#include "g6ts_pen_position.h"
+
+#define G6TS_PEN_TILT_INVALID	0xffff
+
+struct g6ts_pen_tilt_tuning {
+	u32 pitch_mm[G6TS_PEN_BANKS];
+	u32 inverse_length;
+	u32 ring_margin;
+	u32 tip_margin;
+	bool flip_x;
+	bool flip_y;
+};
+
+struct g6ts_pen_tilt {
+	u16 tilt;
+	u16 azimuth;
+};
+
+/* Offset is in signed Q32 antenna units. Tuning values are binary32 encodings. */
+bool g6ts_pen_polar_angles(const s64 offset[G6TS_PEN_BANKS],
+			   const struct g6ts_pen_tilt_tuning *tuning,
+			   struct g6ts_pen_tilt *angles);
+
+/* Refit both ring axes and apply the panel margins before computing angles. */
+bool g6ts_pen_tilt_from_ring(const s64 tip[G6TS_PEN_BANKS], const struct g6ts_pen_ring_fit *rings,
+			     const struct g6ts_pen_position_row *initial,
+			     const u8 low[G6TS_PEN_BANKS],
+			     const u8 high[G6TS_PEN_BANKS],
+			     const struct g6ts_pen_tilt_tuning *tuning,
+			     struct g6ts_pen_tilt *angles);
+
+#endif

@@ -1027,7 +1027,7 @@ def main() -> int:
         receiver_config = read_position_receiver_config(args.dll)
         check_position_tracking_from_wire(oracle, panel_config, receiver_config)
         signal = WindowsSignalOracle(args.dll, args.ucrt)
-        check_position_rows(oracle, signal, WindowsReportOracle(args.dll), rng,
+        check_position_rows(oracle, signal, WindowsReportOracle(args.dll, args.ucrt), rng,
                             receiver_config, read_position_edge_gains(args.dll),
                             read_position_edge_thresholds(args.dll),
                             panel_config)

@@ -656,16 +656,15 @@ static __int128 g6ts_pen_tip_weight(u32 power, u32 exponent_bits)
 	return (scaled << weight_exp) >> (G6TS_TIP_LOG_BITS - G6TS_POSITION_WEIGHT_BITS);
 }
 
-bool g6ts_pen_fit_tip(const struct g6ts_pen_position_row *conditioned,
-		      u8 center, u32 exponent_bits, s64 *centroid)
+static bool g6ts_pen_fit_three(const u32 *powers, int peak, int center,
+			       u32 exponent_bits, s64 *centroid)
 {
-	const u32 *powers = conditioned->measured;
-	s64 origin = (s64)conditioned->peak * (s64)BIT_ULL(G6TS_POSITION_FRACTION_BITS);
+	s64 origin = (s64)peak * (s64)BIT_ULL(G6TS_POSITION_FRACTION_BITS);
 	__int128 left, middle, right, baseline, total;
 	s64 offset;
 
 	/* The installed OLED uses normal binary32 exponents in this range. */
-	if (!center || center >= G6TS_PEN_ANTENNAS_PER_ROW - 1 ||
+	if (center < 1 || center >= G6TS_PEN_ANTENNAS_PER_ROW - 1 ||
 	    origin < 0 || exponent_bits < 0x3f000000 || exponent_bits > 0x40000000)
 		return false;
 	left = g6ts_pen_tip_weight(powers[center - 1], exponent_bits);
@@ -682,6 +681,32 @@ bool g6ts_pen_fit_tip(const struct g6ts_pen_position_row *conditioned,
 		return false;
 	*centroid = origin + offset;
 	return true;
+}
+
+bool g6ts_pen_fit_tip(const struct g6ts_pen_position_row *conditioned,
+		      u8 center, u32 exponent_bits, s64 *centroid)
+{
+	return g6ts_pen_fit_three(conditioned->measured, conditioned->peak,
+				  center, exponent_bits, centroid);
+}
+
+bool g6ts_pen_refit_ring(const struct g6ts_pen_position_row *initial,
+			 const struct g6ts_pen_ring_fit *fit, u8 low, u8 high, s64 *centroid)
+{
+	int center = fit->center, antenna = (u8)fit->antenna;
+
+	if (center < 2 || center > 6)
+		return false;
+	if (antenna == low) {
+		center++;
+		antenna++;
+	} else if (antenna == high) {
+		center--;
+		antenna--;
+	} else if (antenna != low + 1 && antenna != high - 1) {
+		return g6ts_pen_ring_centroid(initial->corrected, center, antenna, centroid);
+	}
+	return g6ts_pen_fit_three(initial->corrected, antenna, center, 0x40000000, centroid);
 }
 
 bool g6ts_pen_scale_position(s64 centroid, u32 scale_bits, u32 *logical)
