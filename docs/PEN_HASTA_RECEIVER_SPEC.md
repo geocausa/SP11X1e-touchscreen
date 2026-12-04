@@ -228,8 +228,8 @@ divided by its antenna count minus one. The oracle executes the original
 geometry selection and initializer, matches both installed scales bit for
 bit, and uses them for the interior frame checks. The scale and its
 geometry inputs can be read locally with `tools/read_pen_tuning.py`.
-Full position replay still needs the estimator branch decision and final
-report orientation.
+Full position replay still needs the later estimator branches, their position
+adjustments, and final report orientation.
 
 The prepared position flags have a per-bank hold counter. On prepared
 windows in states 1 and 2, a valid primary detection or a refresh flag
@@ -245,18 +245,20 @@ wire bank order. In `0x58` these start at payload byte 54 and in `0x80` they
 start at byte 60. The pairs carry primary and secondary presence, primary
 and secondary rejection, hold refresh, and secondary retention. The order
 within each pair is bank 0 then bank 1. A nonzero byte sets its flag. The
-frame builder selects `0x57` payload byte 10 for the cycle state on windows
-7 and 8. Those window types produce receiver states 1 and 2 respectively.
-Cycle state 1 arms a latch. The first subsequent cycle state 2 or 3 clears both
-counters before applying the current frame's evidence, even when state 0
-appears between them.
+frame builder selects `0x57` payload byte 10 for the gain on windows 7 and
+8. Those window types produce receiver states 1 and 2 respectively. The
+native descriptor copies the cycle state from a separate field whose wire
+source remains open. A supplied cycle state of 1 arms a latch. The first
+subsequent cycle state 2 or 3 clears both counters before applying the
+current frame's evidence, even when state 0 appears between them.
 
-The oracle ran both JNR handlers, the native frame builder, and the original
-cycle and hold routines on 512 consecutive synthetic CCP frames. Capture
-replay exposes the effective flags and both counters under
-`position_tracking` on complete type-7 and type-8 blocks. Replay clears the
-history on effective lift, transport reset or a position frame it cannot
-assemble.
+The oracle runs both JNR handlers, the native frame builder and descriptor,
+and the original cycle and hold routines on 512 consecutive synthetic CCP
+frames. The fixtures vary the gain on the wire and supply the separate cycle
+field after assembly. Capture replay exposes the effective flags and counters
+under `position_tracking` with the visible evidence and without a cycle change.
+It clears its history on effective lift, transport reset or a position frame
+it cannot assemble.
 
 The installed OLED project bypasses an optional extra edge check in the
 position receiver. The oracle ran the original initializer and gate for all
@@ -272,6 +274,28 @@ state code 5. A missing position signal forces state code 5 on both axes.
 The original branch and replay matched all 8,192 combinations of receiver
 state byte, signal validity, ring availability, project preference and
 the two primary validity flags.
+
+For positions on this OLED project, the Windows receiver reads `0x62`
+payload byte 10 and stores it under the record's chip index. Receiver state
+1 consults entry 1 and state 2 consults entry 2. Codes 2–4 disable the ring
+rows. Other codes keep them eligible. Native position preparation passes
+this eligibility and the primary peak agreement into the initial mode
+decision. With this OLED project's ring preference, both banks start in
+state 2 when the ring is eligible, in state 1 when it is disabled, or in
+state 5 when the primary peaks disagree. The same 512 fixtures compare
+those three outcomes through the original selection and descriptor routines.
+
+```sh
+python3 tools/read_pen_tuning.py /private/TouchPenProcessor0C83.dll > /private/pen-tuning.json
+python3 tools/inspect_pen_ccp.py --format spb-windows /private/capture.csv \
+  --position-tuning /private/pen-tuning.json
+```
+
+The replay chooses the edge correction mode automatically and emits the
+initial centroid mode and bank states under `initial_position`. A capture
+starting midstream may lack the detection entry for a receiver state. Replay
+waits for that entry and discards cached entries at lift, reset, and windows
+outside the tracked sequence.
 
 For rows crossing an antenna boundary, Windows estimates the missing powers
 from a reference sample adjacent to the boundary. It uses the mode-specific

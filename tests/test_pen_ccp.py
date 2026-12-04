@@ -8,7 +8,9 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from tools.inspect_pen_ccp import HEAT_REPORT_IDS, PressureFskTuning, inspect_report, parse_vendor, replay_windows
+from tools.inspect_pen_ccp import (
+    HEAT_REPORT_IDS, PositionReplayTuning, PressureFskTuning, inspect_report, parse_vendor, replay_windows,
+)
 from tools.read_pen_tuning import carrier_pairs, position_panel_geometry, standard_position_exponents
 
 
@@ -212,10 +214,61 @@ class PenCcpTests(unittest.TestCase):
         self.assertEqual(tracked[2]["receiver_state"], 2)
         self.assertEqual(tracked[2]["hold"], (19, 19))
         self.assertTrue(all(bank["secondary_present"] for bank in tracked[2]["evidence"]))
-        for line in (3, 6, 9, 12):
+        # A change in the raw gain byte leaves the position hold running.
+        self.assertEqual(tracked[3]["hold"], (18, 18))
+        for line in (6, 9, 12):
             self.assertEqual(tracked[line]["hold"], (0, 0))
             self.assertFalse(any(bank["primary_present"] for bank in tracked[line]["evidence"]))
         self.assertIsNone(tracked[8])
+
+    def test_tuned_position_replay_selects_tip_ring_and_signal_loss(self):
+        data = {
+            "project_id": 0x0C83,
+            "position_edge_gains_by_mode": {str(mode): [[1, 1], [1, 1]] for mode in range(3)},
+            "position_edge_thresholds": {"upper": 200, "lower": 50},
+            "position_prefer_ring": True,
+        }
+        tuning = PositionReplayTuning.from_json(data)
+
+        def frame(chip, code, *, peak=14, include_ring=True):
+            selectors = (0, 0, 1, 1) if include_ring else (0, 0, 255, 255)
+            selection = record(0x5A, struct.pack("<136x4B5xBBx", *selectors, 7, 9))
+            regions = record(0x5D, struct.pack("<4x4B4x", 0, 45, 0, 67))
+            meta = record(0x5F, struct.pack("<4xBB10x", 9, 7))
+            detection = record(0x62, struct.pack("<10xBxBBBx", code, chip, 9, 7))
+            header = struct.pack("<IBBHBB2x", 1, 2, 9, 0, 0, 7)
+            row = struct.pack("<II18h4b", 0, 0, *([0] * 4), 10, *([0] * 13), 10, 18, peak, 0)
+            return spb_body(record(0x80, bytes(100)) + regions + selection + meta + detection
+                            + record(0x5C, header + row * 4))
+
+        tip = frame(1, 3, include_ring=False)
+        ring = frame(1, 5)
+        inherited = frame(0, 3)
+        no_signal = frame(1, 5, peak=13)
+        events = list(replay_windows([
+            (1, "rx", tip), (2, "rx", ring), (3, "rx", inherited), (4, "rx", no_signal),
+            (5, "rx", spb_body(lift_record(1))), (6, "rx", inherited),
+        ], position_tuning=tuning))
+        windows = [event["windows"][0] for event in events if event["windows"]]
+        self.assertEqual([window["position_tracking"]["ring_available"] for window in windows],
+                         [False, True, True, True, None])
+        self.assertEqual([window["initial_position"]["bank_states"] for window in windows[:-1]],
+                         [(1, 1), (2, 2), (2, 2), (5, 5)])
+        self.assertEqual([len(window["position_inputs"]) for window in windows[:-1]], [2, 4, 4, 4])
+        self.assertEqual([window["position_edge_mode"] for window in windows], [1] * 5)
+        self.assertNotIn("initial_position", windows[-1])
+
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "capture.csv"
+            path.write_text("IoSpbPayloadTdStart,FromDevice\nIoSpbPayloadTdBuffer,0x" + tip.hex())
+            config = Path(temp) / "pen-tuning.json"
+            config.write_text(json.dumps(data))
+            tool = Path(__file__).resolve().parents[1] / "tools/inspect_pen_ccp.py"
+            run = subprocess.run(
+                [sys.executable, str(tool), "--format", "spb-windows", "--position-tuning", str(config), str(path)],
+                capture_output=True, text=True, check=True,
+            )
+        self.assertEqual(json.loads(run.stdout)["windows"][0]["initial_position"]["bank_states"], [1, 1])
 
     def test_replay_preserves_jnr_metadata_at_its_source_report(self):
         jnr = record(0x58, struct.pack("<50xHH38xB3x", 0b001101, 0b110010, 3))

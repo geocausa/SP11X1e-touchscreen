@@ -75,6 +75,12 @@ def standard_tilt_margins(receiver_config: bytes) -> tuple[float, float]:
     return struct.unpack_from("<2f", receiver_config, 1228)
 
 
+def position_prefers_ring(receiver_config: bytes) -> bool:
+    if len(receiver_config) < 1250:
+        raise ValueError("incomplete pen position configuration")
+    return bool(receiver_config[1249])
+
+
 def read_position_edge_gains(dll: Path) -> tuple[tuple[tuple[float, float], tuple[float, float]], ...]:
     """Read low/high gain pairs for both banks of position edge modes 0 through 3."""
     fields = _read_project_fields(dll, POSITION_EDGE_GAINS, 64)
@@ -151,6 +157,7 @@ def main() -> int:
             "standard_tilt_margins": dict(zip(("ring", "tip"), standard_tilt_margins(receiver))),
             "position_edge_gains_by_mode": dict(enumerate(read_position_edge_gains(args.dll))),
             "position_edge_thresholds": {"upper": upper_edge_threshold, "lower": lower_edge_threshold},
+            "position_prefer_ring": position_prefers_ring(receiver),
             "position_panel_geometry": {**asdict(geometry), "scales": geometry.scales()}}
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")

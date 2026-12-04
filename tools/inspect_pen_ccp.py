@@ -22,7 +22,8 @@ if __package__ in (None, ""):
 from tools.analyze_spb_etw_csv import iter_buffers
 from tools.pen_hasta_prototype import (
     FskTone, PositionEvidence, PositionTracking, SlotAllocator, decode_pressure_fsk,
-    parse_ccp_magnitude_section, position_peak_matches, position_row_powers,
+    parse_ccp_magnitude_section, position_peak_matches, position_row_powers, select_position_edge_mode,
+    select_position_mode,
 )
 
 HEAT_REPORT_IDS = frozenset((0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x12, 0x1A, 0x1C))
@@ -357,8 +358,9 @@ def position_edge_gains_from_json(data: object, mode: int) -> tuple[tuple[float,
 def position_inputs_from_records(
     records: list[dict], window: dict,
     edge_gains: tuple[tuple[float, float], tuple[float, float]] | None = None,
+    *, include_ring: bool = True,
 ) -> list[dict] | None:
-    """Extract both selected position rows per bank, with optional edge correction."""
+    """Extract the selected tip rows and, when enabled, the ring rows."""
     if window["window_type"] not in (7, 8) or has_pen_lift(records):
         return None
     selection = [record["fields"] for record in records if record["kind"] == 0x5A
@@ -369,7 +371,8 @@ def position_inputs_from_records(
         return None
     ranges = regions[0]["antenna_ranges"]
     inputs = []
-    for index, frequency in enumerate(selection[0]["position_rows"]):
+    groups = selection[0]["position_rows"] if include_ring else selection[0]["position_rows"][:2]
+    for index, frequency in enumerate(groups):
         bank = index % 2
         bank_rows = window[f"bank{bank}_bins"]
         if frequency >= len(bank_rows):
@@ -392,37 +395,74 @@ def position_inputs_from_records(
     return inputs
 
 
-def position_tracking_inputs(
-    records: list[dict], window: dict,
-) -> tuple[tuple[PositionEvidence, PositionEvidence], int] | None:
-    """Find the evidence and cycle for a complete type-7 or type-8 CCP block."""
+@dataclass(frozen=True)
+class PositionFrameEvidence:
+    banks: tuple[PositionEvidence, PositionEvidence]
+    receiver_state: int
+    chip: int
+    ring_code: int
+
+    def observe_ring(self, codes: dict[int, int]) -> bool | None:
+        codes[self.chip] = self.ring_code
+        code = codes.get(self.receiver_state)
+        return None if code is None else code not in (2, 3, 4)
+
+
+def position_tracking_inputs(records: list[dict], window: dict) -> PositionFrameEvidence | None:
+    """Find the evidence for a complete type-7 or type-8 CCP block."""
     if window["window_type"] not in (7, 8) or window["frequency_bins"] == 0 or has_pen_lift(records):
         return None
-    general = [record["fields"] for record in records if record["kind"] == 0x57]
     jnr = [record["fields"] for record in records if record["kind"] in JNR_RECORDS]
-    if len(general) != 1 or len(jnr) != 1 or not jnr[0]:
+    if len(jnr) != 1 or not jnr[0]:
         return None
+    routed = {}
     for kind in (0x5A, 0x5C, 0x5F, 0x62):
         matching = [record["fields"] for record in records if record["kind"] == kind]
         if (len(matching) != 1 or matching[0].get("window") != window["window"]
                 or matching[0].get("window_type") != window["window_type"]
                 or (kind == 0x62 and matching[0]["chip"] >= 9)):
             return None
+        routed[kind] = matching[0]
+    detection = routed[0x62]
     bank0, bank1 = (PositionEvidence(**fields) for fields in jnr[0]["position_evidence"])
-    return (bank0, bank1), general[0]["lf_gain"]
+    return PositionFrameEvidence((bank0, bank1), window["window_type"] - 6,
+                                 detection["chip"], detection["payload_prefix"][10])
+
+
+@dataclass(frozen=True)
+class PositionReplayTuning:
+    edge_gains: tuple[tuple[tuple[float, float], tuple[float, float]], ...]
+    edge_thresholds: tuple[int, int]
+    prefer_ring: bool
+
+    @classmethod
+    def from_json(cls, data: object) -> PositionReplayTuning:
+        gains = tuple(position_edge_gains_from_json(data, mode) for mode in range(3))
+        try:
+            upper, lower = (data["position_edge_thresholds"][name] for name in ("upper", "lower"))
+            prefer_ring = data["position_prefer_ring"]
+        except (KeyError, TypeError) as exc:
+            raise ValueError("missing OLED position receiver settings") from exc
+        if (type(upper) is not int or type(lower) is not int
+                or not 0 <= lower <= upper <= 0xFFFFFFFF or type(prefer_ring) is not bool):
+            raise ValueError("invalid OLED position receiver settings")
+        return cls(gains, (upper, lower), prefer_ring)
 
 
 def replay_windows(
     buffers: Iterable[tuple[int, str, bytes]], *, pressure_tuning: PressureFskTuning | None = None,
     position_edge_gains: tuple[tuple[float, float], tuple[float, float]] | None = None,
+    position_tuning: PositionReplayTuning | None = None,
 ) -> Iterator[dict]:
     """Return DFT windows and pen receiver metadata with their capture locations."""
     slots = SlotAllocator()
     tracking = PositionTracking()
+    ring_codes: dict[int, int] = {}
     for line, body in iter_spb_heat(buffers):
         if body is None:
             slots.reset()
             tracking.reset()
+            ring_codes.clear()
             yield dict(line=line, reset=True)
             continue
         try:
@@ -430,6 +470,7 @@ def replay_windows(
         except ValueError as exc:
             slots.reset()
             tracking.reset()
+            ring_codes.clear()
             yield dict(line=line, error=str(exc))
             continue
         windows = route_windows(report, slots)
@@ -440,29 +481,48 @@ def replay_windows(
             by_section.setdefault(window["section_offset"], []).append(window)
         for offset, records_in_section in sections.items():
             section_windows = by_section.get(offset, [])
-            if has_pen_lift(records_in_section):
+            if (has_pen_lift(records_in_section)
+                    or any(record["kind"] in ROUTED_RECORDS and not record["fields"] for record in records_in_section)):
                 tracking.reset()
-            elif any(record["kind"] in ROUTED_RECORDS and not record["fields"] for record in records_in_section):
-                tracking.reset()
+                ring_codes.clear()
             for window in section_windows:
-                if window["window_type"] in (7, 8):
-                    inputs = position_tracking_inputs(records_in_section, window)
-                    if inputs is None:
+                inputs = position_tracking_inputs(records_in_section, window)
+                ring_available = None
+                gains = position_edge_gains
+                if inputs is None:
+                    ring_codes.clear()
+                    if window["window_type"] in (7, 8):
                         tracking.reset()
-                    else:
-                        banks, cycle = inputs
-                        receiver_state = window["window_type"] - 6
-                        effective = tracking.update(banks, receiver_state, cycle=cycle)
-                        window["position_tracking"] = dict(cycle=cycle, receiver_state=receiver_state,
-                                                           hold=tracking.hold,
-                                                           evidence=[asdict(bank) for bank in effective])
-                position = position_inputs_from_records(records_in_section, window, position_edge_gains)
+                else:
+                    ring_available = inputs.observe_ring(ring_codes)
+                    effective = tracking.update(inputs.banks, inputs.receiver_state)
+                    window["position_tracking"] = dict(receiver_state=inputs.receiver_state,
+                                                       hold=tracking.hold, ring_available=ring_available,
+                                                       evidence=[asdict(bank) for bank in effective])
+                    if position_tuning is not None:
+                        center_powers = tuple(window[f"bank{bank}_bins"][0]["real"][4] ** 2
+                                              + window[f"bank{bank}_bins"][0]["imaginary"][4] ** 2
+                                              for bank in range(2))
+                        edge_mode = select_position_edge_mode(center_powers, inputs.receiver_state,
+                                                              *position_tuning.edge_thresholds)
+                        gains = position_tuning.edge_gains[edge_mode]
+                        window["position_edge_mode"] = edge_mode
+                position = position_inputs_from_records(records_in_section, window, gains,
+                                                        include_ring=ring_available is not False)
                 if position is not None:
                     window["position_inputs"] = position
                     window["primary_peaks_match"] = all(
                         position_peak_matches(row["powers"], row["first_antenna"], row["peak_antenna"])
                         for row in position[:2]
                     )
+                    if inputs is not None and ring_available is not None and position_tuning is not None:
+                        mode_inputs = (
+                            inputs.receiver_state, window["primary_peaks_match"], ring_available,
+                            position_tuning.prefer_ring,
+                        )
+                        mode, x_state, y_state = select_position_mode(*mode_inputs, effective)
+                        if (mode, x_state, y_state) == select_position_mode(*mode_inputs, inputs.banks):
+                            window["initial_position"] = dict(centroid_mode=mode, bank_states=(x_state, y_state))
                 if pressure_tuning is not None:
                     decoded = decode_pressure_records(records_in_section, window, pressure_tuning)
                     if decoded is not None:
@@ -570,6 +630,8 @@ def main() -> int:
                         help="correct edge rows in spb-windows using local OLED tuning JSON")
     parser.add_argument("--position-edge-mode", type=int, choices=range(4),
                         help="select the recorded Windows edge tuning mode (0–3)")
+    parser.add_argument("--position-tuning", type=Path,
+                        help="replay initial position selection using local OLED tuning JSON")
     args = parser.parse_args()
     if args.pressure_tuning is not None and args.format != "spb-windows":
         parser.error("--pressure-tuning requires --format spb-windows")
@@ -577,6 +639,11 @@ def main() -> int:
         parser.error("--position-edge-tuning and --position-edge-mode must be used together")
     if args.position_edge_tuning is not None and args.format != "spb-windows":
         parser.error("--position-edge-tuning requires --format spb-windows")
+    if args.position_tuning is not None:
+        if args.format != "spb-windows":
+            parser.error("--position-tuning requires --format spb-windows")
+        if args.position_edge_tuning is not None:
+            parser.error("--position-tuning selects edge tuning automatically")
     try:
         if args.format == "spb-windows":
             tuning = None
@@ -586,9 +653,12 @@ def main() -> int:
             if args.position_edge_tuning is not None:
                 gains = position_edge_gains_from_json(json.loads(args.position_edge_tuning.read_text()),
                                                      args.position_edge_mode)
+            position_tuning = None
+            if args.position_tuning is not None:
+                position_tuning = PositionReplayTuning.from_json(json.loads(args.position_tuning.read_text()))
             pen_data_found = errors_found = False
             for entry in replay_windows(iter_buffers(args.input), pressure_tuning=tuning,
-                                        position_edge_gains=gains):
+                                        position_edge_gains=gains, position_tuning=position_tuning):
                 pen_data_found |= "windows" in entry
                 errors_found |= "error" in entry
                 print(json.dumps(entry))

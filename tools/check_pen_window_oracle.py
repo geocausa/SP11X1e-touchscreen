@@ -32,7 +32,7 @@ from tools.pen_hasta_prototype import (
 from tools.read_pen_tuning import (
     TUNING_FIELDS, carrier_pairs, position_panel_geometry, read_pen_tuning,
     read_position_edge_gains, read_position_edge_thresholds, read_position_panel_config,
-    read_position_receiver_config, standard_position_exponents, standard_tilt_margins,
+    read_position_receiver_config, position_prefers_ring, standard_position_exponents, standard_tilt_margins,
 )
 
 ROUTE = 0x67080
@@ -303,17 +303,32 @@ def check_lift_frames(oracle: WindowsPenOracle) -> None:
 def check_position_tracking_from_wire(
     oracle: WindowsPenOracle, panel_config: bytes, receiver_config: bytes,
 ) -> None:
-    """Follow native position evidence from CCP through the receiver's hold logic."""
+    """Follow raw CCP evidence through position preparation, hold and initial mode."""
     cpu, reg = oracle.cpu, oracle.reg
     state = PEN_STATE
-    prepared, config = FRAME_AREA + 0xA800, FRAME_AREA + 0xA000
+    config, descriptor = FRAME_AREA + 0xA000, FRAME_AREA + 0xA600
+    stage_stack = SCRATCH + 0x7800
+    prepared = stage_stack + 280
     panel_shape = SCRATCH + 0x47D0
-    cpu.mem_write(panel_shape, struct.pack("<2H", *position_panel_geometry(panel_config).antenna_counts))
+    counts = position_panel_geometry(panel_config).antenna_counts
+    cpu.mem_write(PANEL, panel_config)
+    oracle.call(0x21578, FRAME_AREA + 0xAB00, PANEL + 0x490)
+    cpu.mem_write(panel_shape, struct.pack("<2H", *counts))
     cpu.mem_write(REPLAY_STATE + 59, struct.pack("<Q", panel_shape))
-    cpu.mem_write(state, bytes(3400))
+    cpu.mem_write(state, bytes(5600))
     cpu.mem_write(config, receiver_config)
     cpu.mem_write(state + 256, struct.pack("<Q", config))
+    cpu.mem_write(state + 5556, struct.pack("<2H", *counts))
+    selector_config = SCRATCH + 0x4780
+    cpu.mem_write(selector_config, bytes(72))
+    cpu.mem_write(state + 8, struct.pack("<Q", selector_config))
+    cpu.mem_write(oracle.base + 0x9090A8, bytes(2))
+    cpu.mem_write(FRAME_INPUT + 25, bytes(1))
+    cpu.mem_write(FRAME_INPUT + 0x12F3, bytes(9))
+    prefer_ring = position_prefers_ring(receiver_config)
     tracking = PositionTracking()
+    ring_codes: dict[int, int] = {}
+    seen_states: set[int] = set()
     rng = random.Random(0x34608)
     offsets = (65, 69, 67, 71, 73, 75)
 
@@ -324,9 +339,11 @@ def check_position_tracking_from_wire(
 
     for case in range(512):
         window_type = 7 + case % 2
+        receiver_state = window_type - 6
         window_id = case % 256
         phase = case % 64
         cycle = 1 if phase == 0 else (2 + case // 64 % 2 if phase == 10 else 0)
+        lf_gain = case % 256
         jnr_kind, jnr_size, start = (0x80, 100, 60) if case & 2 else (0x58, 96, 54)
         jnr = bytearray(jnr_size)
         if phase >= 24:
@@ -336,33 +353,63 @@ def check_position_tracking_from_wire(
             jnr[start + 9] = 1
         elif phase == 12:
             jnr[start + 10] = 1
-        payload = struct.pack("<IBBHBB2x", case, 1, window_id, 0, 0, window_type) + bytes(2 * DFT_BIN.size)
+        bins = []
+        for bank in range(2):
+            components = [0, 2, 4, 7, 15, 8, 3, 1, 0] + [0] * 9
+            reported_peak = 20 if case % 5 or bank else 21
+            bins.extend(DFT_BIN.pack(0, 0, *components, first, first + 8, reported, 0)
+                        for first, reported in ((16, reported_peak), (19, 23)))
+        payload = struct.pack("<IBBHBB2x", case, 2, window_id, 0, 0, window_type) + b"".join(bins)
+        chip = receiver_state if phase < 2 or phase % 3 else 0
+        ring_code = (2, 0, 3, 4, 5, 255)[case % 6]
         records = (
-            (0x57, struct.pack("<10x2B52x", cycle, (cycle + 1) % 4)),
+            (0x57, struct.pack("<10x2B52x", lf_gain, lf_gain ^ 0xFF)),
             (jnr_kind, bytes(jnr)),
-            (0x5A, struct.pack("<145xBBx", window_type, window_id)),
+            (0x5D, struct.pack("<4x4B4x", 0, counts[0] - 1, 0, counts[1] - 1)),
+            (0x5A, struct.pack("<136x4B5xBBx", 0, 0, 1, 1, window_type, window_id)),
             (0x5C, payload),
             (0x5F, struct.pack("<4xBB10x", window_id, window_type)),
-            (0x62, struct.pack("<12xBBBx", 0, window_id, window_type)),
+            (0x62, struct.pack("<10xBxBBBx", ring_code, chip, window_id, window_type)),
         )
         block = b"".join(struct.pack("<BBH", kind, 0, len(data)) + data for kind, data in records)
         read_ccp_block(oracle, block)
         oracle.call(0x67730, REPLAY_STATE)
         compare("position evidence frame ready", cpu.reg_read(reg.UC_ARM64_REG_W0), 1, (case,))
         parsed = [asdict(record) for record in parse_vendor(block)]
-        inputs = position_tracking_inputs(parsed, dft_fields(payload))
+        window = dft_fields(payload, include_bins=True)
+        inputs = position_tracking_inputs(parsed, window)
         if inputs is None:
             raise ValueError(f"synthetic position evidence frame {case} could not be replayed")
-        banks, cycle = inputs
+        banks = inputs.banks
         slot = cpu.mem_read(FRAME_INPUT + 24, 1)[0]
-        compare("position evidence native slot", slot, window_type - 6, (case,))
-        compare("position evidence cycle source", cpu.mem_read(FRAME_INPUT + 26, 1)[0], cycle, (case,))
+        compare("position evidence native slot", slot, inputs.receiver_state, (case,))
+        compare("position gain selector", cpu.mem_read(FRAME_INPUT + 26, 1)[0], lf_gain, (case,))
 
-        # Use the receiver's JNR copy and descriptor layout at the input to its state machine.
-        cpu.mem_write(prepared + 4, bytes(cpu.mem_read(FRAME_INPUT + 0x70, 0x28C)))
-        cpu.mem_write(prepared + 688, bytes((slot,)))
-        cpu.mem_write(prepared + 696, bytes(cpu.mem_read(FRAME_INPUT + 26, 1)))
+        ring_available = inputs.observe_ring(ring_codes)
+        rows = position_inputs_from_records(parsed, window, include_ring=ring_available is not False)
+        if rows is None or ring_available is None:
+            raise ValueError(f"synthetic position selection frame {case} lacks a row or a detection code")
+        peaks_match = all(position_peak_matches(row["powers"], row["first_antenna"],
+                                               row["peak_antenna"]) for row in rows[:2])
+        oracle.call(0x35F28, state, PRESSURE_REPORT, FRAME_INPUT, instruction_limit=50000)
+        compare("ring availability from the assembled slot", bool(cpu.mem_read(state + 5560, 1)[0]),
+                ring_available, (case, chip, ring_code))
+        # The wire fixture supplies the gain selector. Exercise the distinct prepared cycle separately.
+        cpu.mem_write(FRAME_INPUT + 25, bytes((cycle,)))
+        oracle.call(0x36888, state, descriptor, FRAME_INPUT, PRESSURE_REPORT)
+        cpu.reg_write(reg.UC_ARM64_REG_X19, descriptor)
+        cpu.reg_write(reg.UC_ARM64_REG_SP, stage_stack)
+        after_descriptor = oracle.base + 0x20A4C
+        cpu.emu_start(oracle.base + 0x2098C, after_descriptor, timeout=100000, count=1000)
+        compare("position descriptor copy", cpu.reg_read(reg.UC_ARM64_REG_PC), after_descriptor, (case,))
         compare("position evidence from JNR", evidence(), banks, (case, jnr_kind))
+        compare("position cycle after descriptor copy", cpu.mem_read(prepared + 696, 1)[0], cycle, (case,))
+        compare("position gain after descriptor copy", cpu.mem_read(prepared + 695, 1)[0], lf_gain, (case,))
+        compare("position signal gate after descriptor copy", bool(cpu.mem_read(prepared + 1008, 1)[0]),
+                peaks_match, (case,))
+        compare("ring flag after descriptor copy", bool(cpu.mem_read(prepared + 693, 1)[0]),
+                ring_available, (case,))
+        cpu.mem_write(state + 3199, bytes(cpu.mem_read(prepared + 693, 1)))
         for register, value in ((reg.UC_ARM64_REG_X12, state + 2348), (reg.UC_ARM64_REG_W15, 1),
                                 (reg.UC_ARM64_REG_X19, prepared + 688), (reg.UC_ARM64_REG_X20, state),
                                 (reg.UC_ARM64_REG_X21, prepared), (reg.UC_ARM64_REG_SP, SCRATCH + 0x8000)):
@@ -376,7 +423,19 @@ def check_position_tracking_from_wire(
         compare("position hold counters from wire", tuple(cpu.mem_read(state + 2344, 2)), tracking.hold, (case,))
         compare("position cycle latch from wire", bool(cpu.mem_read(state + 3184, 1)[0]),
                 tracking.cycle_armed, (case,))
-    print("Position tracking from wire: 512 sequential frames matched across both JNR layouts")
+        for register, value in ((reg.UC_ARM64_REG_W10, slot), (reg.UC_ARM64_REG_W11, 4),
+                                (reg.UC_ARM64_REG_W19, 1), (reg.UC_ARM64_REG_X20, state),
+                                (reg.UC_ARM64_REG_X21, prepared), (reg.UC_ARM64_REG_X22, state + 228)):
+            cpu.reg_write(register, value)
+        after_mode = oracle.base + (0x2F65C if peaks_match else 0x2F5F8)
+        cpu.emu_start(oracle.base + 0x2F538, after_mode, timeout=100000, count=100)
+        compare("position mode branch return", cpu.reg_read(reg.UC_ARM64_REG_PC), after_mode, (case,))
+        x_state, y_state, mode = struct.unpack("<2B2xI", cpu.mem_read(state + 224, 8))
+        compare("initial position mode from wire", (mode, x_state, y_state),
+                select_position_mode(slot, peaks_match, ring_available, prefer_ring, effective), (case,))
+        seen_states.update((x_state, y_state))
+    compare("position routing fixture coverage", seen_states, {1, 2, 5}, ())
+    print("Position tracking and initial routing: 512 wire frames matched through native tip and ring selection")
 
 
 def check_disabled_position_edge_gate(oracle: WindowsPenOracle, panel_config: bytes) -> None:
@@ -471,6 +530,7 @@ def check_position_rows(
 ) -> None:
     """Trace wire rows through native power preparation and interior position math."""
     cpu = oracle.cpu
+    cpu.mem_write(FRAME_INPUT + 0x12F3, bytes(9))
     gain_table = struct.pack("<320x16f", *(gain for mode in edge_gains for pair in mode for gain in pair))
     cpu.mem_write(SCRATCH + 0x2400, gain_table)
     oracle.call(0x21578, SCRATCH + 0x2600, SCRATCH + 0x2400)
