@@ -6,6 +6,13 @@
 
 #define G6TS_PEN_BUTTON_SYMBOLS	8
 
+struct g6ts_pen_ccp_frame;
+
+struct g6ts_pen_button_fsk_tuning {
+	u8 carriers[G6TS_PEN_BUTTON_SYMBOLS][2];
+	u8 gain;
+};
+
 struct g6ts_pen_button_half {
 	s32 strength[G6TS_PEN_BUTTON_SYMBOLS];
 	u8 bits;		/* Bit 0 is the first received symbol. */
@@ -70,13 +77,21 @@ struct g6ts_pen_control_sample {
 	bool legacy_tool_valid;
 };
 
+/*
+ * Decode the aligned mode-3 carrier path. active_mode comes from the most
+ * recent digital receiver mode update before this button window.
+ */
+int g6ts_pen_decode_button_half(const struct g6ts_pen_ccp_frame *frame,
+				const struct g6ts_pen_button_fsk_tuning *tuning, u8 active_mode,
+				struct g6ts_pen_button_half *half);
+
 void g6ts_pen_button_update(struct g6ts_pen_button_state *state,
 			    enum g6ts_pen_button_signal signal, enum g6ts_pen_button_code code);
 
 /*
- * Decode a paired downlink message from the demodulated type-6 and type-7
- * windows. Apply the receiver's hold on invalid button words. Other
- * message types are handled by their respective decoders.
+ * Decode the first and second demodulated halves of a downlink message.
+ * Apply the receiver's hold on invalid button words. Other message types
+ * are handled by their respective decoders.
  */
 void g6ts_pen_decode_button(struct g6ts_pen_button_state *state,
 			    const struct g6ts_pen_button_half *first,

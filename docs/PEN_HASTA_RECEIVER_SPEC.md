@@ -68,11 +68,11 @@ Active pen windows use `WindowType` values `6..11`, mapped into 7 per-frame slot
 
 | `WindowType` | Role ID | Slot Index | Notes |
 | :---: | :---: | :---: | --- |
-| `6` | `0` | `0` | Digital downlink half-1 (8 bits) + resets dual-slot `WindowId` latch |
-| `7` | `1` | `1` | Digital downlink half-2 (8 bits) |
+| `6` | `0` | `0` | Selects the receiver mode and resets the type-10 window ID latch |
+| `7` | `1` | `1` | Position window with a separate two-symbol carrier table |
 | `8` | `2` | `6` | Auxiliary / ring or secondary window |
 | `9` | `3` | `2` | Tip / primary carrier window |
-| `10` | `4` | `3` or `4` | Two windows per cycle, split across slots `3` (first `WindowId`) and `4` (second `WindowId`) |
+| `10` | `4` | `3` or `4` | Eight-symbol downlink halves with the saved receiver mode. Slot 3 takes the first window ID and slot 4 takes a different ID |
 | `11` | `5` | `5` | Secondary / pressure window |
 
 
@@ -767,12 +767,15 @@ reference. The base divisor for each carrier in that bank is
 including ties, disabled banks and missing carriers. It supplies the prepared
 measurements and leaves the optional divisor adjustment inactive.
 
-Digital downlink bits arrive across two consecutive 8-bit windows (`WindowType 6` and `WindowType 7`), each carrying two 4-bit nibbles stored in reversed bit order:
+The Windows manager labels the two demodulated downlink halves 6 and 7.
+Both arrive from wire `WindowType 10` with different window IDs. The manager
+assigns the logical label before reordering the symbols. Each half carries
+two nibbles in reversed bit order.
 
-- `WindowType 6` (sets mask bit `0x1`):
+- Logical half 6 sets mask bit `0x1`.
   - Input bits `0..3` -> `word[15, 14, 13, 12]`
   - Input bits `4..7` -> `word[7, 6, 5, 4]`
-- `WindowType 7` (sets mask bit `0x2`):
+- Logical half 7 sets mask bit `0x2`.
   - Input bits `0..3` -> `word[11, 10, 9, 8]`
   - Input bits `4..7` -> `word[3, 2, 1, 0]`
 
@@ -784,6 +787,15 @@ can still dispatch a button message using indices `8..15` alone. This requires
 all eight upper bits to meet their thresholds and, if the Hamming check ran,
 the upper half to pass its odd-parity check. This fallback cannot recover the
 lower payload bits needed for a full pen ID.
+
+The kernel parser accepts complete type-10 blocks and retains the
+counter from `0x57` when present. The mode-3 FSK decoder reads the two DFT
+banks and their reference tables from the block. Each group of four
+symbols selects its own reference bank and antenna. It uses the mode
+saved by an earlier receiver window. The installed Windows receiver
+matched 1,024 type-10 windows and 512 paired messages from synthetic
+CCP blocks. Run the comparison with
+`python -m tests.replay_pen_button_wire /path/to/TouchPenProcessor0C83.dll`.
 
 The kernel button decoder takes the bits and signed strengths from the
 two demodulated halves. An accepted button word can request release or

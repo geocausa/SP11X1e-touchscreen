@@ -17,8 +17,8 @@ The offset-based patch verifies its production source against the archived
 checksum before staging.
 
 On a system running this variant, `pen_stream_stats` on the SPI device
-reports complete position, pressure and lift windows, malformed reports, and
-the last two scan times. Lift, suspend, recovery and malformed input clear
+reports complete position, pressure and button windows, lift notifications,
+malformed reports, and the most recent scan time for each window type. Lift, suspend, recovery and malformed input clear
 the per-pen state while retaining cumulative counts. Pen-only HEAT reports
 also reach this path. The parser keeps state from a report only after all
 of its sections validate. Pen contact and tool transitions still need to

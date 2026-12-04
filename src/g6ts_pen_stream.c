@@ -16,6 +16,7 @@ void g6ts_pen_stream_reset(struct g6ts_pen_stream *stream)
 	memset(stream->evidence, 0, sizeof(stream->evidence));
 	stream->last_position_scan = 0;
 	stream->last_pressure_scan = 0;
+	stream->last_button_scan = 0;
 	stream->ring = G6TS_PEN_RING_UNKNOWN;
 }
 
@@ -34,6 +35,10 @@ static int g6ts_pen_stream_section(struct g6ts_pen_stream *stream, const u8 *dat
 	case G6TS_PEN_CCP_PRESSURE:
 		stream->last_pressure_scan = scan;
 		stream->pressure_windows++;
+		break;
+	case G6TS_PEN_CCP_BUTTON:
+		stream->last_button_scan = scan;
+		stream->button_windows++;
 		break;
 	case G6TS_PEN_CCP_LIFT:
 		g6ts_pen_stream_reset(stream);

@@ -99,7 +99,7 @@ static bool g6ts_pen_window_matches(const struct g6ts_pen_record *records)
 	return bins && bins <= G6TS_DFT_MAX_BINS &&
 	       dft->size == G6TS_DFT_HEADER_SIZE +
 			    G6TS_PEN_BANKS * bins * G6TS_DFT_ROW_SIZE &&
-	       (type == 7 || type == 8 ||
+	       (type == 7 || type == 8 || type == G6TS_PEN_BUTTON_WINDOW ||
 		(type == G6TS_PEN_PRESSURE_WINDOW && bins >= G6TS_PEN_PRESSURE_BINS)) &&
 	       selection[145] == type && selection[146] == id &&
 	       window[5] == type && window[4] == id &&
@@ -147,7 +147,7 @@ static void g6ts_pen_extract_window(const struct g6ts_pen_record *records,
 	}
 }
 
-static bool g6ts_pen_pressure_matches(const struct g6ts_pen_record *records)
+static bool g6ts_pen_references_match(const struct g6ts_pen_record *records)
 {
 	const struct g6ts_pen_record *threshold = &records[G6TS_RECORD_THRESHOLD];
 
@@ -160,9 +160,11 @@ int g6ts_pen_ccp_parse(const u8 *data, size_t len,
 		       struct g6ts_pen_ccp_frame *frame)
 {
 	struct g6ts_pen_record records[G6TS_RECORD_SLOTS] = {};
+	const u8 *general = NULL;
 	unsigned int count = 0;
-	bool lift = false, duplicate = false, pressure_duplicate = false;
-	bool pressure;
+	bool lift = false, duplicate = false, reference_duplicate = false;
+	u8 window_type;
+	bool digital;
 
 	memset(frame, 0, sizeof(*frame));
 	if (len > G6TS_CCP_MAX_BYTES)
@@ -187,6 +189,8 @@ int g6ts_pen_ccp_parse(const u8 *data, size_t len,
 		if ((type == G6TS_CCP_GENERAL && size != 64) ||
 		    (type == G6TS_CCP_DETECTION && size != 16))
 			return -EPROTO;
+		if (type == G6TS_CCP_GENERAL)
+			general = payload;
 		if (type == G6TS_CCP_LIFT) {
 			if (size != 4)
 				return -EPROTO;
@@ -198,7 +202,7 @@ int g6ts_pen_ccp_parse(const u8 *data, size_t len,
 			if (slot < G6TS_RECORD_AMPLITUDE)
 				duplicate |= !!records[slot].payload;
 			else
-				pressure_duplicate |= !!records[slot].payload;
+				reference_duplicate |= !!records[slot].payload;
 			records[slot] = (struct g6ts_pen_record) {
 				.payload = payload,
 				.size = size,
@@ -214,15 +218,21 @@ int g6ts_pen_ccp_parse(const u8 *data, size_t len,
 	if (duplicate || !g6ts_pen_window_matches(records))
 		return G6TS_PEN_CCP_NONE;
 
-	pressure = records[G6TS_RECORD_DFT].payload[9] == G6TS_PEN_PRESSURE_WINDOW;
-	if (pressure && (pressure_duplicate || !g6ts_pen_pressure_matches(records)))
+	window_type = records[G6TS_RECORD_DFT].payload[9];
+	digital = window_type == G6TS_PEN_PRESSURE_WINDOW || window_type == G6TS_PEN_BUTTON_WINDOW;
+	if (digital && (reference_duplicate || !g6ts_pen_references_match(records)))
 		return G6TS_PEN_CCP_NONE;
 	g6ts_pen_extract_window(records, frame);
-	if (pressure) {
+	if (general) {
+		frame->frame_counter = get_unaligned_le32(general);
+		frame->frame_counter_present = true;
+	}
+	if (digital) {
 		frame->reference_power = records[G6TS_RECORD_SELECTION].payload;
 		frame->reference_amplitude = records[G6TS_RECORD_AMPLITUDE].payload;
 		frame->reference_threshold = records[G6TS_RECORD_THRESHOLD].payload;
-		return G6TS_PEN_CCP_PRESSURE;
+		return window_type == G6TS_PEN_BUTTON_WINDOW ? G6TS_PEN_CCP_BUTTON :
+							       G6TS_PEN_CCP_PRESSURE;
 	}
 	return G6TS_PEN_CCP_POSITION;
 }

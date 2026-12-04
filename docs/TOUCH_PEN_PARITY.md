@@ -190,8 +190,13 @@ updates and 16,384 tool-selection updates. The host test passes these
 tool values into the lifecycle and checks the resulting Linux report
 flags. Run the installed-processor comparison with
 `python -m tests.replay_pen_controls /path/to/TouchPenProcessor0C83.dll`.
-The kernel still needs to obtain the eight button symbols and physical
-tool fields from live HEAT windows.
+The kernel extracts the eight button symbols from complete type-10 CCP
+blocks on the aligned mode-3 path. The installed Windows processor matched
+1,024 raw type-10 windows and 512 paired button messages. The replay runs
+the original CCP parser, frame builder and carrier decoder. It uses a
+raw type-6 block to select the mode that the type-10 blocks inherit.
+Connecting cycle pairing, physical tool fields and the later report
+stages to live HEAT remains open.
 
 [`g6ts_pen_pressure.c`](../src/g6ts_pen_pressure.c) consumes the two banks
 of a type-11 pressure window. It reuses each bank's cached index when

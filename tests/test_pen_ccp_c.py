@@ -151,6 +151,7 @@ class Frame(ct.Structure):
         ("reference_power", ct.c_void_p),
         ("reference_amplitude", ct.c_void_p),
         ("reference_threshold", ct.c_void_p),
+        ("frame_counter", ct.c_uint32), ("frame_counter_present", ct.c_bool),
     ]
 
 
@@ -174,9 +175,9 @@ class Tracker(ct.Structure):
 
 class Stream(ct.Structure):
     _fields_ = [
-        ("tracker", Tracker), ("position_windows", ct.c_uint64), ("pressure_windows", ct.c_uint64),
+        ("tracker", Tracker), ("position_windows", ct.c_uint64), ("pressure_windows", ct.c_uint64), ("button_windows", ct.c_uint64),
         ("lift_windows", ct.c_uint64), ("malformed_reports", ct.c_uint64),
-        ("last_position_scan", ct.c_uint16), ("last_pressure_scan", ct.c_uint16),
+        ("last_position_scan", ct.c_uint16), ("last_pressure_scan", ct.c_uint16), ("last_button_scan", ct.c_uint16),
         ("evidence", ct.c_uint8 * 2), ("ring", ct.c_int),
     ]
 
@@ -213,6 +214,10 @@ class LifecycleSample(ct.Structure):
         ("frame_kind", ct.c_uint8), ("position", ct.c_uint8), ("qualifier", ct.c_uint8),
         ("alternate", ct.c_bool), ("proximity", ct.c_bool), ("restrict", ct.c_bool), ("motion", ct.c_bool),
     ]
+
+
+class ButtonFskConfig(ct.Structure):
+    _fields_ = [("carriers", (ct.c_uint8 * 2) * 8), ("gain", ct.c_uint8)]
 
 
 class ButtonHalf(ct.Structure):
@@ -385,33 +390,33 @@ def position_records(rng, kind, window_type, bins, window, chip):
             record(0x5D, limits), record(0x5F, metadata), record(0x62, detection)]
 
 
-def pressure_records(powers, masks, kind, window, bins, digital_mode=3):
+def pressure_records(powers, masks, kind, window, bins, digital_mode=3, window_type=11):
     jnr_size, layout, mask_offset, mode_offset = (96, "<2H", 50, 92) if kind == 0x58 else (100, "<2I", 52, 98)
     jnr = bytearray(jnr_size)
     struct.pack_into(layout, jnr, mask_offset, *masks)
     jnr[mode_offset] = digital_mode
-    selection = struct.pack("<145xBBx", 11, window)
+    selection = struct.pack("<145xBBx", window_type, window)
     bitmap = b"".join(b"".join(struct.pack("<4xI40x", p) for p in bank) + bytes((bins - 6) * DFT_BIN.size)
                       for bank in powers)
-    dft = struct.pack("<IBBHBB2x", window, bins, window, 0, 0, 11) + bitmap
-    metadata = struct.pack("<4xBB10x", window, 11)
-    detection = struct.pack("<12xBBBx", 2, window, 11)
+    dft = struct.pack("<IBBHBB2x", window, bins, window, 0, 0, window_type) + bitmap
+    metadata = struct.pack("<4xBB10x", window, window_type)
+    detection = struct.pack("<12xBBBx", 2, window, window_type)
     return [record(kind, jnr), record(0x59, bytes(64)), record(0x5A, selection), record(0x5C, dft),
             record(0x5E, bytes(28)), record(0x5F, metadata), record(0x62, detection), record(0x81, bytes(16))]
 
 
 def fsk_pressure_records(banks, powers, amplitudes, thresholds, kind, window, masks=(0xFFFF, 0xFFFF),
-                         digital_mode=3):
+                         digital_mode=3, window_type=11):
     samples = [[tone.power_at(4) for tone in bank] for bank in banks]
-    records = pressure_records([bank[:6] for bank in samples], masks, kind, window, 16, digital_mode)
+    records = pressure_records([bank[:6] for bank in samples], masks, kind, window, 16, digital_mode, window_type)
     frame_rows = b"".join(
         DFT_BIN.pack(0, power, *tone.real, *tone.imaginary, tone.first_antenna,
                      tone.first_antenna + 8, tone.first_antenna + 4, 0)
         for bank, bank_powers in zip(banks, samples) for tone, power in zip(bank, bank_powers)
     )
     records[1] = record(0x59, struct.pack("<32H", *amplitudes))
-    records[2] = record(0x5A, struct.pack("<32I16xBBBx", *powers, 0, 11, window))
-    records[3] = record(0x5C, struct.pack("<IBBHBB2x", window, 16, window, 0, 0, 11) + frame_rows)
+    records[2] = record(0x5A, struct.pack("<32I16xBBBx", *powers, 0, window_type, window))
+    records[3] = record(0x5C, struct.pack("<IBBHBB2x", window, 16, window, 0, 0, window_type) + frame_rows)
     records[-1] = record(0x81, struct.pack("<8H", *thresholds))
     return records
 
@@ -525,6 +530,10 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.POINTER(LifecycleSample), ct.c_int32, ct.c_int32, ct.POINTER(ReportSample),
         ]
         cls.ccp.g6ts_pen_lifecycle_queue.restype = ct.c_bool
+        cls.ccp.g6ts_pen_decode_button_half.argtypes = [
+            ct.POINTER(Frame), ct.POINTER(ButtonFskConfig), ct.c_uint8, ct.POINTER(ButtonHalf),
+        ]
+        cls.ccp.g6ts_pen_decode_button_half.restype = ct.c_int
         cls.ccp.g6ts_pen_decode_button.argtypes = [
             ct.POINTER(ButtonState), ct.POINTER(ButtonHalf), ct.POINTER(ButtonHalf),
             ct.c_uint16, ct.c_uint16, ct.POINTER(ButtonMessage),
@@ -1396,3 +1405,33 @@ class KernelPenCcpTests(unittest.TestCase):
             self.ccp.g6ts_pen_build_report(ct.byref(report_state), ct.byref(pen), 0, ct.byref(geometry),
                                           ct.byref(event))
             self.assertEqual(event.flags, expected)
+
+    def test_kernel_type10_frames_use_saved_button_mode_and_keep_wire_counter(self):
+        tuning = ButtonFskConfig(gain=10)
+        for symbol in range(8):
+            tuning.carriers[symbol][:] = (2 * symbol, 2 * symbol + 1)
+        banks = tuple([FskTone(start, (amplitude,) * 9, (0,) * 9) for amplitude in (100, 130) * 8]
+                      for start in (15, 25))
+        powers = [tone.power_at(4) for bank in banks for tone in bank]
+        records = fsk_pressure_records(banks, powers, [30] * 32, [1] * 8, 0x58, 6,
+                                       masks=(0, 0), digital_mode=0, window_type=10)
+        general = record(0x57, struct.pack("<I60x", 0xFFFFFFFF))
+        block = general + b"".join(records)
+        result, frame, buffer = self.parse(block)
+        self.assertEqual(result, 4)
+        self.assertEqual((frame.window_type, frame.digital_receiver_mode, frame.frame_counter_present,
+                          frame.frame_counter), (10, 0, True, 0xFFFFFFFF))
+        half = ButtonHalf()
+        self.assertEqual(self.ccp.g6ts_pen_decode_button_half(ct.byref(frame), ct.byref(tuning), 0,
+                                                             ct.byref(half)), -errno.ENODATA)
+        self.assertEqual(self.ccp.g6ts_pen_decode_button_half(ct.byref(frame), ct.byref(tuning), 3,
+                                                             ct.byref(half)), 0)
+        self.assertEqual((half.bits, tuple(half.strength)), (255, (34,) * 8))
+        self.assertEqual(self.parse(general + b"".join(records[2:]))[0], 0)
+
+        stream = Stream()
+        self.assertEqual(self.stream_ingest(stream, capimg(6, [(0xff00, block)])), 1)
+        self.assertEqual((stream.position_windows, stream.pressure_windows, stream.button_windows,
+                          stream.last_button_scan), (0, 0, 1, 6))
+        self.ccp.g6ts_pen_stream_reset(ct.byref(stream))
+        self.assertEqual((stream.button_windows, stream.last_button_scan), (1, 0))

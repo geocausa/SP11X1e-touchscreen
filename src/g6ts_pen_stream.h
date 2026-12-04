@@ -8,10 +8,12 @@ struct g6ts_pen_stream {
 	struct g6ts_pen_ccp_tracker tracker;
 	u64 position_windows;
 	u64 pressure_windows;
+	u64 button_windows;
 	u64 lift_windows;
 	u64 malformed_reports;
 	u16 last_position_scan;
 	u16 last_pressure_scan;
+	u16 last_button_scan;
 	u8 evidence[G6TS_PEN_BANKS];
 	enum g6ts_pen_ring_status ring;
 };

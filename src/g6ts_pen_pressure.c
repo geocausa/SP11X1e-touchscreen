@@ -5,14 +5,15 @@
 #include <linux/string.h>
 #include <linux/unaligned.h>
 
+#include "g6ts_pen_controls.h"
 #include "g6ts_pen_pressure.h"
 
 #define G6TS_PRESSURE_FRAC_BITS	23
 #define G6TS_PRESSURE_MAX_INDEX	256
 #define G6TS_PRESSURE_BANK_MASK	0x7f
 #define G6TS_PRESSURE_SYMBOL_MASK	0x3f
-#define G6TS_PRESSURE_CARRIER_ROWS	16
-#define G6TS_PRESSURE_FSK_MODE		3
+#define G6TS_FSK_CARRIER_ROWS	16
+#define G6TS_FSK_MODE		3
 #define G6TS_PRESSURE_SINGLE_STRENGTH	48879
 
 struct g6ts_pressure_segment {
@@ -271,7 +272,7 @@ u16 g6ts_pen_scale_pressure(u16 raw)
 	return raw <= 1024 ? raw * 4 : 4096;
 }
 
-struct g6ts_pressure_reference {
+struct g6ts_fsk_reference {
 	u32 divisor[2];
 	u32 floor[2];
 	u32 score;
@@ -280,14 +281,14 @@ struct g6ts_pressure_reference {
 	u8 carrier;
 };
 
-static u32 g6ts_pressure_power_at(const struct g6ts_pen_dft_row *row, unsigned int offset)
+static u32 g6ts_fsk_power_at(const struct g6ts_pen_dft_row *row, unsigned int offset)
 {
 	int real = row->real[offset], imaginary = row->imaginary[offset];
 
 	return (u32)(real * real) + (u32)(imaginary * imaginary);
 }
 
-static u32 g6ts_pressure_score(u32 power, u32 divisor)
+static u32 g6ts_fsk_score(u32 power, u32 divisor)
 {
 	int exponent;
 	u32 significand;
@@ -298,21 +299,21 @@ static u32 g6ts_pressure_score(u32 power, u32 divisor)
 	return ((exponent + 126) << 23) + significand;
 }
 
-static int g6ts_pressure_select_reference(const struct g6ts_pen_ccp_frame *frame,
-					  const struct g6ts_pen_pressure_fsk_tuning *tuning,
-					  struct g6ts_pressure_reference *best)
+static int g6ts_fsk_select_reference(const struct g6ts_pen_ccp_frame *frame,
+				     const u8 carriers[2], u8 gain,
+				     struct g6ts_fsk_reference *best)
 {
 	struct g6ts_pen_dft_row row;
 	unsigned int bank, carrier;
 	u32 minimum = ~0U, maximum = 0;
 
 	for (bank = 0; bank < G6TS_PEN_BANKS; bank++) {
-		struct g6ts_pressure_reference candidate = { .bank = bank };
+		struct g6ts_fsk_reference candidate = { .bank = bank };
 		s8 first_peak = 0;
 
 		for (carrier = 0; carrier < 2; carrier++) {
-			unsigned int bin = tuning->carriers[0][carrier];
-			unsigned int index = bank * G6TS_PRESSURE_CARRIER_ROWS + bin;
+			unsigned int bin = carriers[carrier];
+			unsigned int index = bank * G6TS_FSK_CARRIER_ROWS + bin;
 			u16 threshold = get_unaligned_le16(frame->reference_threshold +
 							   (2 * bank + carrier) * 2);
 			u32 amplitude, power, center, score;
@@ -323,19 +324,19 @@ static int g6ts_pressure_select_reference(const struct g6ts_pen_ccp_frame *frame
 			if (carrier && row.peak != first_peak)
 				return -ENODATA;
 			first_peak = row.peak;
-			center = g6ts_pressure_power_at(&row, 4);
+			center = g6ts_fsk_power_at(&row, 4);
 			if (center < minimum)
 				minimum = center;
 			if (center > maximum)
 				maximum = center;
 
-			candidate.floor[carrier] = 2U * tuning->gain * threshold;
+			candidate.floor[carrier] = 2U * gain * threshold;
 			amplitude = get_unaligned_le16(frame->reference_amplitude + index * 2);
 			candidate.divisor[carrier] = (2U * amplitude * amplitude) / 9;
 			power = get_unaligned_le32(frame->reference_power + index * 4);
 			if (power <= candidate.floor[carrier])
 				continue;
-			score = g6ts_pressure_score(power, candidate.divisor[carrier]);
+			score = g6ts_fsk_score(power, candidate.divisor[carrier]);
 			if (score <= candidate.score)
 				continue;
 			candidate.score = score;
@@ -350,9 +351,9 @@ static int g6ts_pressure_select_reference(const struct g6ts_pen_ccp_frame *frame
 	return 0;
 }
 
-static s32 g6ts_pressure_symbol(const struct g6ts_pen_ccp_frame *frame,
-				const struct g6ts_pressure_reference *reference,
-				const u8 carriers[2], u8 scale)
+static s32 g6ts_fsk_symbol(const struct g6ts_pen_ccp_frame *frame,
+			   const struct g6ts_fsk_reference *reference,
+			   const u8 carriers[2], u8 scale)
 {
 	struct g6ts_pen_dft_row zero, one;
 	bool have_zero = carriers[0] != G6TS_PEN_CARRIER_ABSENT;
@@ -373,13 +374,13 @@ static s32 g6ts_pressure_symbol(const struct g6ts_pen_ccp_frame *frame,
 		return 0;
 	if (!have_zero || !have_one) {
 		u32 threshold = scale * reference->divisor[have_one];
-		bool strong = g6ts_pressure_power_at(origin, offset) > threshold;
+		bool strong = g6ts_fsk_power_at(origin, offset) > threshold;
 
 		return strong == have_one ? G6TS_PRESSURE_SINGLE_STRENGTH :
 					    -G6TS_PRESSURE_SINGLE_STRENGTH;
 	}
-	zero_power = g6ts_pressure_power_at(&zero, offset);
-	one_power = g6ts_pressure_power_at(&one, offset);
+	zero_power = g6ts_fsk_power_at(&zero, offset);
+	one_power = g6ts_fsk_power_at(&one, offset);
 	if (zero_power < reference->floor[0] && one_power < reference->floor[1])
 		return 0;
 	if (!reference->divisor[0] || !reference->divisor[1])
@@ -387,21 +388,25 @@ static s32 g6ts_pressure_symbol(const struct g6ts_pen_ccp_frame *frame,
 	return (s32)(one_power / reference->divisor[1] - zero_power / reference->divisor[0]);
 }
 
+static bool g6ts_fsk_complete(const struct g6ts_pen_ccp_frame *frame)
+{
+	return frame->bins == G6TS_FSK_CARRIER_ROWS && frame->reference_threshold &&
+	       frame->reference_power && frame->reference_amplitude && frame->banks[0] &&
+	       frame->banks[1];
+}
+
 int g6ts_pen_decode_pressure(const struct g6ts_pen_ccp_frame *frame,
 			     const struct g6ts_pen_pressure_fsk_tuning *tuning,
 			     struct g6ts_pen_pressure_symbols *symbols)
 {
-	struct g6ts_pressure_reference reference = {};
+	struct g6ts_fsk_reference reference = {};
 	unsigned int symbol, tone;
 	u16 required = 0;
 	int ret;
 
 	memset(symbols, 0, sizeof(*symbols));
 	if (frame->window_type != G6TS_PEN_PRESSURE_WINDOW ||
-	    frame->bins != G6TS_PRESSURE_CARRIER_ROWS ||
-	    frame->digital_receiver_mode != G6TS_PRESSURE_FSK_MODE ||
-	    !frame->reference_threshold || !frame->reference_power || !frame->reference_amplitude ||
-	    !frame->banks[0] || !frame->banks[1])
+	    frame->digital_receiver_mode != G6TS_FSK_MODE || !g6ts_fsk_complete(frame))
 		return -ENODATA;
 	for (symbol = 0; symbol < G6TS_PEN_PRESSURE_SYMBOLS; symbol++) {
 		for (tone = 0; tone < 2; tone++) {
@@ -409,7 +414,7 @@ int g6ts_pen_decode_pressure(const struct g6ts_pen_ccp_frame *frame,
 
 			if (symbol && carrier == G6TS_PEN_CARRIER_ABSENT)
 				continue;
-			if (carrier >= G6TS_PRESSURE_CARRIER_ROWS)
+			if (carrier >= G6TS_FSK_CARRIER_ROWS)
 				return -EINVAL;
 			required |= BIT(carrier);
 		}
@@ -417,16 +422,52 @@ int g6ts_pen_decode_pressure(const struct g6ts_pen_ccp_frame *frame,
 	if ((frame->frequency_mask[0] & required) != required ||
 	    (frame->frequency_mask[1] & required) != required)
 		return -ENODATA;
-	ret = g6ts_pressure_select_reference(frame, tuning, &reference);
+	ret = g6ts_fsk_select_reference(frame, tuning->carriers[0], tuning->gain, &reference);
 	if (ret)
 		return ret;
 	for (symbol = 0; symbol < G6TS_PEN_PRESSURE_SYMBOLS; symbol++) {
-		s32 strength = g6ts_pressure_symbol(frame, &reference, tuning->carriers[symbol],
+		s32 strength = g6ts_fsk_symbol(frame, &reference, tuning->carriers[symbol],
 						  tuning->single_carrier_scale);
 
 		symbols->strength[symbol] = strength;
 		symbols->word = (symbols->word << 1) | (strength > 0);
 	}
+	return 0;
+}
+
+int g6ts_pen_decode_button_half(const struct g6ts_pen_ccp_frame *frame,
+				const struct g6ts_pen_button_fsk_tuning *tuning, u8 active_mode,
+				struct g6ts_pen_button_half *half)
+{
+	struct g6ts_pen_button_half result = {};
+	struct g6ts_fsk_reference reference;
+	unsigned int symbol;
+	int ret;
+
+	*half = result;
+	if (frame->window_type != G6TS_PEN_BUTTON_WINDOW || active_mode != G6TS_FSK_MODE ||
+	    !g6ts_fsk_complete(frame))
+		return -ENODATA;
+	for (symbol = 0; symbol < G6TS_PEN_BUTTON_SYMBOLS; symbol++) {
+		if (tuning->carriers[symbol][0] >= G6TS_FSK_CARRIER_ROWS ||
+		    tuning->carriers[symbol][1] >= G6TS_FSK_CARRIER_ROWS)
+			return -EINVAL;
+	}
+
+	/* Each four-symbol group picks its reference from the first pair. */
+	for (symbol = 0; symbol < G6TS_PEN_BUTTON_SYMBOLS; symbol++) {
+		if (symbol % 4 == 0) {
+			reference = (struct g6ts_fsk_reference){};
+			ret = g6ts_fsk_select_reference(frame, tuning->carriers[symbol],
+							tuning->gain, &reference);
+			if (ret)
+				return ret;
+		}
+		result.strength[symbol] = g6ts_fsk_symbol(frame, &reference,
+							  tuning->carriers[symbol], 0);
+		result.bits |= (result.strength[symbol] > 0) << symbol;
+	}
+	*half = result;
 	return 0;
 }
 
