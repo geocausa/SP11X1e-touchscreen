@@ -134,6 +134,20 @@ class PenHastaPrototypeTests(unittest.TestCase):
                                                    allow_edge_fit=True),
                          hp.RingPosition(1, 19, -1.0, False))
 
+    def test_standard_tilt_uses_ring_or_tip_margin_and_rejects_large_center_shifts(self) -> None:
+        center = hp.RingPosition(4, 4, 4.0, False)
+        powers = (0, 1, 4, 16, 25, 16, 4, 1, 0)
+        bounds = ((0, 45), (0, 45))
+        pitch = (4.0, 4.0)
+        self.assertEqual(hp.standard_tilt_from_ring((4.0, 4.0), (center, center), (powers, powers), bounds,
+                                                   (4.0, 4.0), pitch, 0), (0xFFFF, 0xFFFF))
+        self.assertEqual(hp.standard_tilt_from_ring((5.0, 5.0), (center, center), (powers, powers), bounds,
+                                                   (4.0, 4.0), pitch, 0),
+                         hp.calculate_standard_polar_tilt_azimuth(-1.0, -1.0, 0, *pitch))
+        distant = hp.RingPosition(7, 20, 20.0, False)
+        self.assertEqual(hp.standard_tilt_from_ring((20.0, 20.0), (distant, center), (powers, powers), bounds,
+                                                   (2.0, 2.0), pitch, 0), (0xFFFF, 0xFFFF))
+
     def test_position_evidence_hold_and_mode(self) -> None:
         tracking = hp.PositionTracking()
         good = hp.PositionEvidence(primary_present=True)

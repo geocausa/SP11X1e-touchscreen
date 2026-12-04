@@ -335,7 +335,7 @@ def compare_ring_position(
     oracle: WindowsSignalOracle, powers: Sequence[Sequence[int]], measured: Sequence[Sequence[int]],
     peaks: Sequence[int], bounds: tuple[int, int, int, int], edge: tuple[bool, bool],
     case: int, conditioned: Sequence[Sequence[int]] | None = None,
-) -> None:
+) -> tuple[hp.RingPosition, hp.RingPosition]:
     native, antennas, edge_fit = oracle.ring_positions(powers, measured, peaks, bounds, edge, conditioned)
     search = powers if conditioned is None else conditioned
     expected = [hp.estimate_ring_position(
@@ -348,6 +348,7 @@ def compare_ring_position(
     for bank, position in enumerate(expected):
         if not math.isclose(native[bank], position.centroid, abs_tol=2e-12, rel_tol=1e-12):
             compare("ring centroid after center selection", native[bank], position.centroid, (*inputs, bank))
+    return expected[0], expected[1]
 
 
 def check_ring_position(oracle: WindowsSignalOracle, rng: random.Random) -> None:

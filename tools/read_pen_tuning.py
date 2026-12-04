@@ -68,6 +68,13 @@ def standard_position_exponents(config: bytes, model_class: int) -> tuple[tuple[
     return (bank0_mode0, bank1_mode0), (bank0_mode1, bank1_mode1)
 
 
+def standard_tilt_margins(receiver_config: bytes) -> tuple[float, float]:
+    """Return the ring and tip margin in antenna units from the OLED project."""
+    if len(receiver_config) < 1236:
+        raise ValueError("incomplete standard pen tilt tuning")
+    return struct.unpack_from("<2f", receiver_config, 1228)
+
+
 def read_position_edge_gains(dll: Path) -> tuple[tuple[tuple[float, float], tuple[float, float]], ...]:
     """Read low/high gain pairs for both banks of position edge modes 0 through 3."""
     fields = _read_project_fields(dll, POSITION_EDGE_GAINS, 64)
@@ -141,6 +148,7 @@ def main() -> int:
             "standard_position_exponents_by_mode": dict(enumerate(exponents[0])),
             "standard_position_exponents_by_model": {
                 model: dict(enumerate(modes)) for model, modes in enumerate(exponents)},
+            "standard_tilt_margins": dict(zip(("ring", "tip"), standard_tilt_margins(receiver))),
             "position_edge_gains_by_mode": dict(enumerate(read_position_edge_gains(args.dll))),
             "position_edge_thresholds": {"upper": upper_edge_threshold, "lower": lower_edge_threshold},
             "position_panel_geometry": {**asdict(geometry), "scales": geometry.scales()}}

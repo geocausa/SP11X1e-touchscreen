@@ -308,7 +308,22 @@ Tilt and azimuth are recovered from the horizontal displacement between the **ti
 - `dx = x_ring - x_tip`, `dy = y_ring - y_tip`
 - Physical antenna pitches on SP11 OLED (`273.89 mm x 182.59 mm`, `68 x 46` sensors):
   `pitch_x = 273.89 / 67 ~= 4.0879 mm`, `pitch_y = 182.59 / 45 ~= 4.0576 mm`.
-- Validity guards: reject ring estimate if `|ring_peak_delta_x| > 2` or `|ring_peak_delta_y| > 2`, or if the centroid falls inside the configured border margin.
+- The standard tilt routine rejects either ring center shift greater than two
+  antennas. It refits the ring from the corrected powers, switching to three
+  samples on the outer two antennas and moving the fit one sample inward
+  at the outermost antenna. The ring must have valid centroids on both axes.
+  The refitted ring can pass the ring margin on both axes, or the original
+  tip can pass its own margin on both axes. Equality at a margin fails.
+
+The original Windows tilt routine, including the ring refit, matched 4,096
+prepared two-axis cases. It accepted 1,119 and declined the others. The
+comparison uses the two margins from the installed OLED receiver block
+and antenna pitches separately verified against the native panel initializer.
+In a second check, the standard angle calculation also matched on the 70
+interior wire frames for which both ring estimates were valid, using tip
+and ring positions calculated from those frames. The oracle selects the
+standard tilt route explicitly. Report-level selection and tilt handling
+across successive live pen frames remain open.
 
 ### 4.1 Pen Model Geometry Table (`inv_L = 1 / L_tip_ring`)
 

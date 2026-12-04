@@ -547,6 +547,42 @@ def calculate_standard_polar_tilt_azimuth(
     return int(tilt * 100.0), int(_single(azimuth * 100.0))
 
 
+def standard_tilt_from_ring(
+    tip: tuple[float, float], rings: tuple[RingPosition, RingPosition],
+    ring_powers: tuple[Sequence[int], Sequence[int]],
+    bounds: tuple[tuple[int, int], tuple[int, int]], margins: tuple[float, float],
+    pitches_mm: tuple[float, float], model_id: int, *, flip_x: bool = False, flip_y: bool = False,
+) -> tuple[int, int]:
+    """Refit the ring coordinates used for tilt, then apply the receiver's margins."""
+    unavailable = (0xFFFF, 0xFFFF)
+    if any(abs(ring.center - 4) > 2 for ring in rings):
+        return unavailable
+
+    refitted = []
+    for ring, powers, (low, high) in zip(rings, ring_powers, bounds):
+        center, antenna = ring.center, ring.antenna & 0xFF
+        if antenna == high:
+            position = centroid_3pt_power(powers, center - 1, antenna - 1)
+        elif antenna == low:
+            position = centroid_3pt_power(powers, center + 1, antenna + 1)
+        elif antenna in (low + 1, high - 1):
+            position = centroid_3pt_power(powers, center, antenna)
+        else:
+            position = centroid_5pt_ring_sq([math.sqrt(power) for power in powers], center, antenna)
+        refitted.append(position)
+
+    if -1.0 in refitted:
+        return unavailable
+    for positions, margin in ((refitted, margins[0]), (tip, margins[1])):
+        if all(_f32(low + _f32(margin)) < position < _f32(high - _f32(margin))
+               for position, (low, high) in zip(positions, bounds)):
+            return calculate_standard_polar_tilt_azimuth(
+                refitted[0] - tip[0], refitted[1] - tip[1], model_id, *pitches_mm,
+                flip_x=flip_x, flip_y=flip_y,
+            )
+    return unavailable
+
+
 def polar_to_cartesian_tilt_centideg(
     tilt_centideg: int,
     azimuth_centideg: int,

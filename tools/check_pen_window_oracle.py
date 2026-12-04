@@ -16,6 +16,7 @@ if __package__ in (None, ""):
 
 from tools.check_pen_fsk_oracle import PressureSignal, WindowsFskOracle, check_fsk_pressure
 from tools.check_pen_pressure_oracle import SCRATCH, STOP, WindowsPenOracle, compare
+from tools.check_pen_report_oracle import WindowsReportOracle
 from tools.check_pen_signal_oracle import WindowsSignalOracle, compare_ring_position
 from tools.inspect_pen_ccp import (
     DFT_BIN, JNR_RECORDS, MAX_DFT_BINS, PressureFskTuning, decode_pressure_records, dft_fields, parse_vendor,
@@ -25,12 +26,12 @@ from tools.pen_hasta_prototype import (
     PositionBaseline, PositionEvidence, SlotAllocator, adjust_position_baseline, centroid_3pt_power,
     combine_hybrid_pressure_10bit, estimate_pressure_bank, pen_model_class, scale_pen_antenna_centroid,
     scale_pressure_internal, select_position_edge_mode, select_position_mode,
-    select_pressure_refinement, standard_tip_position,
+    select_pressure_refinement, standard_tilt_from_ring, standard_tip_position,
 )
 from tools.read_pen_tuning import (
     TUNING_FIELDS, carrier_pairs, position_panel_geometry, read_pen_tuning,
     read_position_edge_gains, read_position_edge_thresholds, read_position_panel_config,
-    read_position_receiver_config, standard_position_exponents,
+    read_position_receiver_config, standard_position_exponents, standard_tilt_margins,
 )
 
 ROUTE = 0x67080
@@ -260,7 +261,7 @@ def check_pressure_block_boundaries(oracle: WindowsPenOracle, packets: list[byte
 
 
 def check_position_rows(
-    oracle: WindowsPenOracle, signal: WindowsSignalOracle, rng: random.Random,
+    oracle: WindowsPenOracle, signal: WindowsSignalOracle, report: WindowsReportOracle, rng: random.Random,
     receiver_config: bytes,
     edge_gains: tuple[tuple[tuple[float, float], tuple[float, float]], ...],
     edge_thresholds: tuple[int, int],
@@ -287,11 +288,15 @@ def check_position_rows(
     geometry = position_panel_geometry(panel_config)
     scales = geometry.scales()
     native_scales = signal.init_panel_position_scales(panel_config)
+    native_pitch = struct.unpack("<2f", signal.cpu.mem_read(SCRATCH + 456, 8))
+    pitch = (scales[0] / 100.0, scales[1] / 100.0)
+    tilt_margins = standard_tilt_margins(receiver_config)
     compare("installed OLED position scales", native_scales, scales, ())
     print("Position scale initialization: both installed OLED scales matched exactly")
     antenna_end0, antenna_end1 = (count - 1 for count in geometry.antenna_counts)
     cpu.mem_write(PEN_STATE + 5556, struct.pack("<2H", *geometry.antenna_counts))
     selected_modes: set[int] = set()
+    tilt_cases = accepted_tilts = 0
     for case in range(256):
         clipped = case >= 128
         edge_mode = (case // 2) % len(edge_gains)
@@ -389,14 +394,16 @@ def check_position_rows(
         exponents = standard_position_exponents(receiver_config, model_class)
         native_powers = struct.unpack("<18I", cpu.mem_read(PEN_STATE + 5264, 72))
         ring_rows = struct.unpack("<18I", cpu.mem_read(PEN_STATE + 5264 + 72, 72))
-        compare_ring_position(signal, (ring_rows[:9], ring_rows[9:]), (ring_rows[:9], ring_rows[9:]),
-                              [row["peak_antenna"] for row in expected[2:]], ranges, (False, False), case)
+        ring_powers = (list(ring_rows[:9]), list(ring_rows[9:]))
+        rings = compare_ring_position(signal, ring_powers, ring_powers,
+                                      [row["peak_antenna"] for row in expected[2:]], ranges, (False, False), case)
         peaks = list(cpu.mem_read(PEN_STATE + 5552, 2))
         native_centroids = signal.standard_tip_centroids(
             [native_powers[:9], native_powers[9:]],
             [peak - row["first_antenna"] for peak, row in zip(peaks, primary)],
             peaks, native_state[0],
         )
+        tip_centroids = []
         for axis, row in enumerate(primary):
             position = standard_tip_position(
                 row["powers"], row["first_antenna"], row["peak_antenna"],
@@ -405,17 +412,32 @@ def check_position_rows(
             if position is None:
                 raise ValueError(f"synthetic interior tip position is invalid: {case}, bank {axis}")
             centroid, units = position
+            tip_centroids.append(centroid)
             if not math.isclose(native_centroids[axis], centroid, abs_tol=2e-12, rel_tol=1e-12):
                 compare("standard tip centroid", native_centroids[axis], centroid, (case, axis, mode))
             compare("single-panel position scaling",
                     signal.scale_panel_position(native_centroids[axis], axis, native_scales[axis]),
                     units, (case, axis, mode))
+        if all(ring.centroid != -1.0 for ring in rings):
+            limits = ((ranges[0], ranges[1]), (ranges[2], ranges[3]))
+            flip_x, flip_y = bool(case & 16), bool(case & 32)
+            native_tilt = report.tilt_from_ring(native_centroids, rings, ring_powers, limits, receiver_config,
+                                                native_pitch, model_id, flip_x, flip_y)
+            compare("standard angles from wire centroids", native_tilt,
+                    standard_tilt_from_ring((tip_centroids[0], tip_centroids[1]), rings, ring_powers,
+                                            limits, tilt_margins, pitch, model_id, flip_x=flip_x, flip_y=flip_y),
+                    (case, model_id))
+            tilt_cases += 1
+            accepted_tilts += native_tilt[0] != 0xFFFF
     print("Position preparation: both banks and both groups matched on 128 interior and 128 edge wire frames")
     compare("covered automatic edge modes", selected_modes, {0, 1, 2}, ())
     print("Position edge selection: 72 threshold cases and 128 wire frames matched in all three modes")
     print("Interior tip position: both centroids and single-panel unit conversion matched on 128 wire frames")
     print("Edge position: both baseline-corrected banks and prepared tip centroids matched on 128 wire frames")
     print("Ring position: initial estimates matched on 256 wire frames and conditioned estimates on 128")
+    if not accepted_tilts:
+        raise ValueError("wire fixtures must include an accepted standard tilt")
+    print(f"Standard tilt from wire centroids: {tilt_cases} frames matched ({accepted_tilts} accepted)")
 
 
 def check_edge_baselines(
@@ -668,7 +690,7 @@ def main() -> int:
         tuning = read_pen_tuning(args.dll)
         pressure_signals = check_fsk_pressure(WindowsFskOracle(args.dll), tuning)
         check_pressure_masks(oracle, rng, pressure_signals, tuning)
-        check_position_rows(oracle, WindowsSignalOracle(args.dll), rng,
+        check_position_rows(oracle, WindowsSignalOracle(args.dll), WindowsReportOracle(args.dll), rng,
                             read_position_receiver_config(args.dll), read_position_edge_gains(args.dll),
                             read_position_edge_thresholds(args.dll),
                             read_position_panel_config(args.dll))

@@ -14,9 +14,13 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.check_pen_pressure_oracle import BANK, CONFIG, SCRATCH, STATE, TEMP, WINDOW, WindowsPenOracle, compare
+from tools.check_pen_signal_oracle import WindowsSignalOracle
 from tools.pen_hasta_prototype import (
-    PEN_MODEL_GEOMETRY, SP11_PITCH_X_MM, SP11_PITCH_Y_MM, PenReport,
-    calculate_standard_polar_tilt_azimuth, pen_model_class, prepare_pen_report,
+    PEN_MODEL_GEOMETRY, SP11_PITCH_X_MM, SP11_PITCH_Y_MM, PenReport, RingPosition,
+    calculate_standard_polar_tilt_azimuth, pen_model_class, prepare_pen_report, standard_tilt_from_ring,
+)
+from tools.read_pen_tuning import (
+    position_panel_geometry, read_position_panel_config, read_position_receiver_config, standard_tilt_margins,
 )
 
 
@@ -27,15 +31,17 @@ class WindowsReportOracle(WindowsPenOracle):
         super().__init__(dll)
         for rva, function in ((0x7EB2C0, math.tan), (0x7EB224, math.cos),
                               (0x7EB218, math.sin), (0x7EB2B4, math.atan),
-                              (0x7EB200, math.asin), (0x5F480, None)):
+                              (0x7EB200, math.asin), (0x7EB1D0, math.pow), (0x5F480, None)):
             self.cpu.hook_add(UC_HOOK_CODE, self.platform_call, user_data=function,
                               begin=self.base + rva, end=self.base + rva)
         centroid = self.base + 0x2A7F8
+        self.use_prepared_centroids = False
         self.cpu.hook_add(UC_HOOK_CODE, self.use_supplied_centroids, begin=centroid, end=centroid)
 
     def use_supplied_centroids(self, cpu, _address, _size, _data):
         # The synthetic fixture supplies already computed tip and ring centroids.
-        cpu.reg_write(self.reg.UC_ARM64_REG_PC, cpu.reg_read(self.reg.UC_ARM64_REG_LR))
+        if self.use_prepared_centroids:
+            cpu.reg_write(self.reg.UC_ARM64_REG_PC, cpu.reg_read(self.reg.UC_ARM64_REG_LR))
 
     def platform_call(self, cpu, _address, _size, function):
         # Supply the UCRT math imports and the pointer normally held in TLS.
@@ -44,7 +50,12 @@ class WindowsReportOracle(WindowsPenOracle):
         else:
             register = self.reg.UC_ARM64_REG_D0
             value, = struct.unpack("<d", struct.pack("<Q", cpu.reg_read(register)))
-            encoded, = struct.unpack("<Q", struct.pack("<d", function(value)))
+            if function is math.pow:
+                exponent, = struct.unpack("<d", struct.pack("<Q", cpu.reg_read(self.reg.UC_ARM64_REG_D1)))
+                output = function(value, exponent)
+            else:
+                output = function(value)
+            encoded, = struct.unpack("<Q", struct.pack("<d", output))
             cpu.reg_write(register, encoded)
         cpu.reg_write(self.reg.UC_ARM64_REG_PC, cpu.reg_read(self.reg.UC_ARM64_REG_LR))
 
@@ -81,6 +92,34 @@ class WindowsReportOracle(WindowsPenOracle):
         encoded, = struct.unpack("<Q", struct.pack("<d", 20.0))
         self.cpu.reg_write(self.reg.UC_ARM64_REG_D0, encoded)
         self.cpu.reg_write(self.reg.UC_ARM64_REG_D1, encoded)
+        self.use_prepared_centroids = True
+        try:
+            self.call(0x2D650, STATE, BANK, WINDOW)
+        finally:
+            self.use_prepared_centroids = False
+        return struct.unpack("<2H", self.cpu.mem_read(BANK + 96, 4))
+
+    def tilt_from_ring(
+        self, tip: tuple[float, float], rings: tuple[RingPosition, RingPosition],
+        powers: tuple[list[int], list[int]], ranges: tuple[tuple[int, int], tuple[int, int]],
+        receiver_config: bytes, pitch: tuple[float, float], model: int, flip_x: bool, flip_y: bool,
+    ) -> tuple[int, int]:
+        panel_tuning = SCRATCH + 0x6000
+        self.cpu.mem_write(panel_tuning, receiver_config)
+        self.cpu.mem_write(STATE + 248, struct.pack("<QQ", CONFIG, panel_tuning))
+        self.cpu.mem_write(STATE + 16, struct.pack("<f", PEN_MODEL_GEOMETRY[pen_model_class(model)][0]))
+        self.cpu.mem_write(STATE + 204, bytes((*ranges[0], *ranges[1])))
+        shifts = tuple(ring.center - 4 for ring in rings)
+        self.cpu.mem_write(STATE + 604, struct.pack("<2b", *shifts))
+        self.cpu.mem_write(WINDOW, struct.pack("<2b", *(ring.antenna - shift for ring, shift in zip(rings, shifts))))
+        self.cpu.mem_write(STATE + 0x110, struct.pack("<18I", *powers[0], *powers[1]))
+        self.cpu.mem_write(STATE + 0x960, struct.pack("<18d", *(math.sqrt(p) for row in powers for p in row)))
+        self.cpu.mem_write(STATE + 2352, struct.pack("<2d", -1.0, -1.0))
+        self.cpu.mem_write(STATE + 2750, bytes((flip_x, flip_y)))
+        self.cpu.mem_write(CONFIG + 88, struct.pack("<2f", *pitch))
+        self.cpu.mem_write(BANK + 96, b"\xff" * 4)
+        for register, value in zip((self.reg.UC_ARM64_REG_D0, self.reg.UC_ARM64_REG_D1), tip):
+            self.cpu.reg_write(register, struct.unpack("<Q", struct.pack("<d", value))[0])
         self.call(0x2D650, STATE, BANK, WINDOW)
         return struct.unpack("<2H", self.cpu.mem_read(BANK + 96, 4))
 
@@ -117,6 +156,37 @@ def check_polar_angles(oracle: WindowsReportOracle) -> None:
     print("Windows standard polar angles: 8,192 cases matched")
 
 
+def check_tilt_from_ring(oracle: WindowsReportOracle, signal: WindowsSignalOracle, dll: Path) -> None:
+    receiver = read_position_receiver_config(dll)
+    panel = read_position_panel_config(dll)
+    geometry = position_panel_geometry(panel)
+    signal.init_panel_position_scales(panel)
+    pitch = tuple(scale / 100 for scale in geometry.scales())
+    native_pitch = struct.unpack("<2f", signal.cpu.mem_read(STATE + 456, 8))
+    compare("installed tilt antenna pitches", struct.pack("<2f", *native_pitch), struct.pack("<2f", *pitch), ())
+    margins = standard_tilt_margins(receiver)
+    rng = random.Random(0x0C83)
+    accepted = 0
+    for case in range(4096):
+        limits = ((2, geometry.antenna_counts[0] - 4), (3, geometry.antenna_counts[1] - 5))
+        ring0, ring1 = (RingPosition(rng.randrange(1, 8),
+                                     rng.choice((low, low + 1, high - 1, high, rng.randint(low, high))),
+                                     -1.0, False) for low, high in limits)
+        rings = (ring0, ring1)
+        tip = tuple(ring.antenna + rng.randrange(-512, 513) / 256.0 for ring in rings)
+        powers = ([rng.randrange(2**32) for _ in range(9)], [rng.randrange(2**32) for _ in range(9)])
+        model = (0, 8, 0x10, 0x13)[case % 4]
+        flip_x, flip_y = bool(case & 4), bool(case & 8)
+        native = oracle.tilt_from_ring(tip, rings, powers, limits, receiver, native_pitch, model, flip_x, flip_y)
+        expected = standard_tilt_from_ring(tip, rings, powers, limits, margins, pitch, model,
+                                           flip_x=flip_x, flip_y=flip_y)
+        compare("tilt from ring refit and margins", native, expected, (case, tip, rings, model))
+        accepted += native[0] != 0xFFFF
+    if not 0 < accepted < 4096:
+        raise ValueError("ring tilt fixtures must include both accepted and rejected angles")
+    print(f"Windows tilt from ring refit and margins: 4,096 cases matched ({accepted:,} accepted)")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
@@ -125,6 +195,7 @@ def main() -> int:
         oracle = WindowsReportOracle(args.dll)
         check_report(oracle)
         check_polar_angles(oracle)
+        check_tilt_from_ring(oracle, WindowsSignalOracle(args.dll), args.dll)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0
