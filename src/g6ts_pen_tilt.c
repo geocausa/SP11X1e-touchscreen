@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/bitops.h>
+#include <linux/errno.h>
+#include <linux/math.h>
 #include <linux/math64.h>
 #include <linux/overflow.h>
+#include <linux/string.h>
 
 #include "g6ts_pen_tilt.h"
 
@@ -291,4 +294,153 @@ void g6ts_pen_cartesian_tilt(const struct g6ts_pen_tilt *polar, bool swap, s16 *
 	g6ts_report_sincos(36000 - (s32)polar->azimuth, &az_sine, &az_cosine);
 	*x = g6ts_report_project_axis(swap ? az_cosine : az_sine, sine, cosine, tilt);
 	*y = g6ts_report_project_axis(swap ? az_sine : az_cosine, sine, cosine, tilt);
+}
+
+int g6ts_pen_solve_position(const struct g6ts_pen_ccp_frame *frame,
+			    const struct g6ts_pen_solve_tuning *tuning,
+			    enum g6ts_pen_ring_status ring,
+			    const u8 evidence[G6TS_PEN_BANKS],
+			    struct g6ts_pen_ring_fit cached_rings[G6TS_PEN_BANKS],
+			    struct g6ts_pen_position_row cached_secondary[G6TS_PEN_BANKS],
+			    struct g6ts_pen_position_result *out)
+{
+	struct g6ts_pen_position pos;
+	s64 tip_q32[G6TS_PEN_BANKS];
+	s32 coords[G6TS_PEN_BANKS];
+	bool role_zero, ring_ok = false, used_edge[G6TS_PEN_BANKS] = {};
+	enum g6ts_pen_ring_status prep_ring;
+	unsigned int bank, mode;
+	u8 init_state;
+	int ret;
+
+	memset(out, 0, sizeof(*out));
+	out->polar.tilt = G6TS_PEN_TILT_INVALID;
+	out->polar.azimuth = G6TS_PEN_TILT_INVALID;
+
+	if (frame->chip > 2)
+		return -EINVAL;
+	if ((u8)(frame->qualifier - 2) <= 2 || frame->detection_active != 1)
+		return 0;
+
+	role_zero = frame->receiver_state == 0;
+	mode = role_zero ? 0 : 1;
+	prep_ring = (!role_zero && ring == G6TS_PEN_RING_AVAILABLE) ?
+		    G6TS_PEN_RING_AVAILABLE : G6TS_PEN_RING_UNAVAILABLE;
+	ret = g6ts_pen_prepare_position(frame, &tuning->prepare, prep_ring, evidence, &pos);
+	if (ret)
+		return ret;
+	out->edge_mode = pos.edge_mode;
+
+	if (!pos.peaks_match) {
+		out->state[0] = G6TS_PEN_POSITION_LOST;
+		out->state[1] = G6TS_PEN_POSITION_LOST;
+		return 0;
+	}
+
+	if (prep_ring == G6TS_PEN_RING_AVAILABLE)
+		memcpy(cached_secondary, pos.secondary, sizeof(pos.secondary));
+
+	if (role_zero) {
+		init_state = 4;
+	} else {
+		bool primary_valid = false;
+
+		for (bank = 0; bank < G6TS_PEN_BANKS; bank++)
+			primary_valid |= (evidence[bank] & G6TS_PEN_PRIMARY_PRESENT) &&
+					 !(evidence[bank] & G6TS_PEN_PRIMARY_REJECTED);
+		init_state = (ring == G6TS_PEN_RING_AVAILABLE &&
+			      (tuning->prepare.prefer_ring || !primary_valid)) ?
+			     G6TS_PEN_POSITION_RING : G6TS_PEN_POSITION_TIP;
+	}
+
+	for (bank = 0; bank < G6TS_PEN_BANKS; bank++) {
+		u8 low = frame->low[bank], high = frame->high[bank];
+		s8 peak = pos.primary[bank].peak;
+
+		if (peak == low || peak == high) {
+			if (!g6ts_pen_fit_edge(pos.primary, bank, low, high, role_zero,
+					       &tuning->edge, &tip_q32[bank])) {
+				out->state[0] = G6TS_PEN_POSITION_LOST;
+				out->state[1] = G6TS_PEN_POSITION_LOST;
+				return 0;
+			}
+			used_edge[bank] = true;
+		} else {
+			u8 center = peak - pos.primary[bank].first;
+
+			if (!g6ts_pen_fit_tip(&pos.primary[bank], center,
+					      tuning->exponents[mode][bank],
+					      &tip_q32[bank])) {
+				out->state[0] = G6TS_PEN_POSITION_LOST;
+				out->state[1] = G6TS_PEN_POSITION_LOST;
+				return 0;
+			}
+		}
+	}
+
+	if (prep_ring == G6TS_PEN_RING_AVAILABLE) {
+		ring_ok = true;
+		for (bank = 0; bank < G6TS_PEN_BANKS; bank++) {
+			g6ts_pen_fit_ring(&cached_secondary[bank], NULL,
+					  frame->low[bank], frame->high[bank],
+					  false, &cached_rings[bank]);
+			ring_ok &= cached_rings[bank].valid;
+		}
+		if (!ring_ok && init_state == G6TS_PEN_POSITION_RING)
+			init_state = G6TS_PEN_POSITION_TIP;
+	}
+
+	if (!role_zero && tuning->edge.tail_amplitude_threshold) {
+		u32 thr = tuning->edge.tail_amplitude_threshold;
+
+		for (bank = 0; bank < G6TS_PEN_BANKS; bank++) {
+			u8 low = frame->low[bank], high = frame->high[bank];
+			u8 peak = (u8)pos.primary[bank].peak;
+			bool near_edge = (peak >= low && peak <= low + 2) ||
+					 (peak + 2 >= high && peak <= high);
+			const u32 *powers = pos.primary[bank].corrected;
+			unsigned int side_idx;
+			bool bank_primary_valid;
+
+			if (near_edge)
+				continue;
+			side_idx = powers[3] >= powers[5] ? 2 : 6;
+			if (int_sqrt64(powers[side_idx]) > thr ||
+			    int_sqrt64(powers[6]) > thr) {
+				init_state = 6;
+			}
+			bank_primary_valid = (evidence[bank] & G6TS_PEN_PRIMARY_PRESENT) &&
+					     !(evidence[bank] & G6TS_PEN_PRIMARY_REJECTED);
+			if (init_state != 4 && !bank_primary_valid &&
+			    (powers[3] < powers[2] || powers[5] < powers[6]))
+				init_state = G6TS_PEN_POSITION_LOST;
+		}
+	}
+
+	for (bank = 0; bank < G6TS_PEN_BANKS; bank++) {
+		if (!g6ts_pen_scale_position_signed(tip_q32[bank], tuning->scales[bank],
+						    &coords[bank])) {
+			out->state[0] = G6TS_PEN_POSITION_LOST;
+			out->state[1] = G6TS_PEN_POSITION_LOST;
+			return 0;
+		}
+		out->state[bank] = used_edge[bank] ? init_state : 4;
+	}
+
+	if (out->state[0] >= G6TS_PEN_POSITION_LOST) {
+		out->x = -1;
+		out->y = -1;
+		return 0;
+	}
+
+	out->x = coords[0];
+	out->y = coords[1];
+	out->valid = true;
+	out->ring_valid = ring_ok;
+
+	if (!role_zero)
+		g6ts_pen_tilt_from_ring(tip_q32, cached_rings, cached_secondary,
+					frame->low, frame->high, &tuning->tilt,
+					&out->polar);
+	return 0;
 }

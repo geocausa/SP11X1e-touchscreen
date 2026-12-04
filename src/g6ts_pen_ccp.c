@@ -139,6 +139,7 @@ static void g6ts_pen_extract_window(const struct g6ts_pen_record *records,
 	frame->qualifier = detection[9];
 	frame->ring_code = detection[10];
 	frame->digital_only = detection[11];
+	frame->detection_active = detection[8];
 	frame->limits_present = !!limits;
 	frame->digital_receiver_mode = jnr->payload[jnr_v2 ? 98 : 92];
 

@@ -196,15 +196,19 @@ int g6ts_pen_prepare_position(const struct g6ts_pen_ccp_frame *frame,
 			      struct g6ts_pen_position *position)
 {
 	struct g6ts_pen_dft_row row;
-	u32 stronger = 0;
+	u32 stronger = 0, upper = tuning->upper_threshold, lower = tuning->lower_threshold;
 	unsigned int bank, mode;
 	bool primary_valid = false;
 	int ret;
 
 	if (!frame->limits_present)
 		return -ENODATA;
-	if (tuning->lower_threshold > tuning->upper_threshold)
+	if (lower > upper)
 		return -EINVAL;
+	if (frame->receiver_state != 1 && frame->receiver_state != 2) {
+		upper >>= 2;
+		lower >>= 2;
+	}
 	memset(position, 0, sizeof(*position));
 
 	for (bank = 0; bank < G6TS_PEN_BANKS; bank++) {
@@ -217,8 +221,7 @@ int g6ts_pen_prepare_position(const struct g6ts_pen_ccp_frame *frame,
 		if (power > stronger)
 			stronger = power;
 	}
-	mode = stronger > tuning->upper_threshold ? 0 :
-	       stronger > tuning->lower_threshold ? 1 : 2;
+	mode = stronger > upper ? 0 : stronger > lower ? 1 : 2;
 	position->edge_mode = mode;
 	position->peaks_match = true;
 
@@ -730,5 +733,157 @@ bool g6ts_pen_scale_position(s64 centroid, u32 scale_bits, u32 *logical)
 	if (scaled > U32_MAX)
 		return false;
 	*logical = scaled;
+	return true;
+}
+
+bool g6ts_pen_scale_position_signed(s64 centroid, u32 scale_bits, s32 *logical)
+{
+	__int128 scaled, half = 1;
+	unsigned int exponent, shift;
+	u32 mantissa;
+
+	exponent = scale_bits >> 23;
+	if (!exponent || scale_bits > G6TS_F32_MAX_GAIN)
+		return false;
+	shift = G6TS_POSITION_FRACTION_BITS + 150 - exponent;
+	if (shift >= 89) {
+		*logical = 0;
+		return true;
+	}
+	mantissa = (scale_bits & G6TS_F32_FRACTION_MASK) | BIT(23);
+	scaled = (__int128)centroid * mantissa;
+	scaled = g6ts_pen_round_f64(scaled + (half << (shift - 1)));
+	/* ARM64 fcvtzs truncates toward zero. */
+	if (scaled < 0)
+		scaled = -((-scaled) >> shift);
+	else
+		scaled >>= shift;
+	if (scaled < S32_MIN || scaled > S32_MAX)
+		return false;
+	*logical = scaled;
+	return true;
+}
+
+static u32 g6ts_pen_u32_to_f32(u32 value)
+{
+	unsigned int bits, shift;
+	u64 mantissa;
+
+	if (!value)
+		return 0;
+	bits = fls(value);
+	if (bits > G6TS_F32_MANTISSA_BITS) {
+		shift = bits - G6TS_F32_MANTISSA_BITS;
+		mantissa = g6ts_pen_round_shift(value, shift);
+		if (mantissa == BIT_ULL(G6TS_F32_MANTISSA_BITS)) {
+			mantissa >>= 1;
+			bits++;
+		}
+	} else {
+		mantissa = (u64)value << (G6TS_F32_MANTISSA_BITS - bits);
+	}
+	return ((bits + 126U) << 23) | ((u32)mantissa & G6TS_F32_FRACTION_MASK);
+}
+
+static s64 g6ts_pen_f32_to_q32(u32 bits)
+{
+	bool negative = !!(bits >> 31);
+	unsigned int exponent = (bits >> 23) & 0xff;
+	u64 mantissa = (bits & G6TS_F32_FRACTION_MASK) | BIT(23);
+	int shift;
+	u64 mag;
+
+	if (!exponent || exponent == 0xff)
+		return 0;
+	shift = (int)exponent - (150 - G6TS_POSITION_FRACTION_BITS);
+	if (shift <= -24 || shift >= 39)
+		return 0;
+	mag = shift < 0 ? mantissa >> -shift : mantissa << shift;
+	return negative ? -(s64)mag : (s64)mag;
+}
+
+static u64 g6ts_pen_sqrt_q32(u64 ratio_q32)
+{
+	unsigned __int128 target = (unsigned __int128)ratio_q32 << G6TS_POSITION_FRACTION_BITS;
+	u64 low = 0, high = ratio_q32 < (1ULL << 48) ? ratio_q32 : (1ULL << 48);
+
+	if (high < BIT_ULL(G6TS_POSITION_FRACTION_BITS))
+		high = BIT_ULL(G6TS_POSITION_FRACTION_BITS);
+	while (low < high) {
+		u64 mid = low + ((high - low + 1) >> 1);
+
+		if ((unsigned __int128)mid * mid <= target)
+			low = mid;
+		else
+			high = mid - 1;
+	}
+	/* Round to nearest Q32 integer. */
+	if (target - (unsigned __int128)low * low > (unsigned __int128)low)
+		low++;
+	return low;
+}
+
+bool g6ts_pen_fit_edge(const struct g6ts_pen_position_row rows[G6TS_PEN_BANKS],
+		       unsigned int bank, u8 low, u8 high, bool role_zero,
+		       const struct g6ts_pen_edge_fit_tuning *tuning, s64 *centroid)
+{
+	const s64 clamp_q32 = (s64)0x99999aULL << 8; /* (double)0.6f in Q32 */
+	unsigned int other = bank ^ 1, adj;
+	bool is_high;
+	u32 slope_bits, intercept_bits, sum_u32;
+	__int128 amp_c, amp_adj, amp_sum;
+	s64 ratio_q32, offset_q32;
+
+	if (bank >= G6TS_PEN_BANKS || rows[bank].peak < 0)
+		return false;
+	if (rows[bank].peak == high) {
+		is_high = true;
+		adj = 3;
+	} else if (rows[bank].peak == low) {
+		is_high = false;
+		adj = 5;
+	} else {
+		return false;
+	}
+
+	amp_c = g6ts_pen_fit_amplitude(rows[bank].corrected[4]);
+	amp_adj = g6ts_pen_fit_amplitude(rows[bank].corrected[adj]);
+	slope_bits = tuning->coeffs[bank][is_high][0];
+	intercept_bits = tuning->coeffs[bank][is_high][1];
+
+	/* Minimum summed amplitude check across both banks (0x29ac0..0x29b40). */
+	amp_sum = g6ts_pen_fit_amplitude(rows[other].corrected[4]);
+	amp_sum = g6ts_pen_round_f64(amp_sum + g6ts_pen_fit_amplitude(rows[other].corrected[3]));
+	amp_sum = g6ts_pen_round_f64(amp_sum + g6ts_pen_fit_amplitude(rows[other].corrected[5]));
+	amp_sum = g6ts_pen_round_f64(amp_sum + amp_c);
+	amp_sum = g6ts_pen_round_f64(amp_sum + amp_adj);
+	sum_u32 = (u32)(amp_sum >> G6TS_POSITION_WEIGHT_BITS);
+	if (role_zero)
+		sum_u32 <<= 2;
+	if (g6ts_pen_u32_to_f32(sum_u32) < tuning->min_amplitude[bank])
+		return false;
+
+	if (!amp_adj) {
+		if (!amp_c)
+			return false;
+		offset_q32 = (slope_bits >> 31) ? -clamp_q32 : clamp_q32;
+	} else {
+		s64 slope_q32 = g6ts_pen_f32_to_q32(slope_bits);
+		s64 intercept_q32 = g6ts_pen_f32_to_q32(intercept_bits);
+		u64 root_q32;
+
+		if (!g6ts_pen_fit_ratio(amp_c, amp_adj, &ratio_q32) || ratio_q32 < 0)
+			return false;
+		root_q32 = g6ts_pen_sqrt_q32(ratio_q32);
+		offset_q32 = (((__int128)root_q32 * slope_q32) >> G6TS_POSITION_FRACTION_BITS) +
+			     intercept_q32;
+		if (offset_q32 > clamp_q32)
+			offset_q32 = clamp_q32;
+		else if (offset_q32 < -clamp_q32)
+			offset_q32 = -clamp_q32;
+	}
+
+	*centroid = ((s64)(u8)rows[bank].peak << G6TS_POSITION_FRACTION_BITS) +
+		    (is_high ? -offset_q32 : offset_q32);
 	return true;
 }

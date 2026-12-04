@@ -85,6 +85,33 @@ def read_pen_button_thresholds(dll: Path) -> tuple[int, int]:
     return struct.unpack("<HH", _read_project_fields(dll, PEN_BUTTON_THRESHOLDS, 4))
 
 
+def standard_edge_fit_tuning(
+    config: bytes, model_class: int = 0,
+) -> tuple[tuple[tuple[tuple[int, int], tuple[int, int]], ...], tuple[int, int]]:
+    """Read binary32 edge-antenna (slope, intercept) coefficients and min amplitudes."""
+    if not 0 <= model_class < 4 or len(config) < (model_class + 1) * POSITION_MODEL_STRIDE:
+        raise ValueError("incomplete standard pen model edge tuning")
+    base = model_class * POSITION_MODEL_STRIDE
+    scale, = struct.unpack_from("<I", config, base + 4)
+    thresh0, thresh1 = struct.unpack_from("<2f", config, base + 16)
+    min_amp = tuple(struct.unpack("<I", struct.pack("<f", float(scale) * t))[0]
+                    for t in (thresh0, thresh1))
+    raw = struct.unpack_from("<8I", config, base + 32)
+    coeffs = (
+        ((raw[0], raw[1]), (raw[2], raw[3])),
+        ((raw[4], raw[5]), (raw[6], raw[7])),
+    )
+    return coeffs, (min_amp[0], min_amp[1])
+
+
+def read_position_tail_threshold(dll: Path) -> int:
+    """Read the OLED tail-amplitude interference threshold (0 if disabled)."""
+    enabled = _read_project_fields(dll, POSITION_RECEIVER_CONFIG + 2573, 1)[0]
+    if not enabled:
+        return 0
+    return struct.unpack("<I", _read_project_fields(dll, POSITION_RECEIVER_CONFIG + 0x86C, 4))[0]
+
+
 def button_profile_header(dll: Path, tuning: bytes) -> str:
     pairs = carrier_pairs(tuning, 4)
     if len(pairs) != 8 or any(row is None or row >= 16 for pair in pairs for row in pair):
@@ -100,10 +127,38 @@ def button_profile_header(dll: Path, tuning: bytes) -> str:
     pressure_threshold = read_pen_pressure_threshold(dll)
     gain = tuning[TUNING_FIELDS["fsk_power_gain"]]
     single_scale = tuning[TUNING_FIELDS["single_carrier_floor_scale"]]
+
+    receiver = read_position_receiver_config(dll)
+    panel = read_position_panel_config(dll)
+    geometry = position_panel_geometry(panel)
+    report_geom = position_report_geometry(panel)
+    scales = geometry.scales()
+    scale_bits = struct.unpack("<2I", struct.pack("<2f", *scales))
+    pitch_bits = struct.unpack("<2I", struct.pack("<2f", *(x / 100 for x in scales)))
+    ring_margin, tip_margin = struct.unpack("<2I", struct.pack("<2f", *standard_tilt_margins(receiver)))
+    inv_len_bits, = struct.unpack("<I", struct.pack("<f", PEN_MODEL_GEOMETRY[0][0]))
+    exponents = [struct.unpack("<2I", struct.pack("<2f", *mode))
+                 for mode in standard_position_exponents(receiver, 0)]
+    upper_edge, lower_edge = read_position_edge_thresholds(dll)
+    edge_gains = read_position_edge_gains(dll)[:3]
+    edge_gain_bits = tuple(
+        tuple(struct.unpack("<2I", struct.pack("<2f", *pair)) for pair in banks)
+        for banks in edge_gains
+    )
+    prefer_ring = "true" if position_prefers_ring(receiver) else "false"
+    flip_x = "true" if report_geom.orientation[0] else "false"
+    flip_y = "true" if report_geom.orientation[1] else "false"
+    edge_coeffs, edge_min_amp = standard_edge_fit_tuning(receiver, 0)
+    tail_threshold = read_position_tail_threshold(dll)
+
     rows = "\n".join(f"\t\t\t{{ {a}, {b} }}," for a, b in pairs)
     pressure_rows = "\n".join(
         f"\t\t\t\t{{ {0xff if a is None else a}, {0xff if b is None else b} }},"
         for a, b in pressure_pairs
+    )
+    edge_gain_rows = "\n".join(
+        f"\t\t\t\t{{ {{ 0x{m[0][0]:08x}U, 0x{m[0][1]:08x}U }}, {{ 0x{m[1][0]:08x}U, 0x{m[1][1]:08x}U }} }},"
+        for m in edge_gain_bits
     )
     return f"""/* Generated from the local OLED project. */
 static const struct g6ts_pen_button_profile g6ts_pen_button_profile = {{
@@ -131,6 +186,37 @@ static const struct g6ts_pen_button_profile g6ts_pen_button_profile = {{
 			.single_carrier_scale = {single_scale},
 		}},
 		.threshold_bits = 0x{pressure_threshold:08x}U,
+	}},
+	.position = {{
+		.prepare = {{
+			.upper_threshold = {upper_edge}U,
+			.lower_threshold = {lower_edge}U,
+			.edge_gain = {{
+{edge_gain_rows}
+			}},
+			.prefer_ring = {prefer_ring},
+		}},
+		.edge = {{
+			.coeffs = {{
+				{{ {{ 0x{edge_coeffs[0][0][0]:08x}U, 0x{edge_coeffs[0][0][1]:08x}U }}, {{ 0x{edge_coeffs[0][1][0]:08x}U, 0x{edge_coeffs[0][1][1]:08x}U }} }},
+				{{ {{ 0x{edge_coeffs[1][0][0]:08x}U, 0x{edge_coeffs[1][0][1]:08x}U }}, {{ 0x{edge_coeffs[1][1][0]:08x}U, 0x{edge_coeffs[1][1][1]:08x}U }} }},
+			}},
+			.min_amplitude = {{ 0x{edge_min_amp[0]:08x}U, 0x{edge_min_amp[1]:08x}U }},
+			.tail_amplitude_threshold = {tail_threshold}U,
+		}},
+		.tilt = {{
+			.pitch_mm = {{ 0x{pitch_bits[0]:08x}U, 0x{pitch_bits[1]:08x}U }},
+			.inverse_length = 0x{inv_len_bits:08x}U,
+			.ring_margin = 0x{ring_margin:08x}U,
+			.tip_margin = 0x{tip_margin:08x}U,
+			.flip_x = {flip_x},
+			.flip_y = {flip_y},
+		}},
+		.exponents = {{
+			{{ 0x{exponents[0][0]:08x}U, 0x{exponents[0][1]:08x}U }},
+			{{ 0x{exponents[1][0]:08x}U, 0x{exponents[1][1]:08x}U }},
+		}},
+		.scales = {{ 0x{scale_bits[0]:08x}U, 0x{scale_bits[1]:08x}U }},
 	}},
 }};
 #define G6TS_PEN_BUTTON_PROFILE (&g6ts_pen_button_profile)"""

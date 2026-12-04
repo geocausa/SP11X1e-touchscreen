@@ -27,6 +27,14 @@ void g6ts_pen_stream_reset(struct g6ts_pen_stream *stream)
 	stream->physical_result = (struct g6ts_pen_physical_result){};
 	stream->controls = (struct g6ts_pen_controls){};
 	stream->pressure_result = (struct g6ts_pen_pressure_result){};
+	stream->position_result = (struct g6ts_pen_position_result){
+		.polar = {
+			.tilt = G6TS_PEN_TILT_INVALID,
+			.azimuth = G6TS_PEN_TILT_INVALID,
+		},
+	};
+	memset(stream->cached_rings, 0, sizeof(stream->cached_rings));
+	memset(stream->cached_secondary, 0, sizeof(stream->cached_secondary));
 	stream->physical_phase_gate = 0;
 }
 
@@ -121,6 +129,20 @@ static void g6ts_pen_stream_pressure(struct g6ts_pen_stream *stream,
 	stream->pressure_decoded++;
 }
 
+static void g6ts_pen_stream_position(struct g6ts_pen_stream *stream,
+				     const struct g6ts_pen_button_profile *profile,
+				     const struct g6ts_pen_ccp_frame *frame)
+{
+	if (!profile ||
+	    g6ts_pen_solve_position(frame, &profile->position, stream->ring,
+				    stream->evidence, stream->cached_rings,
+				    stream->cached_secondary, &stream->position_result))
+		return;
+
+	if (stream->position_result.valid)
+		stream->position_decoded++;
+}
+
 static int g6ts_pen_stream_section(struct g6ts_pen_stream *stream, const u8 *data, size_t len,
 				   u16 scan, const struct g6ts_pen_button_profile *profile)
 {
@@ -144,6 +166,11 @@ static int g6ts_pen_stream_section(struct g6ts_pen_stream *stream, const u8 *dat
 		stream->button.mode = frame.digital_receiver_mode;
 		stream->button.mode_known = true;
 		g6ts_pen_physical_reference(&frame, stream->physical_reference);
+		if (frame.limits_present) {
+			stream->ring = g6ts_pen_ccp_track(&stream->tracker, &frame, stream->evidence);
+			stream->last_position_scan = scan;
+			g6ts_pen_stream_position(stream, profile, &frame);
+		}
 		return G6TS_PEN_CCP_NONE;
 	case G6TS_PEN_CCP_POSITION:
 		stream->ring = g6ts_pen_ccp_track(&stream->tracker, &frame, stream->evidence);
@@ -151,6 +178,7 @@ static int g6ts_pen_stream_section(struct g6ts_pen_stream *stream, const u8 *dat
 			g6ts_pen_physical_reference(&frame, stream->physical_reference);
 		stream->last_position_scan = scan;
 		stream->position_windows++;
+		g6ts_pen_stream_position(stream, profile, &frame);
 		break;
 	case G6TS_PEN_CCP_PRESSURE:
 		stream->last_pressure_scan = scan;

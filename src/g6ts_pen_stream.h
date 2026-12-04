@@ -6,6 +6,7 @@
 #include "g6ts_pen_controls.h"
 #include "g6ts_pen_physical.h"
 #include "g6ts_pen_pressure.h"
+#include "g6ts_pen_tilt.h"
 
 struct g6ts_pen_button_profile {
 	struct g6ts_pen_button_fsk_tuning fsk;
@@ -13,6 +14,7 @@ struct g6ts_pen_button_profile {
 	u16 zero_power;
 	struct g6ts_pen_physical_tuning physical;
 	struct g6ts_pen_pressure_tuning pressure;
+	struct g6ts_pen_solve_tuning position;
 };
 
 struct g6ts_pen_button_receiver {
@@ -43,10 +45,14 @@ struct g6ts_pen_stream {
 	u64 physical_windows;
 	u64 physical_decoded;
 	u64 pressure_decoded;
+	u64 position_decoded;
 	struct g6ts_pen_physical_state physical;
 	struct g6ts_pen_physical_result physical_result;
 	struct g6ts_pen_controls controls;
 	struct g6ts_pen_pressure_result pressure_result;
+	struct g6ts_pen_position_result position_result;
+	struct g6ts_pen_ring_fit cached_rings[G6TS_PEN_BANKS];
+	struct g6ts_pen_position_row cached_secondary[G6TS_PEN_BANKS];
 	u16 pressure_previous[G6TS_PEN_BANKS];
 	s16 physical_reference[2];
 	u8 physical_phase_gate;

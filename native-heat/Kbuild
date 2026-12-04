@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0
 obj-m += mshw0485_touch.o
 mshw0485_touch-y := mshw0485_touch_core.o g6ts_pen_ccp.o g6ts_pen_stream.o \
-		     g6ts_pen_pressure.o g6ts_pen_controls.o g6ts_pen_physical.o
+		     g6ts_pen_pressure.o g6ts_pen_controls.o g6ts_pen_physical.o \
+		     g6ts_pen_position.o g6ts_pen_tilt.o

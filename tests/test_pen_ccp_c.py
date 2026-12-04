@@ -145,6 +145,7 @@ class Frame(ct.Structure):
         ("ring_code", ct.c_uint8),
         ("qualifier", ct.c_uint8),
         ("digital_only", ct.c_uint8),
+        ("detection_active", ct.c_uint8),
         ("limits_present", ct.c_bool),
         ("low", ct.c_uint8 * 2),
         ("high", ct.c_uint8 * 2),
@@ -275,38 +276,6 @@ class PressureResult(ct.Structure):
     _fields_ = [("pressure", ct.c_uint16), ("contact_state", ct.c_uint8)]
 
 
-class ButtonProfile(ct.Structure):
-    _fields_ = [("fsk", ButtonFskConfig), ("one_power", ct.c_uint16), ("zero_power", ct.c_uint16),
-                ("physical", PhysicalTuning), ("pressure", PressureTuning)]
-
-
-class ButtonReceiver(ct.Structure):
-    _fields_ = [("first", ButtonHalf), ("state", ButtonState), ("cycle", ct.c_uint32),
-                ("mode", ct.c_uint8), ("mode_known", ct.c_bool),
-                ("expect_second", ct.c_bool), ("first_ready", ct.c_bool)]
-
-
-class Stream(ct.Structure):
-    _fields_ = [
-        ("tracker", Tracker), ("position_windows", ct.c_uint64), ("pressure_windows", ct.c_uint64), ("button_windows", ct.c_uint64),
-        ("lift_windows", ct.c_uint64), ("malformed_reports", ct.c_uint64),
-        ("last_position_scan", ct.c_uint16), ("last_pressure_scan", ct.c_uint16), ("last_button_scan", ct.c_uint16),
-        ("evidence", ct.c_uint8 * 2), ("ring", ct.c_int), ("button", ButtonReceiver),
-        ("button_pairs", ct.c_uint64), ("button_messages", ct.c_uint64), ("physical_windows", ct.c_uint64),
-        ("physical_decoded", ct.c_uint64), ("pressure_decoded", ct.c_uint64),
-        ("physical", PhysicalState), ("physical_result", PhysicalResult),
-        ("controls", Controls), ("pressure_result", PressureResult),
-        ("pressure_previous", ct.c_uint16 * 2), ("physical_reference", ct.c_int16 * 2),
-        ("physical_phase_gate", ct.c_uint8),
-    ]
-
-
-class ControlSample(ct.Structure):
-    _fields_ = [("invert", ct.c_uint32), ("session", ct.c_uint32), ("role", ct.c_uint8),
-                ("qualifier", ct.c_uint8), ("primary", ct.c_uint8), ("secondary", ct.c_uint8),
-                ("physical_override", ct.c_bool), ("legacy_tool_valid", ct.c_bool)]
-
-
 class PositionTuning(ct.Structure):
     _fields_ = [
         ("upper_threshold", ct.c_uint32),
@@ -358,6 +327,14 @@ class RingFit(ct.Structure):
     ]
 
 
+class EdgeFitTuning(ct.Structure):
+    _fields_ = [
+        ("coeffs", ((ct.c_uint32 * 2) * 2) * 2),
+        ("min_amplitude", ct.c_uint32 * 2),
+        ("tail_amplitude_threshold", ct.c_uint32),
+    ]
+
+
 class TiltTuning(ct.Structure):
     _fields_ = [
         ("pitch_mm", ct.c_uint32 * 2), ("inverse_length", ct.c_uint32),
@@ -368,6 +345,62 @@ class TiltTuning(ct.Structure):
 
 class Tilt(ct.Structure):
     _fields_ = [("tilt", ct.c_uint16), ("azimuth", ct.c_uint16)]
+
+
+class SolveTuning(ct.Structure):
+    _fields_ = [
+        ("prepare", PositionTuning),
+        ("edge", EdgeFitTuning),
+        ("tilt", TiltTuning),
+        ("exponents", (ct.c_uint32 * 2) * 2),
+        ("scales", ct.c_uint32 * 2),
+    ]
+
+
+class PositionResult(ct.Structure):
+    _fields_ = [
+        ("x", ct.c_int32),
+        ("y", ct.c_int32),
+        ("polar", Tilt),
+        ("state", ct.c_uint8 * 2),
+        ("edge_mode", ct.c_uint8),
+        ("valid", ct.c_bool),
+        ("ring_valid", ct.c_bool),
+    ]
+
+
+class ButtonProfile(ct.Structure):
+    _fields_ = [("fsk", ButtonFskConfig), ("one_power", ct.c_uint16), ("zero_power", ct.c_uint16),
+                ("physical", PhysicalTuning), ("pressure", PressureTuning), ("position", SolveTuning)]
+
+
+class ButtonReceiver(ct.Structure):
+    _fields_ = [("first", ButtonHalf), ("state", ButtonState), ("cycle", ct.c_uint32),
+                ("mode", ct.c_uint8), ("mode_known", ct.c_bool),
+                ("expect_second", ct.c_bool), ("first_ready", ct.c_bool)]
+
+
+class Stream(ct.Structure):
+    _fields_ = [
+        ("tracker", Tracker), ("position_windows", ct.c_uint64), ("pressure_windows", ct.c_uint64), ("button_windows", ct.c_uint64),
+        ("lift_windows", ct.c_uint64), ("malformed_reports", ct.c_uint64),
+        ("last_position_scan", ct.c_uint16), ("last_pressure_scan", ct.c_uint16), ("last_button_scan", ct.c_uint16),
+        ("evidence", ct.c_uint8 * 2), ("ring", ct.c_int), ("button", ButtonReceiver),
+        ("button_pairs", ct.c_uint64), ("button_messages", ct.c_uint64), ("physical_windows", ct.c_uint64),
+        ("physical_decoded", ct.c_uint64), ("pressure_decoded", ct.c_uint64), ("position_decoded", ct.c_uint64),
+        ("physical", PhysicalState), ("physical_result", PhysicalResult),
+        ("controls", Controls), ("pressure_result", PressureResult),
+        ("position_result", PositionResult), ("cached_rings", RingFit * 2),
+        ("cached_secondary", PositionRow * 2),
+        ("pressure_previous", ct.c_uint16 * 2), ("physical_reference", ct.c_int16 * 2),
+        ("physical_phase_gate", ct.c_uint8),
+    ]
+
+
+class ControlSample(ct.Structure):
+    _fields_ = [("invert", ct.c_uint32), ("session", ct.c_uint32), ("role", ct.c_uint8),
+                ("qualifier", ct.c_uint8), ("primary", ct.c_uint8), ("secondary", ct.c_uint8),
+                ("physical_override", ct.c_bool), ("legacy_tool_valid", ct.c_bool)]
 
 
 class ReportSample(ct.Structure):
@@ -523,12 +556,19 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.POINTER(RingFit),
         ]
         cls.ccp.g6ts_pen_fit_ring.restype = None
+        cls.ccp.g6ts_pen_fit_edge.argtypes = [
+            ct.POINTER(PositionRow), ct.c_uint, ct.c_uint8, ct.c_uint8, ct.c_bool,
+            ct.POINTER(EdgeFitTuning), ct.POINTER(ct.c_int64),
+        ]
+        cls.ccp.g6ts_pen_fit_edge.restype = ct.c_bool
         cls.ccp.g6ts_pen_fit_tip.argtypes = [
             ct.POINTER(PositionRow), ct.c_uint8, ct.c_uint32, ct.POINTER(ct.c_int64),
         ]
         cls.ccp.g6ts_pen_fit_tip.restype = ct.c_bool
         cls.ccp.g6ts_pen_scale_position.argtypes = [ct.c_int64, ct.c_uint32, ct.POINTER(ct.c_uint32)]
         cls.ccp.g6ts_pen_scale_position.restype = ct.c_bool
+        cls.ccp.g6ts_pen_scale_position_signed.argtypes = [ct.c_int64, ct.c_uint32, ct.POINTER(ct.c_int32)]
+        cls.ccp.g6ts_pen_scale_position_signed.restype = ct.c_bool
         cls.ccp.g6ts_pen_estimate_pressure.argtypes = [
             ct.POINTER(Frame), ct.POINTER(ct.c_uint16), ct.c_bool, ct.POINTER(Pressure),
         ]
@@ -566,6 +606,11 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.POINTER(ct.c_uint8), ct.POINTER(TiltTuning), ct.POINTER(Tilt),
         ]
         cls.ccp.g6ts_pen_tilt_from_ring.restype = ct.c_bool
+        cls.ccp.g6ts_pen_solve_position.argtypes = [
+            ct.POINTER(Frame), ct.POINTER(SolveTuning), ct.c_int, ct.POINTER(ct.c_uint8),
+            ct.POINTER(RingFit), ct.POINTER(PositionRow), ct.POINTER(PositionResult),
+        ]
+        cls.ccp.g6ts_pen_solve_position.restype = ct.c_int
         cls.ccp.g6ts_pen_cartesian_tilt.argtypes = [
             ct.POINTER(Tilt), ct.c_bool, ct.POINTER(ct.c_int16), ct.POINTER(ct.c_int16),
         ]
@@ -1602,3 +1647,102 @@ class KernelPenCcpTests(unittest.TestCase):
         self.assertEqual(self.stream_ingest(stream, capimg(4, [(0xff00, lift)]), ct.byref(profile)), 1)
         self.assertEqual((stream.pressure_result.pressure, stream.pressure_result.contact_state,
                           tuple(stream.pressure_previous)), (0, 0, (0, 0)))
+
+    def test_kernel_edge_fit_signed_scale_and_stream_position_tilt(self):
+        def f32(val):
+            return struct.unpack("<I", struct.pack("<f", val))[0]
+
+        # Test signed logical scaling on positive and negative centroids.
+        logical = ct.c_int32()
+        scale = f32(405.80597)
+        self.assertTrue(self.ccp.g6ts_pen_scale_position_signed(int(round(-0.25 * (1 << 32))), scale, ct.byref(logical)))
+        self.assertEqual(logical.value, -100)
+        self.assertTrue(self.ccp.g6ts_pen_scale_position_signed(int(round(30.0 * (1 << 32))), scale, ct.byref(logical)))
+        self.assertEqual(logical.value, 12174)
+
+        # Test edge-antenna fit (low edge, high edge, low-amplitude rejection, role-0 shift).
+        edge = EdgeFitTuning(tail_amplitude_threshold=1000)
+        edge.min_amplitude[:] = (f32(2520.0), f32(2520.0))
+        edge.coeffs[0][0][:] = (f32(-0.35), f32(0.85))
+        edge.coeffs[0][1][:] = (f32(-0.35), f32(0.85))
+        edge.coeffs[1][0][:] = (f32(-0.443), f32(0.943))
+        edge.coeffs[1][1][:] = (f32(-0.443), f32(0.943))
+
+        rows = (PositionRow * 2)()
+        rows[0].peak, rows[0].first = 0, -4
+        rows[0].corrected[4], rows[0].corrected[5] = 4000 * 4000, 1000 * 1000
+        rows[1].peak, rows[1].first = 20, 16
+        rows[1].corrected[3], rows[1].corrected[4], rows[1].corrected[5] = 1000 * 1000, 4000 * 4000, 1000 * 1000
+        centroid = ct.c_int64()
+        self.assertTrue(self.ccp.g6ts_pen_fit_edge(rows, 0, 0, 67, False, ct.byref(edge), ct.byref(centroid)))
+        # sqrt(4000 / 1000) = 2.0 -> 2.0 * (-0.35) + 0.85 = +0.15
+        self.assertAlmostEqual(centroid.value / (1 << 32), 0.15, places=4)
+
+        # Low-amplitude edge fails on role 1/2, passes on role 0 (<< 2 boost).
+        rows[0].corrected[4], rows[0].corrected[5] = 500 * 500, 200 * 200
+        rows[1].corrected[3], rows[1].corrected[4], rows[1].corrected[5] = 200 * 200, 500 * 500, 200 * 200
+        self.assertFalse(self.ccp.g6ts_pen_fit_edge(rows, 0, 0, 67, False, ct.byref(edge), ct.byref(centroid)))
+        self.assertTrue(self.ccp.g6ts_pen_fit_edge(rows, 0, 0, 67, True, ct.byref(edge), ct.byref(centroid)))
+
+        # Build a complete OLED-like SolveTuning and feed type-7 + lift through g6ts_pen_stream_ingest.
+        profile = ButtonProfile()
+        prep = PositionTuning(upper_threshold=5000000, lower_threshold=1000000, prefer_ring=False)
+        for m in range(3):
+            for b in range(2):
+                prep.edge_gain[m][b][:] = (f32(0.07), f32(0.07))
+        tilt = TiltTuning(
+            pitch_mm=(ct.c_uint32 * 2)(f32(4.0580597), f32(4.0117776)),
+            inverse_length=f32(PEN_MODEL_GEOMETRY[0][0]),
+            ring_margin=f32(0.75), tip_margin=f32(1.25),
+        )
+        solve = SolveTuning(prepare=prep, edge=edge, tilt=tilt)
+        solve.exponents[0][:] = (f32(0.60), f32(0.75))
+        solve.exponents[1][:] = (f32(0.50), f32(0.75))
+        solve.scales[:] = (f32(405.80597), f32(401.17776))
+        profile.position = solve
+
+        def gauss_row(center_pos, peak_ant, amp):
+            first = peak_ant - 4
+            reals = [int(round(amp * math.exp(-0.5 * ((first + i - center_pos) / 0.9) ** 2))) for i in range(9)]
+            return DFT_BIN.pack(0, reals[4] * reals[4], *reals, *([0] * 9), first, first + 8, peak_ant, 0)
+
+        def pos_block(scan, wtype, tip_pos, tip_peak, ring_off, det_active=1):
+            jnr = bytearray(100)
+            jnr[60:64] = bytes((1, 1, 1, 1))
+            sel = struct.pack("<136x4B5xBBx", 0, 0, 1, 1, wtype, scan & 255)
+            body = b"".join(
+                gauss_row(tip_pos[b], tip_peak[b], 5000.0) +
+                gauss_row(tip_pos[b] + ring_off[b], tip_peak[b], 2500.0)
+                for b in range(2)
+            )
+            dft = struct.pack("<IBBHBB2x", scan, 2, scan & 255, 0, 0, wtype) + body
+            lim = struct.pack("<4x4B4x", 0, 67, 0, 45)
+            meta = struct.pack("<IBB10x", 1, scan & 255, wtype)
+            det = struct.pack("<8xBBBBBBBx", det_active, 0, 0, 0, wtype - 6, scan & 255, wtype)
+            return b"".join((record(0x80, jnr), record(0x5A, sel), record(0x5C, dft),
+                             record(0x5D, lim), record(0x5F, meta), record(0x62, det)))
+
+        stream = Stream()
+        # detection_active == 0 -> rejected cleanly.
+        blk_off = pos_block(1, 7, (30.1, 20.2), (30, 20), (0.3, -0.2), det_active=0)
+        self.assertEqual(self.stream_ingest(stream, capimg(1, [(0xff00, blk_off)]), ct.byref(profile)), 1)
+        self.assertFalse(stream.position_result.valid)
+        self.assertEqual(stream.position_decoded, 0)
+
+        # Active type-7 interior position + ring tilt.
+        blk_ok = pos_block(2, 7, (30.1, 20.2), (30, 20), (0.3, -0.2), det_active=1)
+        self.assertEqual(self.stream_ingest(stream, capimg(2, [(0xff00, blk_ok)]), ct.byref(profile)), 1)
+        self.assertTrue(stream.position_result.valid)
+        self.assertTrue(stream.position_result.ring_valid)
+        self.assertEqual(stream.position_decoded, 1)
+        self.assertEqual(tuple(stream.position_result.state), (4, 4))
+        self.assertGreater(stream.position_result.x, 12000)
+        self.assertGreater(stream.position_result.y, 8000)
+        self.assertNotEqual(stream.position_result.polar.tilt, 0xFFFF)
+
+        # Lift clears cached position and ring state.
+        lift = record(0x63, b"\x01\0\0\0")
+        self.assertEqual(self.stream_ingest(stream, capimg(3, [(0xff00, lift)]), ct.byref(profile)), 1)
+        self.assertFalse(stream.position_result.valid)
+        self.assertEqual(stream.position_result.polar.tilt, 0xFFFF)
+        self.assertFalse(stream.cached_rings[0].valid)

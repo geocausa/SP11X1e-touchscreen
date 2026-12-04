@@ -56,6 +56,15 @@ struct g6ts_pen_ring_fit {
 	bool measured;
 };
 
+struct g6ts_pen_edge_fit_tuning {
+	/* Binary32 (slope, intercept) for each bank and edge (0=low, 1=high). */
+	u32 coeffs[G6TS_PEN_BANKS][2][2];
+	/* Binary32 minimum summed amplitude (scale * threshold) per bank. */
+	u32 min_amplitude[G6TS_PEN_BANKS];
+	/* Optional tail-amplitude interference threshold (0 = disabled). */
+	u32 tail_amplitude_threshold;
+};
+
 /*
  * Prepare a parsed position frame using the caller's local panel tuning.
  * Provisional ring coordinates use signed Q32 antenna units. Consume the
@@ -81,9 +90,15 @@ void g6ts_pen_fit_ring(const struct g6ts_pen_position_row *initial,
 bool g6ts_pen_refit_ring(const struct g6ts_pen_position_row *initial,
 			 const struct g6ts_pen_ring_fit *fit, u8 low, u8 high, s64 *centroid);
 
+/* Fit an edge-antenna tip centroid when peak == low or peak == high. */
+bool g6ts_pen_fit_edge(const struct g6ts_pen_position_row rows[G6TS_PEN_BANKS],
+		       unsigned int bank, u8 low, u8 high, bool role_zero,
+		       const struct g6ts_pen_edge_fit_tuning *tuning, s64 *centroid);
+
 /* The exponent and scale are local binary32 tuning encodings. */
 bool g6ts_pen_fit_tip(const struct g6ts_pen_position_row *conditioned,
 		      u8 center, u32 exponent_bits, s64 *centroid);
 bool g6ts_pen_scale_position(s64 centroid, u32 scale_bits, u32 *logical);
+bool g6ts_pen_scale_position_signed(s64 centroid, u32 scale_bits, s32 *logical);
 
 #endif
