@@ -108,6 +108,7 @@ static bool g6ts_pen_window_matches(const struct g6ts_pen_record *records)
 			    G6TS_PEN_BANKS * bins * G6TS_DFT_ROW_SIZE &&
 	       (type == G6TS_PEN_CYCLE_WINDOW || type == 7 || type == 8 ||
 		type == G6TS_PEN_BUTTON_WINDOW ||
+		(type == G6TS_PEN_PHYSICAL_WINDOW && bins >= G6TS_PEN_PHYSICAL_BINS) ||
 		(type == G6TS_PEN_PRESSURE_WINDOW && bins >= G6TS_PEN_PRESSURE_BINS)) &&
 	       selection[145] == type && selection[146] == id &&
 	       window[5] == type && window[4] == id &&
@@ -256,6 +257,8 @@ int g6ts_pen_ccp_parse(const u8 *data, size_t len,
 		return window_type == G6TS_PEN_BUTTON_WINDOW ? G6TS_PEN_CCP_BUTTON :
 							       G6TS_PEN_CCP_PRESSURE;
 	}
+	if (window_type == G6TS_PEN_PHYSICAL_WINDOW)
+		return G6TS_PEN_CCP_PHYSICAL;
 	return window_type == G6TS_PEN_CYCLE_WINDOW ? G6TS_PEN_CCP_CYCLE_START :
 						       G6TS_PEN_CCP_POSITION;
 }

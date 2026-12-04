@@ -8,6 +8,8 @@
 #define G6TS_PEN_ANTENNAS_PER_ROW	9
 #define G6TS_PEN_CHIPS			9
 #define G6TS_PEN_PRESSURE_BINS		6
+#define G6TS_PEN_PHYSICAL_WINDOW		9
+#define G6TS_PEN_PHYSICAL_BINS		4
 #define G6TS_PEN_BUTTON_WINDOW		10
 #define G6TS_PEN_PRESSURE_WINDOW		11
 
@@ -18,6 +20,7 @@ enum g6ts_pen_ccp_result {
 	G6TS_PEN_CCP_PRESSURE,
 	G6TS_PEN_CCP_BUTTON,
 	G6TS_PEN_CCP_CYCLE_START,
+	G6TS_PEN_CCP_PHYSICAL,
 };
 
 enum g6ts_pen_position_evidence {
@@ -81,8 +84,8 @@ struct g6ts_pen_ccp_tracker {
 
 /*
  * Parse the records after the seven-byte CapImg 0xff00 section header.
- * Position, pressure and button frames borrow their banks and reference data from
- * the receive buffer. Other results leave the frame cleared.
+ * Window results borrow their banks and any reference data from the receive
+ * buffer. Non-window results leave the frame cleared.
  */
 int g6ts_pen_ccp_parse(const u8 *data, size_t len,
 		       struct g6ts_pen_ccp_frame *frame);

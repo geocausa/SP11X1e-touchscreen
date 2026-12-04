@@ -8,7 +8,7 @@
 @@ -372 +375 @@
 -			    "profile=production-v1\n"
 +			    "profile=native-heat-ingress\n"
-@@ -458,0 +462,25 @@
+@@ -458,0 +462,26 @@
 +static ssize_t pen_stream_stats_show(struct device *dev,
 +				     struct device_attribute *attr, char *buf)
 +{
@@ -23,25 +23,26 @@
 +			   "last_position_scan=%u\nlast_pressure_scan=%u\n"
 +			   "last_button_scan=%u\n"
 +			   "button_pairs=%llu\nbutton_messages=%llu\n"
-+			   "button_code=%u\n",
++			   "button_code=%u\nphysical_windows=%llu\n",
 +			   pen->position_windows, pen->pressure_windows,
 +			   pen->button_windows, pen->lift_windows, pen->malformed_reports,
 +			   pen->last_position_scan, pen->last_pressure_scan,
 +			   pen->last_button_scan, pen->button_pairs, pen->button_messages,
-+			   pen->button.state.code);
++			   pen->button.state.code,
++			   pen->physical_windows);
 +	mutex_unlock(&ts->io_lock);
 +	return count;
 +}
 +static DEVICE_ATTR_RO(pen_stream_stats);
 +
-@@ -460,0 +489 @@
+@@ -460,0 +490 @@
 +	&dev_attr_pen_stream_stats.attr,
-@@ -2163,0 +2193 @@
+@@ -2163,0 +2194 @@
 +	g6ts_pen_stream_reset(&ts->pen_stream);
-@@ -2203,0 +2234,3 @@
+@@ -2203,0 +2235,3 @@
 +		if (!ret || ret == -ENOENT)
 +			g6ts_pen_stream_ingest(&ts->pen_stream, payload, ts->last_content_len,
 +					       G6TS_PEN_BUTTON_PROFILE);
-@@ -2907 +2940 @@
+@@ -2907 +2941 @@
 -		 "touch controller initialization scheduled profile=production-v1\n");
 +		 "touch controller initialization scheduled profile=native-heat-ingress\n");

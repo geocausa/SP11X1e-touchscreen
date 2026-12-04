@@ -30,13 +30,16 @@ directory. A build without `PEN_DLL` counts complete HEAT windows and
 leaves button decoding disabled.
 
 On a system running this variant, `pen_stream_stats` on the SPI device
-reports complete position, pressure and button windows, lift notifications,
-malformed reports, and the most recent scan time for each window type.
+reports complete position, pressure, digital button and physical tool
+windows, lift notifications, malformed reports, and the most recent
+position, pressure and digital button scan times. The
+`physical_windows` count comes from complete type-9 HEAT windows.
 A build with a button profile also reports `button_pairs`, `button_messages`
 and `button_code`. The saved code is 0 for release, 1 to use the physical
 selection, 2 for eraser selection and 3 for barrel selection. These fields
-track the native digital decoder. Linux pen events still need the position
-and tool inputs from the live receiver.
+track the native digital decoder. The physical tool decoder and Linux pen
+reports are exercised offline. Live pen events still need the receiver
+and input handoff.
 
 Lift, suspend, recovery and malformed input clear the decoder state and
 retain cumulative counts. Pen-only HEAT reports also reach this path.

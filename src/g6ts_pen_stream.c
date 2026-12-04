@@ -81,6 +81,9 @@ static int g6ts_pen_stream_section(struct g6ts_pen_stream *stream, const u8 *dat
 		stream->last_pressure_scan = scan;
 		stream->pressure_windows++;
 		break;
+	case G6TS_PEN_CCP_PHYSICAL:
+		stream->physical_windows++;
+		break;
 	case G6TS_PEN_CCP_BUTTON:
 		stream->last_button_scan = scan;
 		stream->button_windows++;

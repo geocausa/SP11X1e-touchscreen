@@ -36,6 +36,7 @@ struct g6ts_pen_stream {
 	struct g6ts_pen_button_receiver button;
 	u64 button_pairs;
 	u64 button_messages;
+	u64 physical_windows;
 };
 
 /* Clear live state across lift, suspend and receive faults, retaining counts. */

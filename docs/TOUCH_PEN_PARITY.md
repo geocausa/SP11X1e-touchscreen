@@ -203,9 +203,25 @@ manager and digital dispatcher on 1,006 synthetic raw windows and 494
 paired results, including repeated IDs and omitted halves. The manager
 takes the role and qualifier from the active detector in `0x62`. The
 ingress feeds only type-10 windows whose detector identifies button role
-4 into the paired decoder. Connecting
-physical tool fields and the later report stages to live HEAT remains
-open.
+4 into the paired decoder.
+
+[`g6ts_pen_physical.c`](../src/g6ts_pen_physical.c) handles the parallel
+physical button and invert path. It uses the phase of the centre sample
+against the reference saved from detector 0 and the powers of the first
+four DFT rows. It reproduces the three-frame mode-3 hold, legacy word
+integrity checks, fragment assembly, and the receiver's tool fields. The
+installed DLL matched 30,228 prepared samples, including gain boundaries,
+conflicting fragments and reset behavior. A second replay ran the original
+parser, frame builder and physical tool receiver on 1,024 raw type-9
+windows and 147 detector-0 reference windows. It checked both JNR formats,
+wire bank order, centre powers, phase and the resulting tool fields.
+Run both comparisons with
+`python -m tests.replay_pen_physical /path/to/TouchPenProcessor0C83.dll`.
+
+The experimental driver exposes complete type-9 windows through
+`physical_windows`. The replay supplies the host phase flag separately
+from HEAT and exercises its native latch. Connecting that flag and the
+receiver handoff to live controls, position and Linux input remains open.
 
 [`g6ts_pen_pressure.c`](../src/g6ts_pen_pressure.c) consumes the two banks
 of a type-11 pressure window. It reuses each bank's cached index when

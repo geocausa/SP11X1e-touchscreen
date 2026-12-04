@@ -28,6 +28,7 @@ POSITION_EDGE_THRESHOLDS = 0x5A0
 PEN_LIFECYCLE_TIMING = 0x708
 PEN_LIFECYCLE_MOTION = 0x710
 PEN_CONTROL_TUNING = 0x6DC
+PEN_PHYSICAL_MINIMUM_POWER = 0x570
 PEN_BUTTON_THRESHOLDS = 0x2CA0
 PEN_MOTION_NAMES = ("initial_radius", "base_radius", "speed_gain")
 PEN_LIFECYCLE_NAMES = ("ink_loss", "hover_loss", "alternate_loss", "suspension", "alternate_suspension")
@@ -69,6 +70,10 @@ def read_pen_motion_tuning(dll: Path) -> tuple[int, int, int]:
 
 def read_pen_control_tuning(dll: Path) -> tuple[int, int]:
     return struct.unpack("<BB", _read_project_fields(dll, PEN_CONTROL_TUNING, 2))
+
+
+def read_pen_physical_minimum_power(dll: Path) -> int:
+    return int.from_bytes(_read_project_fields(dll, PEN_PHYSICAL_MINIMUM_POWER, 4), "little")
 
 
 def read_pen_button_thresholds(dll: Path) -> tuple[int, int]:

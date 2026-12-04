@@ -240,7 +240,7 @@ class Stream(ct.Structure):
         ("lift_windows", ct.c_uint64), ("malformed_reports", ct.c_uint64),
         ("last_position_scan", ct.c_uint16), ("last_pressure_scan", ct.c_uint16), ("last_button_scan", ct.c_uint16),
         ("evidence", ct.c_uint8 * 2), ("ring", ct.c_int), ("button", ButtonReceiver),
-        ("button_pairs", ct.c_uint64), ("button_messages", ct.c_uint64),
+        ("button_pairs", ct.c_uint64), ("button_messages", ct.c_uint64), ("physical_windows", ct.c_uint64),
     ]
 
 
@@ -453,7 +453,7 @@ class KernelPenCcpTests(unittest.TestCase):
             str(SRC / "g6ts_pen_pressure.c"), str(SRC / "g6ts_pen_tilt.c"),
             str(SRC / "g6ts_pen_report.c"), str(SRC / "g6ts_pen_stream.c"),
             str(SRC / "g6ts_pen_lifecycle.c"), str(SRC / "g6ts_pen_motion.c"),
-            str(SRC / "g6ts_pen_controls.c"), "-o", str(library),
+            str(SRC / "g6ts_pen_controls.c"), str(SRC / "g6ts_pen_physical.c"), "-o", str(library),
         ], check=True)
         cls.ccp = ct.CDLL(str(library))
         cls.ccp.g6ts_pen_ccp_parse.argtypes = [ct.c_void_p, ct.c_size_t, ct.POINTER(Frame)]
