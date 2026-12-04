@@ -20,10 +20,10 @@ from tools.check_pen_report_oracle import WindowsReportOracle
 from tools.check_pen_signal_oracle import WindowsSignalOracle, compare_ring_position
 from tools.inspect_pen_ccp import (
     DFT_BIN, JNR_RECORDS, MAX_DFT_BINS, PressureFskTuning, decode_pressure_records, dft_fields, parse_vendor,
-    has_pen_lift, position_inputs_from_records,
+    has_pen_lift, position_inputs_from_records, position_tracking_inputs,
 )
 from tools.pen_hasta_prototype import (
-    PositionBaseline, PositionEvidence, SlotAllocator, adjust_position_baseline, centroid_3pt_power,
+    PositionBaseline, PositionEvidence, PositionTracking, SlotAllocator, adjust_position_baseline, centroid_3pt_power,
     combine_hybrid_pressure_10bit, estimate_pressure_bank, pen_model_class, position_peak_matches,
     scale_pen_antenna_centroid,
     scale_pressure_internal, select_position_edge_mode, select_position_mode,
@@ -36,6 +36,7 @@ from tools.read_pen_tuning import (
 )
 
 ROUTE = 0x67080
+READ_GENERAL = 0x6A7D0
 READ_DFT = 0x6A460
 READ_WINDOW_SELECTION = 0x69E50
 READ_WINDOW_META = 0x6B0D0
@@ -127,7 +128,7 @@ def check_registered_handlers(oracle: WindowsPenOracle) -> None:
     finally:
         oracle.cpu.hook_del(hook)
     handlers = {
-        **READ_JNR, 0x59: READ_NOISE, 0x5A: READ_WINDOW_SELECTION, 0x5C: READ_DFT,
+        **READ_JNR, 0x57: READ_GENERAL, 0x59: READ_NOISE, 0x5A: READ_WINDOW_SELECTION, 0x5C: READ_DFT,
         0x5D: READ_REGIONS, 0x5E: READ_ANTENNAS, 0x5F: READ_WINDOW_META,
         0x62: READ_DETECTION, 0x63: READ_LIFT, 0x81: READ_THRESHOLDS,
     }
@@ -297,6 +298,102 @@ def check_lift_frames(oracle: WindowsPenOracle) -> None:
         oracle.call(0x67730, REPLAY_STATE)
         compare("malformed lift frame ready", cpu.reg_read(oracle.reg.UC_ARM64_REG_W0), 0, (size,))
     print("Pen lift: 256 reason values, nine repeated notifications and six invalid sizes matched")
+
+
+def check_position_tracking_from_wire(
+    oracle: WindowsPenOracle, panel_config: bytes, receiver_config: bytes,
+) -> None:
+    """Follow native position evidence from CCP through the receiver's hold logic."""
+    cpu, reg = oracle.cpu, oracle.reg
+    state = PEN_STATE
+    prepared, config = FRAME_AREA + 0xA800, FRAME_AREA + 0xA000
+    panel_shape = SCRATCH + 0x47D0
+    cpu.mem_write(panel_shape, struct.pack("<2H", *position_panel_geometry(panel_config).antenna_counts))
+    cpu.mem_write(REPLAY_STATE + 59, struct.pack("<Q", panel_shape))
+    cpu.mem_write(state, bytes(3400))
+    cpu.mem_write(config, receiver_config)
+    cpu.mem_write(state + 256, struct.pack("<Q", config))
+    tracking = PositionTracking()
+    rng = random.Random(0x34608)
+    offsets = (65, 69, 67, 71, 73, 75)
+
+    def evidence() -> tuple[PositionEvidence, PositionEvidence]:
+        banks = [PositionEvidence(*(bool(cpu.mem_read(prepared + offset + bank, 1)[0])
+                                   for offset in offsets)) for bank in range(2)]
+        return banks[0], banks[1]
+
+    for case in range(512):
+        window_type = 7 + case % 2
+        window_id = case % 256
+        phase = case % 64
+        cycle = 1 if phase == 0 else (2 + case // 64 % 2 if phase == 10 else 0)
+        jnr_kind, jnr_size, start = (0x80, 100, 60) if case & 2 else (0x58, 96, 54)
+        jnr = bytearray(jnr_size)
+        if phase >= 24:
+            jnr[start:start + 12] = bytes(rng.choice((0, 0, 1, 255)) for _ in range(12))
+        elif phase in (0, 16):
+            jnr[start] = 1
+            jnr[start + 9] = 1
+        elif phase == 12:
+            jnr[start + 10] = 1
+        payload = struct.pack("<IBBHBB2x", case, 1, window_id, 0, 0, window_type) + bytes(2 * DFT_BIN.size)
+        records = (
+            (0x57, struct.pack("<10x2B52x", cycle, (cycle + 1) % 4)),
+            (jnr_kind, bytes(jnr)),
+            (0x5A, struct.pack("<145xBBx", window_type, window_id)),
+            (0x5C, payload),
+            (0x5F, struct.pack("<4xBB10x", window_id, window_type)),
+            (0x62, struct.pack("<12xBBBx", 0, window_id, window_type)),
+        )
+        block = b"".join(struct.pack("<BBH", kind, 0, len(data)) + data for kind, data in records)
+        read_ccp_block(oracle, block)
+        oracle.call(0x67730, REPLAY_STATE)
+        compare("position evidence frame ready", cpu.reg_read(reg.UC_ARM64_REG_W0), 1, (case,))
+        parsed = [asdict(record) for record in parse_vendor(block)]
+        inputs = position_tracking_inputs(parsed, dft_fields(payload))
+        if inputs is None:
+            raise ValueError(f"synthetic position evidence frame {case} could not be replayed")
+        banks, cycle = inputs
+        slot = cpu.mem_read(FRAME_INPUT + 24, 1)[0]
+        compare("position evidence native slot", slot, window_type - 6, (case,))
+        compare("position evidence cycle source", cpu.mem_read(FRAME_INPUT + 26, 1)[0], cycle, (case,))
+
+        # Use the receiver's JNR copy and descriptor layout at the input to its state machine.
+        cpu.mem_write(prepared + 4, bytes(cpu.mem_read(FRAME_INPUT + 0x70, 0x28C)))
+        cpu.mem_write(prepared + 688, bytes((slot,)))
+        cpu.mem_write(prepared + 696, bytes(cpu.mem_read(FRAME_INPUT + 26, 1)))
+        compare("position evidence from JNR", evidence(), banks, (case, jnr_kind))
+        for register, value in ((reg.UC_ARM64_REG_X12, state + 2348), (reg.UC_ARM64_REG_W15, 1),
+                                (reg.UC_ARM64_REG_X19, prepared + 688), (reg.UC_ARM64_REG_X20, state),
+                                (reg.UC_ARM64_REG_X21, prepared), (reg.UC_ARM64_REG_SP, SCRATCH + 0x8000)):
+            cpu.reg_write(register, value)
+        after_cycle = oracle.base + 0x2F510
+        cpu.emu_start(oracle.base + 0x2F480, after_cycle, timeout=100000, count=100)
+        compare("position cycle branch return", cpu.reg_read(reg.UC_ARM64_REG_PC), after_cycle, (case,))
+        oracle.call(0x34608, state, prepared)
+        effective = tracking.update(banks, slot, cycle=cycle)
+        compare("position evidence after hold", evidence(), effective, (case,))
+        compare("position hold counters from wire", tuple(cpu.mem_read(state + 2344, 2)), tracking.hold, (case,))
+        compare("position cycle latch from wire", bool(cpu.mem_read(state + 3184, 1)[0]),
+                tracking.cycle_armed, (case,))
+    print("Position tracking from wire: 512 sequential frames matched across both JNR layouts")
+
+
+def check_disabled_position_edge_gate(oracle: WindowsPenOracle, panel_config: bytes) -> None:
+    """Verify the installed OLED receiver bypasses the optional extra edge check."""
+    cpu = oracle.cpu
+    state, frame, result = (SCRATCH + offset for offset in (0x4800, 0x4A00, 0x4D00))
+    cpu.mem_write(PANEL, panel_config)
+    cpu.mem_write(state, bytes(48))
+    oracle.call(0x20CC8, state, PANEL + 0x490)
+    # Supply no antenna pointers so an unexpected entry into the check fails.
+    cpu.mem_write(frame, bytes(736))
+    for mode in range(256):
+        cpu.mem_write(frame + 100, bytes((mode,)))
+        cpu.mem_write(result, bytes(2))
+        oracle.call(0x20BF0, state, result, frame)
+        compare("optional position edge gate bypass", tuple(cpu.mem_read(result, 2)), (0, 0), (mode,))
+    print("Optional position edge gate: bypass verified for all 256 mode bytes on the installed OLED project")
 
 
 def check_lift_reset(oracle: WindowsPenOracle) -> None:
@@ -808,10 +905,14 @@ def main() -> int:
         tuning = read_pen_tuning(args.dll)
         pressure_signals = check_fsk_pressure(WindowsFskOracle(args.dll), tuning)
         check_pressure_masks(oracle, rng, pressure_signals, tuning)
+        panel_config = read_position_panel_config(args.dll)
+        receiver_config = read_position_receiver_config(args.dll)
+        check_position_tracking_from_wire(oracle, panel_config, receiver_config)
         check_position_rows(oracle, WindowsSignalOracle(args.dll), WindowsReportOracle(args.dll), rng,
-                            read_position_receiver_config(args.dll), read_position_edge_gains(args.dll),
+                            receiver_config, read_position_edge_gains(args.dll),
                             read_position_edge_thresholds(args.dll),
-                            read_position_panel_config(args.dll))
+                            panel_config)
+        check_disabled_position_edge_gate(oracle, panel_config)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     return 0

@@ -104,7 +104,7 @@ substituted the OS feedback calls.
 The frame builder accepts a pressure slot once the four routed records have
 set its readiness bits. JNR, `0x59` noise data, and `0x5E` antenna data set
 the three required frame-level bits. The `0x5F` handler provides the role that
-the digital pressure receiver uses. The verifier checks eleven record
+the digital pressure receiver uses. The verifier checks twelve record
 handlers against the original Windows dispatch table and compares 256
 `0x62` packets. Each pressure fixture then runs through the original CCP
 block parser, its registered record handlers, and the frame builder.
@@ -228,8 +228,8 @@ divided by its antenna count minus one. The oracle executes the original
 geometry selection and initializer, matches both installed scales bit for
 bit, and uses them for the interior frame checks. The scale and its
 geometry inputs can be read locally with `tools/read_pen_tuning.py`.
-Full position replay still needs the upstream prepared detection fields,
-the estimator branch decision, and final report orientation.
+Full position replay still needs the estimator branch decision and final
+report orientation.
 
 The prepared position flags have a per-bank hold counter. On prepared
 windows in states 1 and 2, a valid primary detection or a refresh flag
@@ -239,6 +239,29 @@ expiry, a separate flag can preserve secondary evidence alone. Other
 window states leave the counters alone. The Windows comparison covers
 4,096 consecutive prepared frames, including hold expiry and interrupted
 sequences.
+
+Both JNR layouts supply the position evidence as six adjacent byte pairs in
+wire bank order. In `0x58` these start at payload byte 54 and in `0x80` they
+start at byte 60. The pairs carry primary and secondary presence, primary
+and secondary rejection, hold refresh, and secondary retention. The order
+within each pair is bank 0 then bank 1. A nonzero byte sets its flag. The
+frame builder selects `0x57` payload byte 10 for the cycle state on windows
+7 and 8. Those window types produce receiver states 1 and 2 respectively.
+Cycle state 1 arms a latch. The first subsequent cycle state 2 or 3 clears both
+counters before applying the current frame's evidence, even when state 0
+appears between them.
+
+The oracle ran both JNR handlers, the native frame builder, and the original
+cycle and hold routines on 512 consecutive synthetic CCP frames. Capture
+replay exposes the effective flags and both counters under
+`position_tracking` on complete type-7 and type-8 blocks. Replay clears the
+history on effective lift, transport reset or a position frame it cannot
+assemble.
+
+The installed OLED project bypasses an optional extra edge check in the
+position receiver. The oracle ran the original initializer and gate for all
+256 values of its frame-mode byte. The peak agreement and boundary power
+corrections described above still apply.
 
 Receiver states 1 and 2 select centroid mode 1. They initialize the
 position state codes to 2 when a ring signal is available and either

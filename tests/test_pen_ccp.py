@@ -176,11 +176,46 @@ class PenCcpTests(unittest.TestCase):
         legacy = struct.pack("<50xHH38xB3x", 0x9234, 0x5678, 3)
         current = struct.pack("<52xII38xBx", 0xA1234567, 0xB9876543, 2)
         parsed = parse_vendor(record(0x58, legacy) + record(0x80, current))
-        self.assertEqual(parsed[0].fields, dict(bank0_frequency_mask=0x9234, bank1_frequency_mask=0x5678,
-                                               digital_receiver_mode=3))
-        self.assertEqual(parsed[1].fields, dict(bank0_frequency_mask=0xA1234567, bank1_frequency_mask=0xB9876543,
-                                               digital_receiver_mode=2))
+        for item, expected in zip(parsed, ((0x9234, 0x5678, 3), (0xA1234567, 0xB9876543, 2))):
+            self.assertEqual(tuple(item.fields[key] for key in
+                                   ("bank0_frequency_mask", "bank1_frequency_mask", "digital_receiver_mode")),
+                             expected)
+            self.assertTrue(all(not any(bank.values()) for bank in item.fields["position_evidence"]))
         self.assertEqual(parse_vendor(record(0x80, legacy))[0].fields, {})
+
+    def test_position_tracking_uses_both_jnr_layouts_and_clears_at_boundaries(self):
+        def frame(cycle, *, present=False, kind=0x58, window_type=7, complete=True):
+            general = record(0x57, struct.pack("<10x2B52x", cycle, 6))
+            size, start = (96, 54) if kind == 0x58 else (100, 60)
+            jnr = bytearray(size)
+            if present:
+                jnr[start] = 1
+                jnr[start + 9] = 255
+            selection = record(0x5A, struct.pack("<145xBBx", window_type, 9))
+            meta = record(0x5F, struct.pack("<4xBB10x", 9, window_type))
+            detection = record(0x62, struct.pack("<12xBBBx", 0, 9, window_type)) if complete else b""
+            return spb_body(general + record(kind, jnr) + selection + meta + detection + dft_record(window_type, 9))
+
+        start = frame(1, present=True)
+        carry = frame(0, kind=0x80, window_type=8)
+        events = list(replay_windows([
+            (1, "rx", start), (2, "rx", carry), (3, "rx", frame(2)),
+            (4, "rx", start), (5, "rx", spb_body(lift_record(1))), (6, "rx", carry),
+            (7, "rx", start), (8, "rx", frame(0, complete=False)), (9, "rx", carry),
+            (10, "rx", start), (11, "rx", b"\x03\x00\x00"), (12, "rx", carry),
+        ]))
+        tracked = {event["line"]: event["windows"][0].get("position_tracking")
+                   for event in events if event.get("windows")}
+        self.assertEqual(tracked[1]["hold"], (20, 20))
+        self.assertTrue(tracked[1]["evidence"][0]["primary_present"])
+        self.assertTrue(tracked[1]["evidence"][1]["refresh_hold"])
+        self.assertEqual(tracked[2]["receiver_state"], 2)
+        self.assertEqual(tracked[2]["hold"], (19, 19))
+        self.assertTrue(all(bank["secondary_present"] for bank in tracked[2]["evidence"]))
+        for line in (3, 6, 9, 12):
+            self.assertEqual(tracked[line]["hold"], (0, 0))
+            self.assertFalse(any(bank["primary_present"] for bank in tracked[line]["evidence"]))
+        self.assertIsNone(tracked[8])
 
     def test_replay_preserves_jnr_metadata_at_its_source_report(self):
         jnr = record(0x58, struct.pack("<50xHH38xB3x", 0b001101, 0b110010, 3))

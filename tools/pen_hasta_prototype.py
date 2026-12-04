@@ -372,12 +372,22 @@ class PositionTracking:
     """Carry native position evidence across prepared windows."""
 
     hold: tuple[int, int] = (0, 0)
+    cycle_armed: bool = False
+
+    def reset(self) -> None:
+        self.hold = (0, 0)
+        self.cycle_armed = False
 
     def update(
         self, banks: tuple[PositionEvidence, PositionEvidence], window_state: int,
+        *, cycle: int | None = None,
     ) -> tuple[PositionEvidence, PositionEvidence]:
         if window_state not in (1, 2):
             return banks
+        if cycle == 1:
+            self.cycle_armed = True
+        elif cycle in (2, 3) and self.cycle_armed:
+            self.reset()
 
         updated = []
         remaining = []

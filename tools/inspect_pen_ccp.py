@@ -21,8 +21,8 @@ if __package__ in (None, ""):
 
 from tools.analyze_spb_etw_csv import iter_buffers
 from tools.pen_hasta_prototype import (
-    FskTone, SlotAllocator, decode_pressure_fsk, parse_ccp_magnitude_section, position_peak_matches,
-    position_row_powers,
+    FskTone, PositionEvidence, PositionTracking, SlotAllocator, decode_pressure_fsk,
+    parse_ccp_magnitude_section, position_peak_matches, position_row_powers,
 )
 
 HEAT_REPORT_IDS = frozenset((0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x12, 0x1A, 0x1C))
@@ -33,6 +33,7 @@ DFT_BIN = struct.Struct("<II18h4b")
 MAX_DFT_BINS = 16
 ROUTED_RECORDS = frozenset((0x5A, 0x5C, 0x5F, 0x62))
 JNR_RECORDS = {0x58: (0x60, "<HH", 50, 92), 0x80: (0x64, "<II", 52, 98)}
+JNR_POSITION_OFFSET = {0x58: 54, 0x80: 60}
 REFERENCE_ARRAYS = {0x59: ("reference_amplitudes", struct.Struct("<32H")),
                     0x81: ("reference_thresholds", struct.Struct("<8H"))}
 REFERENCE_RECORDS = REFERENCE_ARRAYS.keys() | {0x5A}
@@ -143,8 +144,18 @@ def parse_vendor(data: bytes, *, include_dft_bins: bool = False) -> list[Record]
             supported_size, layout, mask_offset, mode_offset = JNR_RECORDS[kind]
             if size == supported_size:
                 bank0, bank1 = struct.unpack_from(layout, data, start + mask_offset)
+                position = start + JNR_POSITION_OFFSET[kind]
+                flags = data[position:position + 12]
+                evidence = [asdict(PositionEvidence(
+                    primary_present=bool(flags[bank]),
+                    primary_rejected=bool(flags[bank + 4]),
+                    secondary_present=bool(flags[bank + 2]),
+                    secondary_rejected=bool(flags[bank + 6]),
+                    refresh_hold=bool(flags[bank + 8]),
+                    keep_secondary=bool(flags[bank + 10]),
+                )) for bank in range(2)]
                 fields = dict(bank0_frequency_mask=bank0, bank1_frequency_mask=bank1,
-                              digital_receiver_mode=data[start + mode_offset])
+                              digital_receiver_mode=data[start + mode_offset], position_evidence=evidence)
         elif kind in REFERENCE_ARRAYS:
             name, layout = REFERENCE_ARRAYS[kind]
             if size == layout.size:
@@ -381,40 +392,82 @@ def position_inputs_from_records(
     return inputs
 
 
+def position_tracking_inputs(
+    records: list[dict], window: dict,
+) -> tuple[tuple[PositionEvidence, PositionEvidence], int] | None:
+    """Find the evidence and cycle for a complete type-7 or type-8 CCP block."""
+    if window["window_type"] not in (7, 8) or window["frequency_bins"] == 0 or has_pen_lift(records):
+        return None
+    general = [record["fields"] for record in records if record["kind"] == 0x57]
+    jnr = [record["fields"] for record in records if record["kind"] in JNR_RECORDS]
+    if len(general) != 1 or len(jnr) != 1 or not jnr[0]:
+        return None
+    for kind in (0x5A, 0x5C, 0x5F, 0x62):
+        matching = [record["fields"] for record in records if record["kind"] == kind]
+        if (len(matching) != 1 or matching[0].get("window") != window["window"]
+                or matching[0].get("window_type") != window["window_type"]
+                or (kind == 0x62 and matching[0]["chip"] >= 9)):
+            return None
+    bank0, bank1 = (PositionEvidence(**fields) for fields in jnr[0]["position_evidence"])
+    return (bank0, bank1), general[0]["lf_gain"]
+
+
 def replay_windows(
     buffers: Iterable[tuple[int, str, bytes]], *, pressure_tuning: PressureFskTuning | None = None,
     position_edge_gains: tuple[tuple[float, float], tuple[float, float]] | None = None,
 ) -> Iterator[dict]:
     """Return DFT windows and pen receiver metadata with their capture locations."""
     slots = SlotAllocator()
+    tracking = PositionTracking()
     for line, body in iter_spb_heat(buffers):
         if body is None:
             slots.reset()
+            tracking.reset()
             yield dict(line=line, reset=True)
             continue
         try:
             report = inspect_spb_body(body, include_dft_bins=True)
         except ValueError as exc:
             slots.reset()
+            tracking.reset()
             yield dict(line=line, error=str(exc))
             continue
         windows = route_windows(report, slots)
         sections = {section["offset"]: section["records"] for section in report["sections"]
                     if "records" in section}
+        by_section = {}
         for window in windows:
-            records_in_section = sections[window["section_offset"]]
-            position = position_inputs_from_records(records_in_section, window, position_edge_gains)
-            if position is not None:
-                window["position_inputs"] = position
-                window["primary_peaks_match"] = all(
-                    position_peak_matches(row["powers"], row["first_antenna"], row["peak_antenna"])
-                    for row in position[:2]
-                )
-            if pressure_tuning is not None:
-                decoded = decode_pressure_records(records_in_section, window, pressure_tuning)
-                if decoded is not None:
-                    bits, strengths = decoded
-                    window["pressure_fsk"] = dict(bits=bits, strengths=strengths)
+            by_section.setdefault(window["section_offset"], []).append(window)
+        for offset, records_in_section in sections.items():
+            section_windows = by_section.get(offset, [])
+            if has_pen_lift(records_in_section):
+                tracking.reset()
+            elif any(record["kind"] in ROUTED_RECORDS and not record["fields"] for record in records_in_section):
+                tracking.reset()
+            for window in section_windows:
+                if window["window_type"] in (7, 8):
+                    inputs = position_tracking_inputs(records_in_section, window)
+                    if inputs is None:
+                        tracking.reset()
+                    else:
+                        banks, cycle = inputs
+                        receiver_state = window["window_type"] - 6
+                        effective = tracking.update(banks, receiver_state, cycle=cycle)
+                        window["position_tracking"] = dict(cycle=cycle, receiver_state=receiver_state,
+                                                           hold=tracking.hold,
+                                                           evidence=[asdict(bank) for bank in effective])
+                position = position_inputs_from_records(records_in_section, window, position_edge_gains)
+                if position is not None:
+                    window["position_inputs"] = position
+                    window["primary_peaks_match"] = all(
+                        position_peak_matches(row["powers"], row["first_antenna"], row["peak_antenna"])
+                        for row in position[:2]
+                    )
+                if pressure_tuning is not None:
+                    decoded = decode_pressure_records(records_in_section, window, pressure_tuning)
+                    if decoded is not None:
+                        bits, strengths = decoded
+                        window["pressure_fsk"] = dict(bits=bits, strengths=strengths)
         records = [(section["offset"], record) for section in report["sections"]
                    for record in section.get("records", [])]
         jnr = [dict(kind=record["kind"], section_offset=offset, record_offset=record["offset"],
