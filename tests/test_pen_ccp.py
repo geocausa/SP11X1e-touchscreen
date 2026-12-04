@@ -27,6 +27,10 @@ def dft_record(window_type, window_id):
     return record(0x5C, header + row + row)
 
 
+def lift_record(reason):
+    return record(0x63, bytes((reason, 0, 0, 0)))
+
+
 def spb_body(vendor):
     raw = report(vendor)
     return b"\x01" + struct.pack("<H", len(raw) - 1) + raw
@@ -80,10 +84,10 @@ class PenCcpTests(unittest.TestCase):
         self.assertEqual(records[1].fields, dict(chip=2, window=3, window_type=6))
 
     def test_unknown_records_preserve_flags_and_size(self):
-        records = parse_vendor(record(0x95, b"abc", flags=19) + record(0x63, b"\x07"))
+        records = parse_vendor(record(0x95, b"abc", flags=19) + lift_record(7))
         self.assertEqual((records[0].name, records[0].flags, records[0].size), ("unknown", 19, 3))
         self.assertEqual(records[1].offset, 7)
-        self.assertEqual(records[1].fields, {"reason": 7})
+        self.assertEqual(records[1].fields, {"reason": 7, "lift": False})
 
     def test_all_heat_report_ids_and_seven_byte_sections(self):
         for rid in HEAT_REPORT_IDS:
@@ -103,7 +107,7 @@ class PenCcpTests(unittest.TestCase):
                 parse_vendor(data)
 
     def test_rejects_unsupported_known_lengths(self):
-        for kind, payload in ((0x57, bytes(63)), (0x62, bytes(15)), (0x63, b"")):
+        for kind, payload in ((0x57, bytes(63)), (0x62, bytes(15)), (0x63, b""), (0x63, b"\x01")):
             with self.assertRaises(ValueError):
                 parse_vendor(record(kind, payload))
 
@@ -120,7 +124,7 @@ class PenCcpTests(unittest.TestCase):
             inspect_report(bytes(8193))
 
     def test_report_trailing_bytes_are_not_ccp(self):
-        result = inspect_report(report(record(0x63, b"\x03")) + b"\x57\x00\x40\x00")
+        result = inspect_report(report(lift_record(3)) + b"\x57\x00\x40\x00")
         self.assertEqual(result["trailing_bytes"], 4)
         self.assertEqual(len(result["sections"][0]["records"]), 1)
 
@@ -143,7 +147,7 @@ class PenCcpTests(unittest.TestCase):
                 inspect_report(bytes(malformed))
 
     def test_empty_metadata_with_flags_does_not_hide_following_pen_records(self):
-        parsed = parse_vendor(record(0, flags=4) + record(0x63, b"\x07"))
+        parsed = parse_vendor(record(0, flags=4) + lift_record(7))
         self.assertEqual([(r.kind, r.flags) for r in parsed], [(0, 4), (0x63, 0)])
 
     def test_dft_power_stays_in_its_wire_bank_and_bin(self):
@@ -234,7 +238,8 @@ class PenCcpTests(unittest.TestCase):
             (1, "rx", first), (2, "rx", later), (3, "rx", invalid),
             (4, "rx", first), (5, "rx", later), (6, "rx", b"\x03\x00\x00"),
             (7, "rx", first), (8, "rx", later),
-            (9, "rx", spb_body(record(0x63, b"\x01") + dft_record(10, 44))),
+            (9, "rx", spb_body(lift_record(1) + dft_record(10, 44))),
+            (10, "rx", spb_body(dft_record(10, 44))),
         ]))
         self.assertIsNone(events[0]["windows"][0]["slot"])
         self.assertEqual([item["slot"] for item in events[1]["windows"]], [4, 3])
@@ -243,11 +248,29 @@ class PenCcpTests(unittest.TestCase):
         self.assertIsNone(events[3]["windows"][0]["slot"])
         self.assertTrue(events[5]["reset"])
         self.assertIsNone(events[6]["windows"][0]["slot"])
-        self.assertIsNone(events[8]["windows"][0]["slot"])
+        self.assertEqual(events[8]["windows"][0]["slot"], 3)
+        self.assertIsNone(events[9]["windows"][0]["slot"])
         row = events[1]["windows"][0]["bank0_bins"][0]
         self.assertEqual(row["real"], tuple(range(-9, 0)))
         self.assertEqual(row["imaginary"], tuple(range(9)))
         self.assertEqual(row["antenna_indices"], (-2, 7, 2, 0))
+
+    def test_lift_only_report_retains_effective_notification_and_resets_routing(self):
+        captured = (
+            (1, dft_record(6, 4) + dft_record(10, 20)),
+            (2, lift_record(1) + lift_record(0)),
+            (3, dft_record(10, 20)),
+            (4, lift_record(0) + lift_record(1)),
+            (5, dft_record(10, 20)),
+        )
+        events = list(replay_windows((line, "rx", spb_body(data)) for line, data in captured))
+        self.assertEqual(events[1]["windows"], [])
+        self.assertEqual(events[1]["lift_notifications"],
+                         [{"section_offset": 10, "record_offset": 8, "reason": 0, "lift": False}])
+        self.assertEqual(events[2]["windows"][0]["slot"], 3)
+        self.assertEqual(events[3]["lift_notifications"],
+                         [{"section_offset": 10, "record_offset": 8, "reason": 1, "lift": True}])
+        self.assertIsNone(events[4]["windows"][0]["slot"])
 
     def test_spb_windows_cli_outputs_one_json_record_per_report(self):
         body = spb_body(dft_record(9, 1) + dft_record(11, 2))

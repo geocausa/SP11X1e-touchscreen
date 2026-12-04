@@ -179,9 +179,10 @@ def parse_vendor(data: bytes, *, include_dft_bins: bool = False) -> list[Record]
             # real captures, not a reason to manufacture or emit a pen event.
             fields = dict(chip=chip, window=window, window_type=window_type)
         elif kind == 0x63:
-            if not size:
-                raise ValueError("empty pen lift payload")
-            fields = dict(reason=data[start])
+            if size != 4:
+                raise ValueError("unsupported pen lift payload size")
+            reason = data[start]
+            fields = dict(reason=reason, lift=reason == 1)
         records.append(Record(offset, kind, flags, size, RECORD_NAMES.get(kind, "unknown"), fields))
         offset = end
     return records
@@ -243,14 +244,23 @@ def inspect_spb_body(body: bytes, *, include_dft_bins: bool = False) -> dict:
     return inspect_report(body[3:end], include_dft_bins=include_dft_bins)
 
 
+def last_pen_lift_record(records: list[dict]) -> dict | None:
+    """The last lift notification in a CCP block supplies its lift flag."""
+    return next((record for record in reversed(records) if record["kind"] == 0x63), None)
+
+
+def has_pen_lift(records: list[dict]) -> bool:
+    record = last_pen_lift_record(records)
+    return record is not None and record["fields"]["lift"]
+
+
 def route_windows(report: dict, slots: SlotAllocator) -> list[dict]:
     """Route in wire order. A capture can begin partway through a pen cycle."""
     windows = []
     for section in report["sections"]:
-        for record in section.get("records", []):
+        records = section.get("records", [])
+        for record in records:
             kind = record["kind"]
-            if kind == 0x63:
-                slots.reset()
             if kind not in ROUTED_RECORDS:
                 continue
             fields = record["fields"]
@@ -262,6 +272,8 @@ def route_windows(report: dict, slots: SlotAllocator) -> list[dict]:
                 windows.append(dict(slot=slot if slot != 7 else None,
                                     section_offset=section["offset"], record_offset=record["offset"],
                                     **fields))
+        if has_pen_lift(records):
+            slots.reset()
     return windows
 
 
@@ -271,7 +283,7 @@ def decode_pressure_records(
     """Decode a complete, unambiguous pressure window within one CCP section."""
     if window["window_type"] != 11 or window["frequency_bins"] != MAX_DFT_BINS:
         return None
-    if any(record["kind"] == 0x63 for record in records):
+    if has_pen_lift(records):
         return None
     frame_fields = {}
     for kinds in ({0x58, 0x80}, {0x59}, {0x5E}, {0x81}):
@@ -336,7 +348,7 @@ def position_inputs_from_records(
     edge_gains: tuple[tuple[float, float], tuple[float, float]] | None = None,
 ) -> list[dict] | None:
     """Extract both selected position rows per bank, with optional edge correction."""
-    if window["window_type"] not in (7, 8) or any(record["kind"] == 0x63 for record in records):
+    if window["window_type"] not in (7, 8) or has_pen_lift(records):
         return None
     selection = [record["fields"] for record in records if record["kind"] == 0x5A
                  and record["fields"].get("window") == window["window"]
@@ -409,7 +421,13 @@ def replay_windows(
                      for offset, record in records if record["kind"] in REFERENCE_RECORDS and record["fields"]]
         regions = [dict(section_offset=offset, record_offset=record["offset"], **record["fields"])
                    for offset, record in records if record["kind"] == 0x5D and record["fields"]]
-        if not (windows or jnr or reference or regions):
+        lift_notifications = []
+        for offset, section_records in sections.items():
+            notification = last_pen_lift_record(section_records)
+            if notification is not None:
+                lift_notifications.append(dict(section_offset=offset, record_offset=notification["offset"],
+                                               **notification["fields"]))
+        if not (windows or jnr or reference or regions or lift_notifications):
             continue
         frame_counter = next((record["fields"]["frame"] for _, record in records
                               if record["kind"] == 0x57), None)
@@ -423,6 +441,8 @@ def replay_windows(
             event["reference"] = reference
         if regions:
             event["antenna_regions"] = regions
+        if lift_notifications:
+            event["lift_notifications"] = lift_notifications
         yield event
 
 

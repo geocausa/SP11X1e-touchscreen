@@ -58,7 +58,7 @@ Offset  Size  Field
 | `0x5D` | Antenna ranges | **12-byte payload** with the inclusive low and high antenna numbers for each wire bank at payload offsets 4–7. |
 | `0x5F` | Window metadata | **16-byte payload**. Window ID and type at payload offsets 4 and 5. Two auxiliary bytes follow. |
 | `0x62` | Pen detection | **16-byte payload**. Chip index, window ID, and window type at payload offsets 12, 13, and 14. |
-| `0x63` | Pen lift notification | `+0x04` lift reason code (triggers state-machine reset to `WaitForPen`). |
+| `0x63` | Pen lift notification | **4-byte payload**. Payload offset 0 carries the reason byte. The native lift flag is true only for value `1`. |
 | `0x80` | Pen JNR metadata v2 | **100-byte payload**. Frequency masks are little-endian `u32` values at payload offsets 52 and 56 in DFT wire-bank order. |
 | `0x81` | Digital reference thresholds | **16-byte payload** containing eight little-endian `u16` values. |
 
@@ -84,12 +84,27 @@ record types in wire order. For `0x5A`, the 148-byte payload carries the window
 type and ID at payload bytes 145 and 146. A type-6 record arms the latch and the
 next type-10 record chooses the ID for slot 3. The type-10 slot is unknown if a
 capture starts mid-cycle. Replay also forgets the latch on a recorded reset,
-pen-lift record, or a malformed routing record until another type 6 is seen.
+an effective pen lift, or a malformed routing record until another type 6 is
+seen.
+
+The final lift notification in a CCP block supplies that block's flag.
+A true flag makes the Windows frame ready even in a block without DFT.
+The block parser clears the flag for unsupported lift lengths. Capture
+replay emits the last notification per block under `lift_notifications`,
+including blocks with no DFT. A true flag resets replay routing after the
+block, so later windows in the capture cannot inherit that pen cycle.
+The original parser and frame builder matched all 256 reason values, nine
+two-notification blocks and six malformed lengths.
+When a lift-only frame reaches the Windows manager's reset branch, the
+receiver consumes the flag, clears the position hold counters, and marks
+both angles unavailable. The manager returns no fresh pen sample for that
+frame. The oracle ran the reset branch with four initial hold states and
+substituted the OS feedback calls.
 
 The frame builder accepts a pressure slot once the four routed records have
 set its readiness bits. JNR, `0x59` noise data, and `0x5E` antenna data set
 the three required frame-level bits. The `0x5F` handler provides the role that
-the digital pressure receiver uses. The verifier first checks ten record
+the digital pressure receiver uses. The verifier checks eleven record
 handlers against the original Windows dispatch table and compares 256
 `0x62` packets. Each pressure fixture then runs through the original CCP
 block parser, its registered record handlers, and the frame builder.

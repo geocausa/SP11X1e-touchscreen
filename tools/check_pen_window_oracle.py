@@ -20,7 +20,7 @@ from tools.check_pen_report_oracle import WindowsReportOracle
 from tools.check_pen_signal_oracle import WindowsSignalOracle, compare_ring_position
 from tools.inspect_pen_ccp import (
     DFT_BIN, JNR_RECORDS, MAX_DFT_BINS, PressureFskTuning, decode_pressure_records, dft_fields, parse_vendor,
-    position_inputs_from_records,
+    has_pen_lift, position_inputs_from_records,
 )
 from tools.pen_hasta_prototype import (
     PositionBaseline, PositionEvidence, SlotAllocator, adjust_position_baseline, centroid_3pt_power,
@@ -39,6 +39,7 @@ READ_DFT = 0x6A460
 READ_WINDOW_SELECTION = 0x69E50
 READ_WINDOW_META = 0x6B0D0
 READ_DETECTION = 0x6A090
+READ_LIFT = 0x6B840
 READ_NOISE = 0x6B4B0
 READ_ANTENNAS = 0x6B630
 READ_REGIONS = 0x6B370
@@ -52,6 +53,8 @@ DETECTION_VALID = 0x800
 READ_JNR = {0x58: 0x6A9A0, 0x80: 0x6AC40}
 FRAME_AREA = SCRATCH + 0x12000
 FRAME_INPUT = FRAME_AREA + 0xDABA
+FRAME_LIFT = FRAME_AREA + 0xEDD2
+LIFT_MANAGER = SCRATCH + 0x22000
 PRESSURE_INPUT = SCRATCH + 0x6800
 PANEL = SCRATCH + 0x4000
 PEN_STATE = SCRATCH + 0x5000
@@ -125,7 +128,7 @@ def check_registered_handlers(oracle: WindowsPenOracle) -> None:
     handlers = {
         **READ_JNR, 0x59: READ_NOISE, 0x5A: READ_WINDOW_SELECTION, 0x5C: READ_DFT,
         0x5D: READ_REGIONS, 0x5E: READ_ANTENNAS, 0x5F: READ_WINDOW_META,
-        0x62: READ_DETECTION, 0x81: READ_THRESHOLDS,
+        0x62: READ_DETECTION, 0x63: READ_LIFT, 0x81: READ_THRESHOLDS,
     }
     for kind, rva in handlers.items():
         address, = struct.unpack("<Q", oracle.cpu.mem_read(REPLAY_STATE + 0x5A + kind * 8, 8))
@@ -241,6 +244,82 @@ def assemble_pressure_frame(
 def read_ccp_block(oracle: WindowsPenOracle, block: bytes) -> None:
     oracle.cpu.mem_write(WIRE, block + bytes(4))
     oracle.call(READ_CCP_BLOCK, REPLAY_STATE, len(block), WIRE, 0, FRAME_AREA, 0, instruction_limit=50000)
+
+
+def check_lift_frames(oracle: WindowsPenOracle) -> None:
+    """Check which lift notifications make a Windows frame ready by themselves."""
+    cpu = oracle.cpu
+
+    def packet(reason: int, size: int = 4) -> bytes:
+        return struct.pack("<BBH", 0x63, 0, size) + (bytes((reason,)) + bytes(7))[:size]
+
+    blocks = [packet(reason) for reason in range(256)]
+    blocks += [packet(first) + packet(last) for first in (0, 1, 255) for last in (0, 1, 255)]
+    for block in blocks:
+        expected = has_pen_lift([asdict(record) for record in parse_vendor(block)])
+        read_ccp_block(oracle, block)
+        compare("CCP lift parse status", cpu.reg_read(oracle.reg.UC_ARM64_REG_W0), 0, (block.hex(),))
+        compare("CCP lift flag", cpu.mem_read(FRAME_LIFT, 1)[0], expected, (block.hex(),))
+        oracle.call(0x67730, REPLAY_STATE)
+        compare("CCP lift frame ready", cpu.reg_read(oracle.reg.UC_ARM64_REG_W0), expected, (block.hex(),))
+    for size in (0, 1, 2, 3, 5, 8):
+        block = packet(1) + packet(0, size)
+        read_ccp_block(oracle, block)
+        if cpu.reg_read(oracle.reg.UC_ARM64_REG_W0) == 0:
+            raise ValueError(f"Windows accepted unsupported pen lift length {size}")
+        compare("malformed lift clears the frame flag", cpu.mem_read(FRAME_LIFT, 1)[0], 0, (size,))
+        oracle.call(0x67730, REPLAY_STATE)
+        compare("malformed lift frame ready", cpu.reg_read(oracle.reg.UC_ARM64_REG_W0), 0, (size,))
+    print("Pen lift: 256 reason values, nine repeated notifications and six invalid sizes matched")
+
+
+def check_lift_reset(oracle: WindowsPenOracle) -> None:
+    """Follow a parsed lift through the manager's reset branch with OS feedback stubbed."""
+    from unicorn import UC_HOOK_CODE
+
+    cpu, reg, base = oracle.cpu, oracle.reg, oracle.base
+    cpu.mem_map(LIFT_MANAGER, 0x5000)
+    thread, vector, slot = (LIFT_MANAGER + offset for offset in (0x4100, 0x4200, 0x4300))
+    tls_index, = struct.unpack("<I", cpu.mem_read(base + 0x9160B8, 4))
+    cpu.mem_write(thread + 88, struct.pack("<Q", vector))
+    cpu.mem_write(vector + 8 * tls_index, struct.pack("<Q", slot))
+    cpu.reg_write(reg.UC_ARM64_REG_X18, thread)
+
+    def skip_feedback(cpu, _address, _size, _data):
+        cpu.reg_write(reg.UC_ARM64_REG_PC, cpu.reg_read(reg.UC_ARM64_REG_LR))
+
+    callbacks = [cpu.hook_add(UC_HOOK_CODE, skip_feedback, begin=base + offset, end=base + offset)
+                 for offset in (0x53C98, 0x629B8)]
+    try:
+        for case, holds in enumerate(((1, 20), (20, 1), (20, 20), (0, 0))):
+            read_ccp_block(oracle, struct.pack("<BBH4B", 0x63, 0, 4, 1, 0, 0, 0))
+            oracle.call(0x67730, REPLAY_STATE)
+            compare("native reset input frame ready", cpu.reg_read(reg.UC_ARM64_REG_W0), 1, (case,))
+            receiver = LIFT_MANAGER + 0x1B70
+            prepared_report = LIFT_MANAGER + 0x200
+            cpu.mem_write(receiver + 84, bytes((2, 5)) + bytes((1,)) * 18)
+            cpu.mem_write(receiver + 0x70 + 2344, bytes((*holds, 8)))
+            cpu.mem_write(prepared_report + 160, bytes(4))
+            cpu.reg_write(reg.UC_ARM64_REG_X21, LIFT_MANAGER)
+            cpu.reg_write(reg.UC_ARM64_REG_X22, FRAME_INPUT)
+            cpu.reg_write(reg.UC_ARM64_REG_W23, 1)
+            cpu.reg_write(reg.UC_ARM64_REG_W19, 0)
+            cpu.reg_write(reg.UC_ARM64_REG_SP, SCRATCH + 0x8000)
+            end = base + 0x6E474
+            cpu.emu_start(base + 0x6E090, end, timeout=100000, count=20000)
+            compare("Windows lift reset branch completed", cpu.reg_read(reg.UC_ARM64_REG_PC), end, (case,))
+            compare("lift frame consumed", cpu.mem_read(FRAME_LIFT, 1)[0], 0, (case,))
+            compare("position hold cleared", tuple(cpu.mem_read(receiver + 0x70 + 2344, 3)), (0, 0, 0), (case,))
+            compare("lift-only report status", cpu.reg_read(reg.UC_ARM64_REG_W0), 0, (case,))
+            compare("unavailable angles after lift",
+                    struct.unpack("<2H", cpu.mem_read(prepared_report + 160, 4)), (0xFFFF, 0xFFFF), (case,))
+            compare("position receiver idle after lift",
+                    tuple(cpu.mem_read(prepared_report + offset, 1)[0] for offset in (176, 200, 201)),
+                    (7, 3, 3), (case,))
+    finally:
+        for callback in callbacks:
+            cpu.hook_del(callback)
+    print("Pen lift reset: Windows cleared position state and returned no sample on four lift-only frames")
 
 
 def check_pressure_block_boundaries(oracle: WindowsPenOracle, packets: list[bytes]) -> None:
@@ -687,6 +766,8 @@ def main() -> int:
         print(f"DFT header and bank extraction: {packet_count} packets matched")
         check_detection_routing(oracle, rng)
         check_registered_handlers(oracle)
+        check_lift_frames(oracle)
+        check_lift_reset(oracle)
         tuning = read_pen_tuning(args.dll)
         pressure_signals = check_fsk_pressure(WindowsFskOracle(args.dll), tuning)
         check_pressure_masks(oracle, rng, pressure_signals, tuning)
