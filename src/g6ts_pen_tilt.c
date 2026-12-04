@@ -10,6 +10,7 @@
 #define G6TS_ANGLE_ONE		((s64)BIT_ULL(G6TS_ANGLE_FRAC_BITS))
 #define G6TS_TILT_MAX		8000
 #define G6TS_ANGLE_PI		884279719003555LL
+#define G6TS_CARTESIAN_MAX	8999
 /* Q48 representations used by the standard azimuth approximation. */
 #define G6TS_AZ_QUARTER_PI	221069935902720LL
 #define G6TS_AZ_DEGREES		16127327755279947LL
@@ -67,19 +68,23 @@ static u64 g6ts_angle_ratio(unsigned __int128 a, unsigned __int128 b)
 	return ratio + (2 * a > b || (2 * a == b && (ratio & 1)));
 }
 
-static u64 g6ts_angle_sine(unsigned int angle)
+static s64 g6ts_sine_radians(s64 radians)
 {
-	s64 radians = div_u64(G6TS_ANGLE_PI * angle, 18000);
 	s64 square = g6ts_angle_mul(radians, radians);
 	s64 term = radians, result = radians;
 	unsigned int order;
 
-	/* Alternating sine series over 0..80 degrees. */
+	/* Alternating sine series over 0..90 degrees. */
 	for (order = 2; order <= 20 && term; order += 2) {
 		term = div_u64(g6ts_angle_mul(term, square), order * (order + 1));
 		result += (order & 2) ? -term : term;
 	}
 	return result;
+}
+
+static u64 g6ts_angle_sine(unsigned int angle)
+{
+	return g6ts_sine_radians(div_u64(G6TS_ANGLE_PI * angle, 18000));
 }
 
 static u16 g6ts_angle_tilt(unsigned __int128 x, unsigned __int128 y, u64 inverse)
@@ -202,4 +207,88 @@ bool g6ts_pen_tilt_from_ring(const s64 tip[G6TS_PEN_BANKS], const struct g6ts_pe
 		tip_inside &= g6ts_tilt_inside(tip[bank], lo, hi, tip_margin);
 	}
 	return (ring_inside || tip_inside) && g6ts_pen_polar_angles(difference, tuning, angles);
+}
+
+static s64 g6ts_report_degrees(unsigned int angle)
+{
+	u64 degrees = (u64)angle * G6TS_ANGLE_ONE;
+
+	return g6ts_tilt_round_f32(div_u64(degrees + 50, 100));
+}
+
+static void g6ts_report_sincos(s32 angle, s64 *sine, s64 *cosine)
+{
+	s64 degrees = g6ts_report_degrees(angle < 0 ? -angle : angle);
+	const s64 quarter = 90 * G6TS_ANGLE_ONE;
+	unsigned int quadrant;
+	s64 radians, sin_first, cos_first;
+
+	if (angle < 0)
+		degrees = 4 * quarter - degrees;
+	quadrant = div64_u64(degrees, quarter);
+	degrees -= quadrant * quarter;
+	radians = div_u64(g6ts_angle_mul(degrees, G6TS_ANGLE_PI), 180);
+	if (radians) {
+		sin_first = g6ts_sine_radians(radians);
+		cos_first = g6ts_sine_radians(G6TS_ANGLE_PI / 2 - radians);
+	} else {
+		sin_first = 0;
+		cos_first = G6TS_ANGLE_ONE;
+	}
+	*sine = quadrant & 1 ? cos_first : sin_first;
+	*cosine = quadrant & 1 ? sin_first : cos_first;
+	if (quadrant & 2)
+		*sine = -*sine;
+	if ((quadrant + 1) & 2)
+		*cosine = -*cosine;
+}
+
+static s16 g6ts_report_project_axis(s64 component, s64 sine, s64 cosine, s64 tilt_degrees)
+{
+	bool negative = component < 0;
+	s64 magnitude = negative ? -component : component;
+	s64 projected;
+	int low = 0, high = G6TS_CARTESIAN_MAX;
+
+	if (!magnitude)
+		return 0;
+	if (magnitude >= G6TS_ANGLE_ONE) {
+		low = (tilt_degrees * 100) >> G6TS_ANGLE_FRAC_BITS;
+		return negative ? -low : low;
+	}
+	projected = g6ts_angle_mul(magnitude, sine);
+	/* Compare tangents by cross multiplication to avoid division near 90 degrees. */
+	while (low < high) {
+		int mid = (low + high + 1) / 2;
+		s64 radians = div_u64(G6TS_ANGLE_PI * mid, 18000);
+		s64 a = g6ts_sine_radians(radians);
+		s64 b = g6ts_sine_radians(G6TS_ANGLE_PI / 2 - radians);
+
+		if ((__int128)a * cosine <= (__int128)b * projected)
+			low = mid;
+		else
+			high = mid - 1;
+	}
+	return negative ? -low : low;
+}
+
+void g6ts_pen_cartesian_tilt(const struct g6ts_pen_tilt *polar, bool swap, s16 *x, s16 *y)
+{
+	s64 tilt, radians, sine, cosine, az_sine, az_cosine;
+	unsigned int clamped = polar->tilt;
+
+	*x = 0;
+	*y = 0;
+	if (!polar->tilt || polar->tilt == G6TS_PEN_TILT_INVALID ||
+	    polar->azimuth == G6TS_PEN_TILT_INVALID)
+		return;
+	if (clamped > G6TS_CARTESIAN_MAX)
+		clamped = G6TS_CARTESIAN_MAX;
+	tilt = g6ts_report_degrees(clamped);
+	radians = div_u64(g6ts_angle_mul(tilt, G6TS_ANGLE_PI), 180);
+	sine = g6ts_sine_radians(radians);
+	cosine = g6ts_sine_radians(G6TS_ANGLE_PI / 2 - radians);
+	g6ts_report_sincos(36000 - (s32)polar->azimuth, &az_sine, &az_cosine);
+	*x = g6ts_report_project_axis(swap ? az_cosine : az_sine, sine, cosine, tilt);
+	*y = g6ts_report_project_axis(swap ? az_sine : az_cosine, sine, cosine, tilt);
 }

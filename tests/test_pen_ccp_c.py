@@ -20,10 +20,12 @@ from tools.inspect_pen_ccp import (
     position_tracking_inputs,
 )
 from tools.pen_hasta_prototype import (
-    FskTone, PEN_MODEL_GEOMETRY, PositionBaseline, PositionTracking, RingPosition, adjust_position_baseline,
+    FskTone, PEN_MODEL_GEOMETRY, PenReceiverSample, PositionBaseline, PositionTracking, PreparedPenSample,
+    RingPosition, adjust_position_baseline,
     calculate_standard_polar_tilt_azimuth, centroid_3pt_power, combine_hybrid_pressure_10bit,
     estimate_pressure_bank, estimate_provisional_ring_position, estimate_ring_position, pen_model_class,
-    position_peak_matches, pressure_symbol_confidence, scale_pen_antenna_centroid, scale_pressure_internal,
+    polar_to_cartesian_tilt_centideg, position_peak_matches, prepare_pen_report, prepare_pen_sample,
+    pressure_symbol_confidence, scale_pen_antenna_centroid, scale_pressure_internal,
     select_position_edge_mode, select_position_mode, select_pressure_refinement, standard_tilt_from_ring,
 )
 
@@ -89,6 +91,10 @@ static inline uint32_t int_sqrt64(uint64_t value)
 """,
     "math64.h": """
 #include <stdint.h>
+static inline uint64_t div64_u64(uint64_t numerator, uint64_t divisor)
+{
+    return numerator / divisor;
+}
 static inline uint64_t div_u64(uint64_t numerator, uint32_t divisor)
 {
     return numerator / divisor;
@@ -224,6 +230,40 @@ class Tilt(ct.Structure):
     _fields_ = [("tilt", ct.c_uint16), ("azimuth", ct.c_uint16)]
 
 
+class ReportSample(ct.Structure):
+    _fields_ = [
+        ("x", ct.c_int32), ("y", ct.c_int32), ("kind", ct.c_uint32),
+        ("button", ct.c_uint32), ("eraser_switch", ct.c_uint32), ("polar", Tilt),
+        ("pressure", ct.c_uint16), ("scan_time", ct.c_uint16),
+        ("contact_state", ct.c_uint8), ("status", ct.c_uint8),
+    ]
+
+
+class PreparedReport(ct.Structure):
+    _fields_ = [
+        ("x", ct.c_uint32), ("y", ct.c_uint32), ("polar", Tilt),
+        ("pressure", ct.c_uint16), ("scan_time", ct.c_uint16), ("flags", ct.c_uint8), ("status", ct.c_uint8),
+    ]
+
+
+class ReportState(ct.Structure):
+    _fields_ = [("previous", PreparedReport), ("last_scan", ct.c_uint16)]
+
+
+class ReportGeometry(ct.Structure):
+    _fields_ = [
+        ("x_max", ct.c_uint32), ("y_max", ct.c_uint32), ("orient", ct.c_bool), ("flip_x", ct.c_bool),
+        ("flip_y", ct.c_bool), ("swap_position", ct.c_bool), ("swap_tilt", ct.c_bool),
+    ]
+
+
+class PenReportEvent(ct.Structure):
+    _fields_ = [
+        ("x", ct.c_uint32), ("y", ct.c_uint32), ("pressure", ct.c_uint16),
+        ("tilt_x", ct.c_int16), ("tilt_y", ct.c_int16), ("flags", ct.c_uint8), ("scan_time", ct.c_uint16),
+    ]
+
+
 class PressureBank(ct.Structure):
     _fields_ = [("index", ct.c_uint16), ("peak", ct.c_uint8), ("present", ct.c_bool)]
 
@@ -310,7 +350,8 @@ class KernelPenCcpTests(unittest.TestCase):
         subprocess.run([
             *CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
             "-I", str(scratch), str(SRC / "g6ts_pen_ccp.c"), str(SRC / "g6ts_pen_position.c"),
-            str(SRC / "g6ts_pen_pressure.c"), str(SRC / "g6ts_pen_tilt.c"), "-o", str(library),
+            str(SRC / "g6ts_pen_pressure.c"), str(SRC / "g6ts_pen_tilt.c"),
+            str(SRC / "g6ts_pen_report.c"), "-o", str(library),
         ], check=True)
         cls.ccp = ct.CDLL(str(library))
         cls.ccp.g6ts_pen_ccp_parse.argtypes = [ct.c_void_p, ct.c_size_t, ct.POINTER(Frame)]
@@ -369,6 +410,15 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.POINTER(ct.c_uint8), ct.POINTER(TiltTuning), ct.POINTER(Tilt),
         ]
         cls.ccp.g6ts_pen_tilt_from_ring.restype = ct.c_bool
+        cls.ccp.g6ts_pen_cartesian_tilt.argtypes = [
+            ct.POINTER(Tilt), ct.c_bool, ct.POINTER(ct.c_int16), ct.POINTER(ct.c_int16),
+        ]
+        cls.ccp.g6ts_pen_cartesian_tilt.restype = None
+        cls.ccp.g6ts_pen_build_report.argtypes = [
+            ct.POINTER(ReportState), ct.POINTER(ReportSample), ct.c_uint8, ct.POINTER(ReportGeometry),
+            ct.POINTER(PenReportEvent),
+        ]
+        cls.ccp.g6ts_pen_build_report.restype = None
 
     def parse(self, data):
         buffer = ct.create_string_buffer(data)
@@ -973,3 +1023,66 @@ class KernelPenCcpTests(unittest.TestCase):
             self.assertIs(result, actual != (0xffff, 0xffff))
             accepted += result
         self.assertTrue(0 < accepted < 4096)
+
+    def cartesian_tilt(self, angles, swap):
+        tilt = Tilt(*angles)
+        x, y = ct.c_int16(), ct.c_int16()
+        self.ccp.g6ts_pen_cartesian_tilt(ct.byref(tilt), swap, ct.byref(x), ct.byref(y))
+        return x.value, y.value
+
+    def build_report(self, state, sample, mode, orientation, maxima, swap_tilt):
+        source = ReportSample(*sample.coordinates, sample.sample_kind, sample.button, sample.eraser_switch,
+                              Tilt(*sample.polar_tilt), sample.pressure, sample.scan_time,
+                              sample.contact_state, sample.status)
+        geometry = ReportGeometry(*maxima, orientation is not None, *(orientation or (False, False, False)),
+                                  swap_tilt)
+        report = PenReportEvent()
+        self.ccp.g6ts_pen_build_report(ct.byref(state), ct.byref(source), mode, ct.byref(geometry),
+                                       ct.byref(report))
+        return report
+
+    def test_kernel_cartesian_tilt_matches_replay(self):
+        rng = random.Random(0x6E498)
+        for case in range(8192):
+            angles = (rng.choice((0, 8999, 9000, 65535, rng.randrange(9000), rng.randrange(65536))),
+                      rng.choice((0, 9000, 18000, 27000, 36000, 65535, rng.randrange(65536))))
+            swap = bool(case & 1)
+            expected = polar_to_cartesian_tilt_centideg(*angles, swap_xy=swap)
+            actual = self.cartesian_tilt(angles, swap)
+            if angles[1] in (0, 9000, 18000, 27000, 36000):
+                self.assertLessEqual(max(abs(a - b) for a, b in zip(actual, expected)), 1,
+                                     f"cardinal tilt case {case}")
+            else:
+                self.assertEqual(actual, expected, f"Cartesian tilt case {case}")
+
+    def test_kernel_report_sequences_keep_scan_state_and_receiver_flags(self):
+        rng = random.Random(0xF610)
+        state = ReportState()
+        last_scan = 0
+        previous = PreparedPenSample((0, 0), 0, (0, 0), 0, 0, 0)
+        flags = set()
+        maxima = (27388, 18258)
+        for case in range(4096):
+            sample = PenReceiverSample(
+                (rng.randrange(-100, 28000), rng.randrange(-100, 19000)), rng.randrange(65536),
+                (rng.choice((65535, rng.randrange(8001))), rng.randrange(36001)),
+                (last_scan + rng.choice((-151, -150, -149, -1, 0, 1, 500, 65535))) & 65535,
+                rng.randrange(6), rng.randrange(4), rng.randrange(5), rng.randrange(3), rng.randrange(256),
+            )
+            mode = case % 4
+            orientation = None if case % 3 == 0 else tuple(bool(case & mask) for mask in (4, 8, 16))
+            swap = bool(case & 32)
+            expected = prepare_pen_sample(sample, previous, mode)
+            result = prepare_pen_report(expected.coordinates, expected.pressure, expected.polar_tilt,
+                                        expected.flags, expected.scan_time, last_scan,
+                                        swap_tilt_axes=swap, orientation=orientation, axis_maxima=maxima)
+            actual = self.build_report(state, sample, mode, orientation, maxima, swap)
+            self.assertEqual((actual.x, actual.y, actual.flags, actual.pressure, actual.scan_time),
+                             (result.x, result.y, result.flags, result.pressure, result.scan_time))
+            self.assertEqual((actual.tilt_x, actual.tilt_y), (result.x_tilt, result.y_tilt))
+            self.assertEqual((state.previous.status, state.previous.scan_time, state.last_scan),
+                             (expected.status, expected.scan_time, result.next_scan_time))
+            flags.add(actual.flags)
+            last_scan = result.next_scan_time
+            previous = expected
+        self.assertEqual(flags, {0, 1, 3, 5, 7, 9, 17, 25})

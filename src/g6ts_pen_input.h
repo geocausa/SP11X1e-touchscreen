@@ -21,6 +21,7 @@ struct g6ts_pen_report {
 	s16 tilt_x;
 	s16 tilt_y;
 	u8 flags;
+	u16 scan_time;
 };
 
 struct g6ts_pen_input {

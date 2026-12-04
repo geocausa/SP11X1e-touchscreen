@@ -33,4 +33,6 @@ bool g6ts_pen_tilt_from_ring(const s64 tip[G6TS_PEN_BANKS], const struct g6ts_pe
 			     const struct g6ts_pen_tilt_tuning *tuning,
 			     struct g6ts_pen_tilt *angles);
 
+void g6ts_pen_cartesian_tilt(const struct g6ts_pen_tilt *polar, bool swap, s16 *x, s16 *y);
+
 #endif

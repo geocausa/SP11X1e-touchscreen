@@ -16,7 +16,7 @@ decoded reports. The live receiver and companion features remain open.
 | Geometry | Feature 0x06 parsed, 46x68 accepted, physical resolution set | Other panels/geometries unsupported; orientation flags are recorded, not a general orientation transform |
 | Power management | OFF by default, asynchronous cold recovery; final Patch 8 cold-booted real `s2idle` + post-wake touch passed (`test7`, 147 ms post-exit init, +1,052 Heat frames, 0 resets); optional SLEEP/warm path | Repeated `s2idle` cycles and battery-draw measurements |
 | Firmware-decoded fallback pen (`Col07`, report 0x01) | No Linux decoding/input path | Descriptor-verified packet layout and live pen test in fallback mode |
-| Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | Kernel tip and ring fitting, polar tilt, frequency pressure and selected-carrier pressure decoding | Cartesian tilt for Linux input, alternate carrier paths, complete report assembly and live tests |
+| Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | Kernel tip and ring fitting, tilt, frequency pressure and selected-carrier pressure decoding. Report assembly from prepared receiver fields | Live receiver state and routing, alternate carrier paths and hardware tests |
 | Pen hover/pressure/tilt/barrel/eraser | Kernel input adapter tested with synthetic decoded samples | Live receiver output, caller-supplied panel geometry, live event and lifecycle validation |
 | Pen-aware palm rejection | Finger shape/bezel guards exist; no pen-driven rejection | Valid timestamped pen location/proximity and tested suppression policy |
 | Pen ID, battery, Bluetooth adaptation (`Col05`) | Offline pen ID assembly and preliminary battery parsing | Validate receiver data and battery on hardware, then evaluate host identity and BlueZ/HID integration |
@@ -144,8 +144,17 @@ checks the two panel margins and calculates polar tilt and azimuth in
 centidegrees. Tests exercise this path after raw HEAT position decoding.
 The installed Windows processor and ARM64 C runtime matched the kernel
 on 32,768 offsets, including 8,192 rounding-boundary cases, and 8,192
-prepared ring refits. Cartesian conversion and the live input path
-remain open.
+prepared ring refits. The kernel also projects those angles onto the
+Cartesian axes used by Linux.
+
+[`g6ts_pen_report.c`](../src/g6ts_pen_report.c) formats the caller's prepared
+receiver fields as a Linux pen report, including contact, barrel,
+eraser, pressure, tilt and scan-time state. The Linux input test sends
+its hover, contact and release reports through the input adapter.
+The installed Windows comparison covered 8,192 sequential reports and
+68,768 tilt projections. Report fields agreed except for 203
+cardinal-direction Cartesian projections that differed by one
+centidegree. Connecting live receiver state to this builder remains open.
 
 [`g6ts_pen_pressure.c`](../src/g6ts_pen_pressure.c) consumes the two banks
 of a type-11 pressure window. It reuses each bank's cached index when

@@ -549,8 +549,17 @@ python3 tools/check_pen_report_oracle.py /private/TouchPenProcessor0C83.dll
 The offline formatter matched 20,000 synthetic Windows reports, covering
 axis flips and swaps, pressure saturation, invalid tilt, and scan-time reset
 and wrap. The comparison supplies local trigonometric imports and project
-flags. It starts with already decoded samples. Linux event mapping and the
-accuracy of the decoded tilt on physical hardware remain open.
+flags. The kernel formatter also consumes prepared receiver fields and
+produces the structure used by the Linux input adapter. It tracks the
+raw and adjusted scan times per receiver. Linux event delivery uses the
+input adapter's event timestamps.
+
+With the installed ARM64 math runtime, the kernel formatter matched
+all fields except Cartesian tilt at exact cardinal azimuths. There
+were 192 one-centidegree differences in a sweep of 36,000 cardinal
+projections and 11 in 8,192 sequential prepared reports. All 32,768
+other tested projections matched exactly. Live reports and physical
+tilt remain to be verified.
 
 ---
 

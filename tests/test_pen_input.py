@@ -8,23 +8,15 @@ import subprocess
 import tempfile
 import unittest
 
+from tests.test_pen_ccp_c import HEADERS as CCP_HEADERS
+
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 CC = shlex.split(os.environ.get("HOSTCC") or "cc")
 
 HEADERS = {
-    "types.h": """
-#include <stdbool.h>
-#include <stdint.h>
-typedef uint8_t u8;
-typedef uint16_t u16;
-typedef int16_t s16;
-typedef uint32_t u32;
-""",
-    "errno.h": """
-#define EINVAL 22
-#define ENOMEM 12
-""",
+    **CCP_HEADERS,
+    "errno.h": CCP_HEADERS["errno.h"] + "#define ENOMEM 12\n",
     "minmax.h": """
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
 #define clamp_t(t, v, lo, hi) ((t)(v) < (t)(lo) ? (t)(lo) : min_t(t, v, hi))
@@ -112,6 +104,7 @@ FIXTURE = """
 #include <linux/errno.h>
 #include <linux/input.h>
 #include "g6ts_pen_input.h"
+#include "g6ts_pen_report.h"
 
 static void expect_event(const struct input_dev *dev, unsigned int index,
                          unsigned int type, unsigned int code, int value)
@@ -158,6 +151,12 @@ int main(void)
         .flags = G6TS_PEN_IN_RANGE,
     };
     const int xmax = 27389, ymax = 18259;
+    const struct g6ts_pen_report_geometry geometry = { .x_max = 27388, .y_max = 18258, .orient = true };
+    struct g6ts_pen_report_state state = { 0 };
+    struct g6ts_pen_sample sample = {
+        .x = 170, .y = 280, .kind = 1, .button = 2, .polar = { 3000, 0 },
+        .pressure = 780, .scan_time = 40,
+    };
 
     assert(g6ts_pen_input_configure(&pen, &dev, 0, ymax, 90, 91) == -EINVAL);
     assert(g6ts_pen_input_configure(&pen, &dev, xmax, ymax, 90, -1) == -EINVAL);
@@ -215,6 +214,25 @@ int main(void)
     g6ts_pen_input_release(&pen);
     expect_release(&dev, BTN_TOOL_PEN);
     assert(dev.count == 7 && !pen.active_tool);
+
+    dev.count = 0;
+    g6ts_pen_build_report(&state, &sample, 0, &geometry, &report);
+    g6ts_pen_input_report(&pen, &report);
+    expect_sample(&dev, 0, BTN_TOOL_PEN, 0, 1, 170, 280, 0, 0, 0);
+
+    dev.count = 0;
+    sample.contact_state = 1;
+    g6ts_pen_build_report(&state, &sample, 0, &geometry, &report);
+    g6ts_pen_input_report(&pen, &report);
+    expect_sample(&dev, 0, BTN_TOOL_PEN, 1, 1, 170, 280, 780, 0, 3000);
+    assert(report.scan_time == 41);
+
+    dev.count = 0;
+    sample.kind = 0;
+    g6ts_pen_build_report(&state, &sample, 0, &geometry, &report);
+    g6ts_pen_input_report(&pen, &report);
+    expect_release(&dev, BTN_TOOL_PEN);
+    assert(dev.count == 7 && !pen.active_tool && state.last_scan == 0);
     return 0;
 }
 """
@@ -236,7 +254,9 @@ class LinuxPenInputTests(unittest.TestCase):
                 [
                     *CC, "-std=c11", "-Wall", "-Wextra", "-Werror",
                     "-I", str(scratch), "-I", str(SRC),
-                    str(SRC / "g6ts_pen_input.c"), str(fixture), "-o", str(executable),
+                    *(str(SRC / name) for name in ("g6ts_pen_input.c", "g6ts_pen_report.c", "g6ts_pen_tilt.c",
+                                                   "g6ts_pen_position.c", "g6ts_pen_ccp.c")),
+                    str(fixture), "-o", str(executable),
                 ],
                 [str(executable)],
             )
