@@ -1,0 +1,88 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef _G6TS_PEN_CCP_H
+#define _G6TS_PEN_CCP_H
+
+#include <linux/types.h>
+
+#define G6TS_PEN_BANKS			2
+#define G6TS_PEN_ANTENNAS_PER_ROW	9
+#define G6TS_PEN_CHIPS			9
+
+enum g6ts_pen_ccp_result {
+	G6TS_PEN_CCP_NONE,
+	G6TS_PEN_CCP_POSITION,
+	G6TS_PEN_CCP_LIFT,
+};
+
+enum g6ts_pen_position_evidence {
+	G6TS_PEN_PRIMARY_PRESENT	= 0x01,
+	G6TS_PEN_SECONDARY_PRESENT	= 0x02,
+	G6TS_PEN_PRIMARY_REJECTED	= 0x04,
+	G6TS_PEN_SECONDARY_REJECTED	= 0x08,
+	G6TS_PEN_REFRESH_HOLD		= 0x10,
+	G6TS_PEN_KEEP_SECONDARY		= 0x20,
+};
+
+struct g6ts_pen_ccp_frame {
+	const u8 *banks[G6TS_PEN_BANKS];
+	u32 timestamp;
+	u16 status;
+	u8 bins;
+	u8 window;
+	u8 window_type;
+	u8 receiver_state;
+	u8 primary_rows[G6TS_PEN_BANKS];
+	u8 secondary_rows[G6TS_PEN_BANKS];
+	u8 evidence[G6TS_PEN_BANKS];
+	u8 chip;
+	u8 ring_code;
+	bool limits_present;
+	u8 low[G6TS_PEN_BANKS];
+	u8 high[G6TS_PEN_BANKS];
+};
+
+struct g6ts_pen_dft_row {
+	u32 frequency;
+	u32 power;
+	s16 real[G6TS_PEN_ANTENNAS_PER_ROW];
+	s16 imaginary[G6TS_PEN_ANTENNAS_PER_ROW];
+	s8 first;
+	s8 last;
+	s8 peak;
+	s8 trailing;
+};
+
+enum g6ts_pen_ring_status {
+	G6TS_PEN_RING_UNKNOWN,
+	G6TS_PEN_RING_UNAVAILABLE,
+	G6TS_PEN_RING_AVAILABLE,
+};
+
+struct g6ts_pen_ccp_tracker {
+	u16 known_chips;
+	u8 ring_codes[G6TS_PEN_CHIPS];
+	u8 hold[G6TS_PEN_BANKS];
+};
+
+/*
+ * Parse the records after the seven-byte CapImg 0xff00 section header.
+ * A position frame borrows its banks from data. Consume them before reuse
+ * of the receive buffer. The frame is cleared for all other results.
+ */
+int g6ts_pen_ccp_parse(const u8 *data, size_t len,
+		       struct g6ts_pen_ccp_frame *frame);
+int g6ts_pen_ccp_read_row(const struct g6ts_pen_ccp_frame *frame,
+			  unsigned int bank, unsigned int bin,
+			  struct g6ts_pen_dft_row *row);
+
+/*
+ * Track successive parsed position frames on one receiver. Reset the
+ * history at lift, transport loss and resume before processing new frames.
+ */
+void g6ts_pen_ccp_reset(struct g6ts_pen_ccp_tracker *tracker);
+enum g6ts_pen_ring_status
+g6ts_pen_ccp_track(struct g6ts_pen_ccp_tracker *tracker,
+		   const struct g6ts_pen_ccp_frame *frame,
+		   u8 evidence[G6TS_PEN_BANKS]);
+
+#endif
