@@ -290,7 +290,8 @@ def adjust_position_baseline(
     real, imaginary = list(row.real), list(row.imaginary)
     powers, measured = list(row.powers), list(row.measured_powers)
 
-    if low + radius <= antenna <= high - radius:
+    clipped = low <= antenna < low + radius or high - radius < antenna <= high
+    if not clipped:
         if not 0 <= first < last < 9:
             raise ValueError("position baseline ends are outside the row")
         real_baseline, imaginary_baseline = float(real[first]), float(imaginary[first])

@@ -124,9 +124,13 @@ agreement, selects the initial tip or ring state and produces the provisional
 ring estimate in fixed-point antenna units. The host test exercises 768
 wire-format frames through the kernel parser and this preparation stage. The
 local tuning exporter supplies the gain encodings needed by the integer
-implementation. The parser, preparation stage and input adapter build
+implementation. The same source conditions selected rows for the later
+centroid fit using caller-supplied centers and edge anchors. The host
+test checks 4,096 rows, and a comparison with the installed Windows
+processor matched the complex residuals and both power arrays in 16,384
+synthetic rows. The parser, position processing and input adapter build
 against both ARM64 Surface kernel trees. Live routing and the conditioned
-position fit remain open.
+centroid calculation remain open.
 
 [`g6ts_pen_input.c`](../src/g6ts_pen_input.c) maps decoded samples to a
 separate direct-input pen device. The caller supplies the oriented panel

@@ -13,6 +13,8 @@
 #define G6TS_F32_FRACTION_MASK	0x7fffff
 #define G6TS_F32_MAX_GAIN	0x4f800000 /* 2^32 */
 #define G6TS_RING_FRACTION_BITS	32
+#define G6TS_BASELINE_FRACTION_BITS	55
+#define G6TS_BASELINE_ONE	BIT_ULL(G6TS_BASELINE_FRACTION_BITS)
 
 static u32 g6ts_pen_power(s16 real, s16 imaginary)
 {
@@ -264,5 +266,171 @@ int g6ts_pen_prepare_position(const struct g6ts_pen_ccp_frame *frame,
 		}
 	}
 	position->ring_valid = true;
+	return 0;
+}
+
+/*
+ * The linear fit uses binary64 arithmetic. The largest exact intermediate
+ * needs fewer than 73 bits in Q55. Q55 also represents the least significant
+ * bit of the smallest nonzero step (1 / 6) after binary64 rounding.
+ */
+static __int128 g6ts_pen_round_baseline(__int128 value)
+{
+	unsigned __int128 magnitude;
+	u64 significand, remainder, half;
+	unsigned int shift;
+	bool negative;
+	u64 high;
+	int bits;
+
+	negative = value < 0;
+	magnitude = negative ? -value : value;
+	high = magnitude >> 64;
+	bits = high ? fls64(high) + 64 : fls64(magnitude);
+	if (bits <= 53)
+		return value;
+	shift = bits - 53;
+	significand = magnitude >> shift;
+	half = 1ULL << (shift - 1);
+	remainder = (u64)magnitude & ((half << 1) - 1);
+	significand += remainder > half || (remainder == half && (significand & 1));
+	value = (__int128)significand << shift;
+	return negative ? -value : value;
+}
+
+static __int128 g6ts_pen_baseline_step(int delta, unsigned int span)
+{
+	unsigned int magnitude = abs(delta);
+	u32 remainder;
+	u64 significand;
+	int exponent, shift;
+	__int128 step;
+
+	if (!delta)
+		return 0;
+	exponent = fls(magnitude) - fls(span);
+	if (exponent >= 0 ? magnitude < (span << exponent) :
+			    (magnitude << -exponent) < span)
+		exponent--;
+	shift = 52 - exponent;
+	significand = div_u64_rem((u64)magnitude << shift, span, &remainder);
+	significand += 2 * remainder > span ||
+		       (2 * remainder == span && (significand & 1));
+	step = (__int128)significand << (G6TS_BASELINE_FRACTION_BITS - shift);
+	return delta < 0 ? -step : step;
+}
+
+static s16 g6ts_pen_linear_residual(s16 sample, __int128 baseline)
+{
+	__int128 difference = g6ts_pen_round_baseline((__int128)sample * G6TS_BASELINE_ONE -
+						      baseline);
+	bool negative = difference < 0;
+	int rounded;
+
+	if (negative)
+		difference = -difference;
+	difference = g6ts_pen_round_baseline(difference + G6TS_BASELINE_ONE / 2);
+	rounded = difference >> G6TS_BASELINE_FRACTION_BITS;
+	return negative ? (s16)-rounded : (s16)rounded;
+}
+
+static void g6ts_pen_linear_baseline(struct g6ts_pen_dft_row *row,
+				     struct g6ts_pen_position_row *power,
+				     int first, int last)
+{
+	__int128 real = (__int128)row->real[first] * G6TS_BASELINE_ONE;
+	__int128 imaginary = (__int128)row->imaginary[first] * G6TS_BASELINE_ONE;
+	__int128 real_step = g6ts_pen_baseline_step(row->real[last] - row->real[first],
+						   last - first);
+	__int128 imaginary_step = g6ts_pen_baseline_step(row->imaginary[last] -
+							row->imaginary[first], last - first);
+	int index;
+
+	for (index = 0; index < G6TS_PEN_ANTENNAS_PER_ROW; index++) {
+		if (first < index && index < last) {
+			real = g6ts_pen_round_baseline(real + real_step);
+			imaginary = g6ts_pen_round_baseline(imaginary + imaginary_step);
+			row->real[index] = g6ts_pen_linear_residual(row->real[index], real);
+			row->imaginary[index] =
+				g6ts_pen_linear_residual(row->imaginary[index], imaginary);
+		} else {
+			row->real[index] = 0;
+			row->imaginary[index] = 0;
+		}
+		power->measured[index] = g6ts_pen_power(row->real[index], row->imaginary[index]);
+		power->corrected[index] = power->measured[index];
+	}
+}
+
+static void g6ts_pen_fixed_baseline(struct g6ts_pen_dft_row *row,
+				    struct g6ts_pen_position_row *power,
+				    int first, int last, int reference)
+{
+	s16 real = row->real[reference], imaginary = row->imaginary[reference];
+	int index;
+
+	for (index = 0; index < G6TS_PEN_ANTENNAS_PER_ROW; index++) {
+		if (first < index && index < last) {
+			row->real[index] -= real;
+			row->imaginary[index] -= imaginary;
+			power->measured[index] =
+				g6ts_pen_power(row->real[index], row->imaginary[index]);
+			power->corrected[index] = power->measured[index];
+		} else if (index != first) {
+			power->corrected[index] = 0;
+			power->measured[index] = 0;
+		}
+	}
+}
+
+static void g6ts_pen_edge_baseline(struct g6ts_pen_dft_row *row,
+				   struct g6ts_pen_position_row *power, int reference)
+{
+	s16 real = row->real[reference], imaginary = row->imaginary[reference];
+	int index;
+
+	for (index = 0; index < G6TS_PEN_ANTENNAS_PER_ROW; index++) {
+		if (power->measured[index]) {
+			row->real[index] -= real;
+			row->imaginary[index] -= imaginary;
+			power->measured[index] = g6ts_pen_power(row->real[index],
+								row->imaginary[index]);
+		}
+		power->corrected[index] = power->measured[index];
+	}
+}
+
+int g6ts_pen_subtract_baseline(struct g6ts_pen_dft_row *row,
+			       struct g6ts_pen_position_row *power,
+			       const struct g6ts_pen_position_baseline *baseline)
+{
+	int radius = baseline->secondary ? 4 : 3;
+	int center = baseline->secondary ? 4 : baseline->center;
+	int first = center - radius, last = center + radius;
+	int antenna = row->peak + center - 4;
+	int anchor = baseline->anchor, low = baseline->low, high = baseline->high;
+	int distance = radius - 1;
+	u8 below = anchor - distance, above = anchor + distance;
+	bool near_low = low <= anchor && anchor <= low + 1;
+	bool near_high = high - 1 <= anchor && anchor <= high;
+	bool clipped = (low <= antenna && antenna < low + radius) ||
+		       (high - radius < antenna && antenna <= high);
+	int reference;
+
+	if (low > high || center >= G6TS_PEN_ANTENNAS_PER_ROW)
+		return -EINVAL;
+	if (!clipped) {
+		if (first < 0 || last >= G6TS_PEN_ANTENNAS_PER_ROW)
+			return -EINVAL;
+		g6ts_pen_linear_baseline(row, power, first, last);
+	} else if (below == low || below == high || above == low || above == high) {
+		if (first < 0 || last >= G6TS_PEN_ANTENNAS_PER_ROW)
+			return -EINVAL;
+		reference = below == low || below == high ? last : first;
+		g6ts_pen_fixed_baseline(row, power, first, last, reference);
+	} else if (near_low || near_high) {
+		reference = near_low != baseline->flip_edges ? 7 : 1;
+		g6ts_pen_edge_baseline(row, power, reference);
+	}
 	return 0;
 }

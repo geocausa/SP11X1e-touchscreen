@@ -791,6 +791,33 @@ def check_edge_baselines(
     compare_ring_position(signal, ring_powers, ring_measured, peaks[2:], ranges, allow_edge, case, ring_conditioned)
 
 
+def check_shifted_baseline_centers(signal: WindowsSignalOracle) -> None:
+    rng = random.Random(0x32B00)
+    limits = (0, 45), (3, 67)
+    for case in range(512):
+        centers = tuple(rng.randrange(3, 6) for _ in limits)
+        flips = bool(case & 1), bool(case & 2)
+        rows, peaks = [], []
+        for axis in range(4):
+            low, high = limits[axis % 2]
+            peak = rng.choice((low, low + 1, low + 2, 20, high - 2, high - 1, high))
+            real = tuple(rng.randint(-32768, 32767) for _ in range(9))
+            imaginary = tuple(rng.randint(-32768, 32767) for _ in range(9))
+            powers = tuple(r * r + i * i for r, i in zip(real, imaginary))
+            measured = tuple(power if low <= peak - 4 + index <= high else 0
+                             for index, power in enumerate(powers))
+            rows.append(PositionBaseline(real, imaginary, powers, measured))
+            peaks.append(peak)
+        actual = signal.position_baselines(rows, (0, 0, 1, 1), peaks, centers, peaks,
+                                           limits[0] + limits[1], flips)
+        for axis, row in enumerate(rows):
+            bank = axis % 2
+            expected = adjust_position_baseline(row, peaks[axis], centers[bank], peaks[axis], limits[bank],
+                                                secondary=axis >= 2, flip_edges=flips[bank])
+            compare("baseline with shifted centers", actual[axis], expected, (case, axis))
+    print("Position baseline with shifted centers: 2,048 synthetic rows matched")
+
+
 def check_pressure_masks(
     oracle: WindowsPenOracle, rng: random.Random, pressure_signals: list[PressureSignal], tuning: bytes,
 ) -> None:
@@ -992,10 +1019,12 @@ def main() -> int:
         panel_config = read_position_panel_config(args.dll)
         receiver_config = read_position_receiver_config(args.dll)
         check_position_tracking_from_wire(oracle, panel_config, receiver_config)
-        check_position_rows(oracle, WindowsSignalOracle(args.dll), WindowsReportOracle(args.dll), rng,
+        signal = WindowsSignalOracle(args.dll)
+        check_position_rows(oracle, signal, WindowsReportOracle(args.dll), rng,
                             receiver_config, read_position_edge_gains(args.dll),
                             read_position_edge_thresholds(args.dll),
                             panel_config)
+        check_shifted_baseline_centers(signal)
         check_disabled_position_edge_gate(oracle, panel_config)
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")

@@ -16,8 +16,8 @@ import unittest
 
 from tools.inspect_pen_ccp import DFT_BIN, parse_vendor, position_inputs_from_records, position_tracking_inputs
 from tools.pen_hasta_prototype import (
-    PositionTracking, estimate_provisional_ring_position, position_peak_matches, select_position_edge_mode,
-    select_position_mode,
+    PositionBaseline, PositionTracking, adjust_position_baseline, estimate_provisional_ring_position,
+    position_peak_matches, select_position_edge_mode, select_position_mode,
 )
 
 
@@ -45,6 +45,7 @@ typedef int64_t s64;
     "limits.h": "#include <stdint.h>\n#define U32_MAX UINT32_MAX\n",
     "bitops.h": """
 #include <stdint.h>
+#define BIT_ULL(n) (1ULL << (n))
 static inline int fls(unsigned int value)
 {
     return value ? 32 - __builtin_clz(value) : 0;
@@ -79,6 +80,11 @@ static inline uint32_t int_sqrt64(uint64_t value)
 """,
     "math64.h": """
 #include <stdint.h>
+static inline uint64_t div_u64_rem(uint64_t numerator, uint32_t divisor, uint32_t *remainder)
+{
+    *remainder = numerator % divisor;
+    return numerator / divisor;
+}
 static inline uint64_t div64_u64_rem(uint64_t numerator, uint64_t divisor, uint64_t *remainder)
 {
     *remainder = numerator % divisor;
@@ -155,6 +161,17 @@ class PositionRow(ct.Structure):
     ]
 
 
+class Baseline(ct.Structure):
+    _fields_ = [
+        ("center", ct.c_uint8),
+        ("anchor", ct.c_uint8),
+        ("low", ct.c_uint8),
+        ("high", ct.c_uint8),
+        ("secondary", ct.c_bool),
+        ("flip_edges", ct.c_bool),
+    ]
+
+
 class Position(ct.Structure):
     _fields_ = [
         ("primary", PositionRow * 2),
@@ -222,6 +239,10 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.POINTER(Frame), ct.POINTER(PositionTuning), ct.c_int, ct.POINTER(ct.c_uint8), ct.POINTER(Position),
         ]
         cls.ccp.g6ts_pen_prepare_position.restype = ct.c_int
+        cls.ccp.g6ts_pen_subtract_baseline.argtypes = [
+            ct.POINTER(Row), ct.POINTER(PositionRow), ct.POINTER(Baseline),
+        ]
+        cls.ccp.g6ts_pen_subtract_baseline.restype = ct.c_int
 
     def parse(self, data):
         buffer = ct.create_string_buffer(data)
@@ -428,3 +449,40 @@ class KernelPenCcpTests(unittest.TestCase):
                                  if ring is not None else (0, 0))
                 outcomes.add(state)
         self.assertEqual(outcomes, {1, 2, 5, 6})
+
+    def baseline(self, row, peak, center, anchor, limits, secondary, flip_edges):
+        raw, powers = Row(), PositionRow()
+        raw.real[:], raw.imaginary[:] = row.real, row.imaginary
+        raw.antennas[2] = peak
+        powers.corrected[:], powers.measured[:] = row.powers, row.measured_powers
+        baseline = Baseline(center, anchor, *limits, secondary, flip_edges)
+        result = self.ccp.g6ts_pen_subtract_baseline(ct.byref(raw), ct.byref(powers), ct.byref(baseline))
+        return result, PositionBaseline(tuple(raw.real), tuple(raw.imaginary),
+                                        tuple(powers.corrected), tuple(powers.measured))
+
+    def test_kernel_baseline_matches_replay(self):
+        rng = random.Random(0x32B00)
+        limits = (0, 45)
+        paths = ((20, 20), (2, 2), (43, 43), (0, 0), (45, 45), (0, 105),
+                 (1, 1), (44, 44), (0, 255), (47, 47))
+        for case in range(4096):
+            peak, anchor = paths[case % len(paths)]
+            cycle = case // len(paths)
+            secondary, flip_edges = bool(cycle & 1), bool(cycle & 2)
+            center = (3, 4, 5)[cycle // 4 % 3]
+            real = tuple(rng.randint(-32768, 32767) for _ in range(9))
+            imaginary = tuple(rng.randint(-32768, 32767) for _ in range(9))
+            if case % 7 == 0:
+                # A /6 step can move an exact midpoint off a half-integer.
+                real = (0, 1, 0, 0, 1, 0, 0, 0, 0)
+                imaginary = (0, 10, 0, 0, 1, 0, 0, -7, 0)
+            powers = tuple(r * r + i * i for r, i in zip(real, imaginary))
+            measured = tuple(power if 0 <= peak + index - 4 <= 45 else 0
+                             for index, power in enumerate(powers))
+            row = PositionBaseline(real, imaginary, powers, measured)
+            expected = adjust_position_baseline(row, peak, center, anchor, limits,
+                                                secondary=secondary, flip_edges=flip_edges)
+            self.assertEqual(self.baseline(row, peak, center, anchor, limits, secondary, flip_edges),
+                             (0, expected), f"baseline case {case}")
+        self.assertEqual(self.baseline(row, 20, 2, 20, limits, False, False), (-errno.EINVAL, row))
+        self.assertEqual(self.baseline(row, 20, 4, 20, limits[::-1], False, False), (-errno.EINVAL, row))

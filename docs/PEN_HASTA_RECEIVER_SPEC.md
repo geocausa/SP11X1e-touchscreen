@@ -342,16 +342,23 @@ original parser through mode selection and corrected powers.
 
 With the prepared tracking flags and antenna centers supplied, the position
 receiver removes the complex baseline before estimating the tip position.
-An interior fit subtracts a line between the two outer samples. Near a
-boundary, the receiver may subtract the far endpoint over the fit interval
-or use a fixed in-panel reference for the nonzero measured samples. Primary
-rows use a three-antenna radius and secondary rows use four. The receiver
-rounds each real and imaginary residual independently before recomputing
+The linear fit subtracts a line between the two outer samples. Inside the
+usable antenna range, a center within one fit radius of a boundary selects
+the edge path. That path may subtract the far endpoint over the fit
+interval or use a fixed in-panel reference for the nonzero measured
+samples. A center displaced past the boundary still uses the linear fit.
+Primary rows use a three-antenna radius and secondary rows use four. The
+receiver rounds each real and imaginary residual independently before recomputing
 power. The oracle matched the conditioned complex rows, both power arrays,
 and the resulting standard tip centroids on those same 128 edge wire
 frames. It also matched pre-orientation panel units for the nonnegative
 centroids. The test supplies both antenna-bank flags and exercises both
 edge directions, four model classes, and two standard centroid modes.
+An additional oracle check covers 2,048 prepared rows with shifted centers.
+The kernel implementation uses integer arithmetic to preserve the
+binary64 interpolation and residual rounding at half-sample boundaries.
+It produces the residual complex samples and both power arrays for the
+later centroid stage.
 
 To enable edge correction in capture replay, extract tuning JSON with
 `tools/read_pen_tuning.py` and supply the known Windows edge mode for the

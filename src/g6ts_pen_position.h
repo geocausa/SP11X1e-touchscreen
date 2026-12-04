@@ -29,6 +29,15 @@ struct g6ts_pen_position_row {
 	s8 peak;
 };
 
+struct g6ts_pen_position_baseline {
+	u8 center;
+	u8 anchor;
+	u8 low;
+	u8 high;
+	bool secondary;
+	bool flip_edges;
+};
+
 struct g6ts_pen_position {
 	struct g6ts_pen_position_row primary[G6TS_PEN_BANKS];
 	struct g6ts_pen_position_row secondary[G6TS_PEN_BANKS];
@@ -49,5 +58,10 @@ int g6ts_pen_prepare_position(const struct g6ts_pen_ccp_frame *frame,
 			      enum g6ts_pen_ring_status ring,
 			      const u8 evidence[G6TS_PEN_BANKS],
 			      struct g6ts_pen_position *position);
+
+/* Apply the baseline to a selected row and its prepared power arrays. */
+int g6ts_pen_subtract_baseline(struct g6ts_pen_dft_row *row,
+			       struct g6ts_pen_position_row *power,
+			       const struct g6ts_pen_position_baseline *baseline);
 
 #endif
