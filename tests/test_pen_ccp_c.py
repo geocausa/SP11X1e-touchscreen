@@ -176,6 +176,25 @@ class Stream(ct.Structure):
     ]
 
 
+class Lifecycle(ct.Structure):
+    _fields_ = [("loss", ct.c_uint32), ("suspension", ct.c_uint32), ("phase", ct.c_int)]
+
+
+class LifecycleTiming(ct.Structure):
+    _fields_ = [
+        ("ink_loss", ct.c_uint8), ("hover_loss", ct.c_uint8), ("alternate_loss", ct.c_uint8),
+        ("suspension", ct.c_uint8), ("alternate_suspension", ct.c_uint8),
+    ]
+
+
+class LifecycleSample(ct.Structure):
+    _fields_ = [
+        ("mode", ct.c_uint32), ("proximity_mode", ct.c_uint32), ("role", ct.c_uint8),
+        ("frame_kind", ct.c_uint8), ("position", ct.c_uint8), ("qualifier", ct.c_uint8),
+        ("alternate", ct.c_bool), ("proximity", ct.c_bool), ("restrict", ct.c_bool), ("motion", ct.c_bool),
+    ]
+
+
 class PositionTuning(ct.Structure):
     _fields_ = [
         ("upper_threshold", ct.c_uint32),
@@ -365,7 +384,8 @@ class KernelPenCcpTests(unittest.TestCase):
             *CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
             "-I", str(scratch), str(SRC / "g6ts_pen_ccp.c"), str(SRC / "g6ts_pen_position.c"),
             str(SRC / "g6ts_pen_pressure.c"), str(SRC / "g6ts_pen_tilt.c"),
-            str(SRC / "g6ts_pen_report.c"), str(SRC / "g6ts_pen_stream.c"), "-o", str(library),
+            str(SRC / "g6ts_pen_report.c"), str(SRC / "g6ts_pen_stream.c"),
+            str(SRC / "g6ts_pen_lifecycle.c"), "-o", str(library),
         ], check=True)
         cls.ccp = ct.CDLL(str(library))
         cls.ccp.g6ts_pen_ccp_parse.argtypes = [ct.c_void_p, ct.c_size_t, ct.POINTER(Frame)]
@@ -437,6 +457,10 @@ class KernelPenCcpTests(unittest.TestCase):
         cls.ccp.g6ts_pen_stream_ingest.restype = ct.c_int
         cls.ccp.g6ts_pen_stream_reset.argtypes = [ct.POINTER(Stream)]
         cls.ccp.g6ts_pen_stream_reset.restype = None
+        cls.ccp.g6ts_pen_lifecycle_update.argtypes = [
+            ct.POINTER(Lifecycle), ct.POINTER(LifecycleTiming), ct.POINTER(LifecycleSample),
+        ]
+        cls.ccp.g6ts_pen_lifecycle_update.restype = ct.c_bool
 
     def parse(self, data):
         buffer = ct.create_string_buffer(data)
@@ -1143,3 +1167,31 @@ class KernelPenCcpTests(unittest.TestCase):
         self.assertEqual(state.malformed_reports, 3)
         self.ccp.g6ts_pen_stream_reset(ct.byref(state))
         self.assertEqual(state.malformed_reports, 3)
+
+    def lifecycle_update(self, state, timing, sample):
+        present = self.ccp.g6ts_pen_lifecycle_update(
+            ct.byref(state), ct.byref(LifecycleTiming(*timing)), ct.byref(LifecycleSample(*sample)),
+        )
+        return state.phase, state.loss, state.suspension, present
+
+    def test_kernel_lifecycle_debounces_ink_loss_and_lift(self):
+        state = Lifecycle()
+        timing = (2, 3, 4, 3, 5)
+        seq = (
+            (0, True, 0, False, True, (1, 0, 0, True)),
+            (1, True, 0, False, True, (3, 0, 0, True)),
+            (1, True, 0, False, True, (2, 0, 0, True)),
+            (2, True, 0, False, True, (5, 0, 1, True)),
+            (2, True, 0, False, True, (5, 0, 2, True)),
+            (2, True, 0, False, True, (1, 0, 3, True)),
+            (0, False, 0, False, False, (1, 1, 3, False)),
+            (0, True, 5, True, True, (1, 2, 3, False)),
+            (0, True, 0, False, False, (0, 3, 3, False)),
+            (0, True, 8, False, True, (0, 3, 3, False)),
+            (0, True, 0, False, True, (1, 0, 3, True)),
+            (1, True, 0, False, True, (3, 0, 3, True)),
+            (1, True, 7, False, True, (0, 0, 3, False)),
+        )
+        for position, near, role, restrict, motion, expected in seq:
+            self.assertEqual(self.lifecycle_update(state, timing,
+                             (1, 0, role, 6, position, 0, False, near, restrict, motion)), expected)

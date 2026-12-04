@@ -561,6 +561,26 @@ projections and 11 in 8,192 sequential prepared reports. All 32,768
 other tested projections matched exactly. Live reports and physical
 tilt remain to be verified.
 
+### 4.4 Pen lifecycle
+
+The installed receiver tracks six phases internally, including separate
+ink entry, suspension and return-to-hover phases. The gate before the
+transition routine uses prepared proximity, a position qualifier, the
+receiver role and the result of a separate movement check. A lift role
+returns the phase to waiting. An idle role clears proximity and can advance
+the loss counter while a pen phase is active. The pressure role can request
+ink from hover under its own qualification rule.
+
+The kernel reproduces these phase and counter transitions from prepared
+receiver fields. The local tuning exporter supplies five frame-count
+limits under `standard_lifecycle_timing`. The native initializer reaches
+those bytes through the OLED project configuration. Tests against the
+installed processor matched 53,760 prepared input cases and 16,384
+sequential cases using the installed timing without injected resets.
+The comparison supplies the same movement-check result to both
+implementations. Construction of those prepared fields from live
+windows and the final report dispatch still need receiver integration.
+
 ---
 
 ## 5. Pressure Receiver: Frequency Interpolation + Hybrid 10-bit Refinement

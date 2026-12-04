@@ -161,6 +161,13 @@ The installed Windows comparison covered 8,192 sequential reports and
 cardinal-direction Cartesian projections that differed by one
 centidegree. Connecting live receiver state to this builder remains open.
 
+[`g6ts_pen_lifecycle.c`](../src/g6ts_pen_lifecycle.c) handles the prepared
+proximity gate, six receiver phases, and the loss and suspension counters.
+The installed Windows receiver matched 53,760 prepared inputs and 16,384
+sequential updates. The tests supply the movement-check result. Live
+movement qualification, contact and tool field construction, and report
+dispatch remain open.
+
 [`g6ts_pen_pressure.c`](../src/g6ts_pen_pressure.c) consumes the two banks
 of a type-11 pressure window. It reuses each bank's cached index when
 usable bins disappear, merges the two estimates and identifies when to

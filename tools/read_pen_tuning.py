@@ -25,6 +25,8 @@ POSITION_RECEIVER_CONFIG = 0x2224
 POSITION_MODEL_STRIDE = 300
 POSITION_EDGE_GAINS = 0x5D0
 POSITION_EDGE_THRESHOLDS = 0x5A0
+PEN_LIFECYCLE_TIMING = 0x708
+PEN_LIFECYCLE_NAMES = ("ink_loss", "hover_loss", "alternate_loss", "suspension", "alternate_suspension")
 ROLE_TABLES = {0: (0xEC, 1), 1: (0xB4, 2), 2: (0xD0, 2), 4: (0x04, 8), 5: (0x68, 6)}
 TUNING_FIELDS = {
     "fsk_power_gain": 248,
@@ -51,6 +53,10 @@ def _read_project_fields(dll: Path, start: int, length: int) -> bytes:
 
 def read_pen_tuning(dll: Path) -> bytes:
     return _read_project_fields(dll, TUNING_OFFSET, TUNING_LENGTH)
+
+
+def read_pen_lifecycle_timing(dll: Path) -> tuple[int, ...]:
+    return tuple(_read_project_fields(dll, PEN_LIFECYCLE_TIMING, len(PEN_LIFECYCLE_NAMES)))
 
 
 def read_position_receiver_config(dll: Path) -> bytes:
@@ -193,6 +199,7 @@ def main() -> int:
                 model: dict(enumerate(modes)) for model, modes in enumerate(exponent_bits)},
             "standard_tilt_margins": dict(zip(("ring", "tip"), margins)),
             "standard_tilt_bits": tilt_bits,
+            "standard_lifecycle_timing": dict(zip(PEN_LIFECYCLE_NAMES, read_pen_lifecycle_timing(args.dll))),
             "position_edge_gains_by_mode": dict(enumerate(edge_gains)),
             "position_edge_gain_bits_by_mode": dict(enumerate(edge_gain_bits)),
             "position_edge_thresholds": {"upper": upper_edge_threshold, "lower": lower_edge_threshold},
