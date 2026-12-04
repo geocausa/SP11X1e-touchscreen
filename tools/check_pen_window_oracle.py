@@ -22,9 +22,10 @@ from tools.inspect_pen_ccp import (
     position_inputs_from_records,
 )
 from tools.pen_hasta_prototype import (
-    PositionEvidence, SlotAllocator, combine_hybrid_pressure_10bit, estimate_pressure_bank, pen_model_class,
-    scale_pressure_internal, select_position_edge_mode, select_position_mode, select_pressure_refinement,
-    standard_tip_position,
+    PositionBaseline, PositionEvidence, SlotAllocator, adjust_position_baseline, centroid_3pt_power,
+    combine_hybrid_pressure_10bit, estimate_pressure_bank, pen_model_class, scale_pen_antenna_centroid,
+    scale_pressure_internal, select_position_edge_mode, select_position_mode,
+    select_pressure_refinement, standard_tip_position,
 )
 from tools.read_pen_tuning import (
     TUNING_FIELDS, carrier_pairs, position_panel_geometry, read_pen_tuning,
@@ -370,6 +371,8 @@ def check_position_rows(
             compare("corrected powers after edge mode selection",
                     struct.unpack("<36I", cpu.mem_read(PEN_STATE + 5264, 144)),
                     tuple(power for row in corrected for power in row["powers"]), (case,))
+            check_edge_baselines(oracle, signal, case, parsed_window, corrected, ranges,
+                                 receiver_config, scales, native_scales)
             continue
         primary = expected[:2]
         model_id = (0, 8, 0x10, 0x13)[case // 4 % 4]
@@ -408,6 +411,55 @@ def check_position_rows(
     compare("covered automatic edge modes", selected_modes, {0, 1, 2}, ())
     print("Position edge selection: 72 threshold cases and 128 wire frames matched in all three modes")
     print("Interior tip position: both centroids and single-panel unit conversion matched on 128 wire frames")
+    print("Edge position: both baseline-corrected banks and prepared tip centroids matched on 128 wire frames")
+
+
+def check_edge_baselines(
+    oracle: WindowsPenOracle, signal: WindowsSignalOracle, case: int, window: dict, corrected: list[dict],
+    ranges: tuple[int, int, int, int], receiver_config: bytes,
+    scales: tuple[float, float], native_scales: tuple[float, float],
+) -> None:
+    selectors = [row["frequency_row"] for row in corrected]
+    peaks = [row["peak_antenna"] for row in corrected]
+    centers = [peak - row["first_antenna"] for peak, row in zip(peaks[:2], corrected)]
+    anchors = peaks.copy()
+    flips = bool(case & 4), bool(case & 8)
+    inputs, native_inputs = [], []
+    native_powers = struct.unpack("<36I", oracle.cpu.mem_read(PEN_STATE + 5264, 144))
+    native_measured = struct.unpack("<36I", oracle.cpu.mem_read(PEN_STATE + 5408, 144))
+    for index, row in enumerate(corrected):
+        band = window[f"bank{row['bank']}_bins"][row["frequency_row"]]
+        real, imaginary = band["real"], band["imaginary"]
+        # Standard capture replay evaluates power independently from the native parser.
+        inputs.append(PositionBaseline(real, imaginary, tuple(row["powers"]), tuple(row["measured_powers"])))
+        start = index * 9
+        native_inputs.append(PositionBaseline(real, imaginary, native_powers[start:start + 9],
+                                              native_measured[start:start + 9]))
+    native_rows = signal.position_baselines(native_inputs, selectors, peaks, centers, anchors, ranges, flips)
+    rows = []
+    for i, row in enumerate(inputs):
+        bank = i % 2
+        bounds = (ranges[2 * bank], ranges[2 * bank + 1])
+        adjusted = adjust_position_baseline(row, peaks[i], centers[bank], anchors[i], bounds,
+                                            secondary=i >= 2, flip_edges=flips[bank])
+        compare("position baseline after edge gain selection", native_rows[i], adjusted, (case, i))
+        rows.append(adjusted)
+
+    model = (0, 8, 0x10, 0x13)[case // 4 % 4]
+    mode = (case // 2) % 2
+    signal.init_pen_position_model(receiver_config, model)
+    windows_position = signal.standard_tip_centroids(
+        [row.measured_powers for row in native_rows[:2]], centers, peaks[:2], mode,
+    )
+    exponents = standard_position_exponents(receiver_config, pen_model_class(model))[mode]
+    for bank, row in enumerate(rows[:2]):
+        centroid = centroid_3pt_power(row.measured_powers, centers[bank], peaks[bank], exponents[bank])
+        if not math.isclose(windows_position[bank], centroid, abs_tol=2e-12, rel_tol=1e-12):
+            compare("edge tip centroid", windows_position[bank], centroid, (case, bank))
+        if centroid >= 0:
+            compare("edge tip panel units",
+                    signal.scale_panel_position(windows_position[bank], bank, native_scales[bank]),
+                    scale_pen_antenna_centroid(centroid, scales[bank]), (case, bank))
 
 
 def check_pressure_masks(

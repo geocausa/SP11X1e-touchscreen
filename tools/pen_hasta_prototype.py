@@ -255,12 +255,88 @@ def select_position_edge_mode(
     return 1 if power > lower_threshold else 2
 
 
+@dataclass(frozen=True)
+class PositionBaseline:
+    real: tuple[int, ...]
+    imaginary: tuple[int, ...]
+    powers: tuple[int, ...]
+    measured_powers: tuple[int, ...]
+
+
+def _position_residual(sample: int, baseline: float) -> int:
+    difference = sample - baseline
+    rounded = int(difference + math.copysign(0.5, difference))
+    return ((rounded + 0x8000) & 0xFFFF) - 0x8000
+
+
+def adjust_position_baseline(
+    row: PositionBaseline, peak: int, center: int, anchor: int,
+    bounds: tuple[int, int], *, secondary: bool = False, flip_edges: bool = False,
+) -> PositionBaseline:
+    """Subtract the native complex baseline for a qualified position row on one panel."""
+    radius = 4 if secondary else 3
+    if secondary:
+        center = 4
+    first, last = center - radius, center + radius
+    low, high = bounds
+    antenna = peak + center - 4
+    real, imaginary = list(row.real), list(row.imaginary)
+    powers, measured = list(row.powers), list(row.measured_powers)
+
+    if low + radius <= antenna <= high - radius:
+        if not 0 <= first < last < 9:
+            raise ValueError("position baseline ends are outside the row")
+        real_baseline, imaginary_baseline = float(real[first]), float(imaginary[first])
+        real_step = (real[last] - real_baseline) / (2 * radius)
+        imaginary_step = (imaginary[last] - imaginary_baseline) / (2 * radius)
+        for index in range(9):
+            if first < index < last:
+                real_baseline += real_step
+                imaginary_baseline += imaginary_step
+                real[index] = _position_residual(real[index], real_baseline)
+                imaginary[index] = _position_residual(imaginary[index], imaginary_baseline)
+            else:
+                real[index] = imaginary[index] = 0
+            powers[index] = measured[index] = real[index] ** 2 + imaginary[index] ** 2
+    else:
+        distance = radius - 1
+        if ((anchor - distance) & 0xFF) in bounds:
+            reference = last
+        elif ((anchor + distance) & 0xFF) in bounds:
+            reference = first
+        else:
+            near_low = low <= anchor <= low + 1
+            near_high = high - 1 <= anchor <= high
+            if not (near_low or near_high):
+                return row
+            reference = 7 if near_low != flip_edges else 1
+            real_baseline, imaginary_baseline = real[reference], imaginary[reference]
+            for index, power in enumerate(measured):
+                if power:
+                    real[index] = _position_residual(real[index], real_baseline)
+                    imaginary[index] = _position_residual(imaginary[index], imaginary_baseline)
+                    measured[index] = real[index] ** 2 + imaginary[index] ** 2
+                powers[index] = measured[index]
+            return PositionBaseline(tuple(real), tuple(imaginary), tuple(powers), tuple(measured))
+
+        if not 0 <= first < last < 9:
+            raise ValueError("position baseline reference is outside the row")
+        for index in range(9):
+            if first < index < last:
+                real[index] = _position_residual(real[index], real[reference])
+                imaginary[index] = _position_residual(imaginary[index], imaginary[reference])
+                powers[index] = measured[index] = real[index] ** 2 + imaginary[index] ** 2
+            elif index != first:
+                powers[index] = measured[index] = 0
+    return PositionBaseline(tuple(real), tuple(imaginary), tuple(powers), tuple(measured))
+
+
 def standard_tip_position(
     powers: Sequence[int], first_antenna: int, peak_antenna: int,
     exponent: float, units_per_antenna: float,
 ) -> tuple[float, int] | None:
-    """Evaluate one primary bank of an interior tip position from supplied settings."""
-    if len(powers) != 9 or not 0 <= first_antenna <= peak_antenna:
+    """Evaluate one primary bank of the standard tip position from supplied settings."""
+    if len(powers) != 9 or peak_antenna < 0 or first_antenna > peak_antenna:
         return None
     centroid = centroid_3pt_power(powers, peak_antenna - first_antenna, peak_antenna, _f32(exponent))
     if centroid < 0.0:

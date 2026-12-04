@@ -196,7 +196,7 @@ geometry selection and initializer, matches both installed scales bit for
 bit, and uses them for the interior frame checks. The scale and its
 geometry inputs can be read locally with `tools/read_pen_tuning.py`.
 Full position replay still needs the upstream prepared detection fields,
-the estimator branch decision, edge centroids and final orientation.
+the estimator branch decision, and final report orientation.
 
 The prepared position flags have a per-bank hold counter. On prepared
 windows in states 1 and 2, a valid primary detection or a refresh flag
@@ -233,6 +233,19 @@ selects mode 1, and lower powers select mode 2. Windows divides both thresholds
 by four with integer truncation outside prepared slots 1 and 2. The oracle
 matches 72 threshold cases and follows the 128 clipped wire frames from the
 original parser through mode selection and corrected powers.
+
+With the prepared tracking flags and antenna centers supplied, the position
+receiver removes the complex baseline before estimating the tip position.
+An interior fit subtracts a line between the two outer samples. Near a
+boundary, the receiver may subtract the far endpoint over the fit interval
+or use a fixed in-panel reference for the nonzero measured samples. Primary
+rows use a three-antenna radius and secondary rows use four. The receiver
+rounds each real and imaginary residual independently before recomputing
+power. The oracle matched the conditioned complex rows, both power arrays,
+and the resulting standard tip centroids on those same 128 edge wire
+frames. It also matched pre-orientation panel units for the nonnegative
+centroids. The test supplies both antenna-bank flags and exercises both
+edge directions, four model classes, and two standard centroid modes.
 
 To enable edge correction in capture replay, extract tuning JSON with
 `tools/read_pen_tuning.py` and supply the known Windows edge mode for the

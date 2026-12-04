@@ -26,6 +26,7 @@ from tools.check_pen_pressure_oracle import (
 
 POSITION_FRAME = SCRATCH + 0x5800
 POSITION_CONFIG = SCRATCH + 0x6800
+POSITION_BASELINES = SCRATCH + 0xA000
 
 
 def bits(value: int, width: int) -> bytes:
@@ -70,7 +71,7 @@ class WindowsSignalOracle(WindowsPenOracle):
         self, rows: Sequence[Sequence[int]], centers: Sequence[int], peaks: Sequence[int],
         mode: int,
     ) -> tuple[float, float]:
-        # Supply prepared rows at the entry to the native two-axis interior branch.
+        # Supply prepared rows at the entry to the native two-axis standard branch.
         stack = SCRATCH + 0x8000
         self.cpu.mem_write(stack + 0x948, struct.pack("<18I", *rows[0], *rows[1]))
         self.cpu.mem_write(stack + 4048, bytes(centers))
@@ -84,6 +85,45 @@ class WindowsSignalOracle(WindowsPenOracle):
         if self.cpu.reg_read(self.reg.UC_ARM64_REG_PC) != after_centroids:
             raise RuntimeError("DLL routine did not compute both standard tip centroids")
         return struct.unpack("<2d", self.cpu.mem_read(stack + 3944, 16))
+
+    def position_baselines(
+        self, rows: Sequence[hp.PositionBaseline], selectors: Sequence[int],
+        peaks: Sequence[int], centers: Sequence[int], anchors: Sequence[int],
+        ranges: tuple[int, int, int, int], flipped_banks: tuple[bool, bool],
+    ) -> list[hp.PositionBaseline]:
+        region, primary_anchors, primary_keeps = SCRATCH + 0x7000, SCRATCH + 0x7010, SCRATCH + 0x7018
+        self.cpu.mem_write(region, struct.pack("<4x4B", *ranges))
+        self.cpu.mem_write(primary_anchors, bytes(anchors[:2]))
+        self.cpu.mem_write(primary_keeps, b"\x01\x01")
+        self.cpu.mem_write(STATE + 568, struct.pack("<Q", region))
+        self.cpu.mem_write(STATE + 560, struct.pack("<I", 1))
+        self.cpu.mem_write(STATE + 2750, bytes((*flipped_banks, False)))
+        self.cpu.mem_write(STATE + 3199, b"\x01")
+        self.cpu.mem_write(STATE + 3256, b"\x00")
+        self.cpu.mem_write(POSITION_FRAME + 65, b"\x01\x01\x01\x01\x00\x00\x00\x00")
+        self.cpu.mem_write(POSITION_FRAME + 689, bytes(selectors))
+        self.cpu.mem_write(POSITION_BASELINES + 3662, bytes(anchors[2:]))
+        self.cpu.mem_write(POSITION_BASELINES + 3672, bytes(centers))
+        row_addresses = []
+        for axis, (row, frequency, peak) in enumerate(zip(rows, selectors, peaks)):
+            bank_offset = 16 if axis % 2 == 0 else 0
+            address = POSITION_BASELINES + (bank_offset + frequency) * 48
+            row_addresses.append(address)
+            self.cpu.mem_write(address, struct.pack("<8x18h4x", *row.real, *row.imaginary))
+            self.cpu.mem_write(address + 46, bytes((peak,)))
+            self.cpu.mem_write(POSITION_BASELINES + 1856 + axis * 36, struct.pack("<9I", *row.powers))
+            self.cpu.mem_write(POSITION_BASELINES + 2000 + axis * 36, struct.pack("<9I", *row.measured_powers))
+        self.call(0x32B00, STATE, POSITION_FRAME, POSITION_BASELINES, primary_anchors, primary_keeps,
+                  instruction_limit=10000)
+        if self.cpu.reg_read(self.reg.UC_ARM64_REG_W0) != 1:
+            raise RuntimeError("DLL routine did not select any baseline rows")
+        result = []
+        for axis, address in enumerate(row_addresses):
+            iq = struct.unpack("<18h", self.cpu.mem_read(address + 8, 36))
+            powers = struct.unpack("<9I", self.cpu.mem_read(POSITION_BASELINES + 1856 + axis * 36, 36))
+            measured = struct.unpack("<9I", self.cpu.mem_read(POSITION_BASELINES + 2000 + axis * 36, 36))
+            result.append(hp.PositionBaseline(iq[:9], iq[9:], powers, measured))
+        return result
 
     def init_pen_position_model(self, config: bytes, model_id: int) -> int:
         self.cpu.mem_write(POSITION_CONFIG, config)

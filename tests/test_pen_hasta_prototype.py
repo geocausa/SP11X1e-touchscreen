@@ -93,6 +93,29 @@ class PenHastaPrototypeTests(unittest.TestCase):
                          (33.75, 6750))
         self.assertIsNone(hp.standard_tip_position([3] * 9, 16, 20, 2.0, 101.0))
         self.assertIsNone(hp.standard_tip_position([0] * 8 + [30], 16, 24, 2.0, 101.0))
+        self.assertEqual(hp.standard_tip_position([0, 0, 0, 10, 100, 10, 0, 0, 0], -3, 1, 2.0, 100.0),
+                         (1.0, 100))
+
+    def test_position_baseline_removes_linear_drift_and_edge_reference(self) -> None:
+        real = (1, 2, 3, 4, 15, 6, 7, 8, 9)
+        imaginary = tuple(range(-4, 5))
+        powers = tuple(r * r + i * i for r, i in zip(real, imaginary))
+        row = hp.PositionBaseline(real, imaginary, powers, powers)
+        interior = hp.adjust_position_baseline(row, 16, 4, 16, (0, 45))
+        self.assertEqual(interior.real, (0, 0, 0, 0, 10, 0, 0, 0, 0))
+        self.assertEqual(interior.imaginary, (0,) * 9)
+        self.assertEqual(interior.powers, (0, 0, 0, 0, 100, 0, 0, 0, 0))
+        self.assertEqual(interior.measured_powers, interior.powers)
+
+        row = hp.PositionBaseline(tuple(range(1, 10)), (0,) * 9, tuple(v * v for v in range(1, 10)),
+                                  (0, 0, 9, 16, 25, 36, 49, 64, 81))
+        edge = hp.adjust_position_baseline(row, 2, 4, 2, (0, 45))
+        self.assertEqual(edge.powers, (0, 4, 25, 16, 9, 4, 1, 0, 0))
+        self.assertEqual(edge.measured_powers, (0, 0, 25, 16, 9, 4, 1, 0, 0))
+        boundary_row = hp.PositionBaseline(row.real, row.imaginary, row.powers, (0, 0, 0, 0, 25, 36, 49, 64, 81))
+        boundary = hp.adjust_position_baseline(boundary_row, 0, 4, 0, (0, 45))
+        self.assertEqual(boundary.powers, (0, 0, 0, 0, 9, 4, 1, 0, 1))
+        self.assertEqual(boundary.measured_powers, boundary.powers)
 
     def test_position_evidence_hold_and_mode(self) -> None:
         tracking = hp.PositionTracking()
