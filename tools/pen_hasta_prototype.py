@@ -427,6 +427,41 @@ def centroid_5pt_ring_sq(
     return peak_ant + (num / den)
 
 
+@dataclass(frozen=True)
+class RingPosition:
+    center: int
+    antenna: int
+    centroid: float
+    measured_fit: bool
+
+
+def estimate_ring_position(
+    search_powers: Sequence[int], corrected_amplitudes: Sequence[float],
+    measured_amplitudes: Sequence[float], peak_antenna: int, bounds: tuple[int, int],
+    *, allow_edge_fit: bool,
+) -> RingPosition:
+    """Select the ring center and the appropriate five-sample centroid input."""
+    if len(search_powers) != 9 or len(corrected_amplitudes) != 9 or len(measured_amplitudes) != 9:
+        raise ValueError("ring position requires nine samples")
+    amplitudes = [math.sqrt(power) for power in search_powers]
+    score = best_score = amplitudes[0] + amplitudes[1] + amplitudes[2]
+    center = 1
+    for candidate in range(2, 8):
+        score = (score + amplitudes[candidate + 1]) - amplitudes[candidate - 2]
+        if score > best_score:
+            center, best_score = candidate, score
+
+    antenna = peak_antenna + center - 4
+    low, high = bounds
+    if low + 2 <= antenna <= high - 2:
+        centroid = centroid_5pt_ring_sq(corrected_amplitudes, center, antenna)
+        return RingPosition(center, antenna, centroid, False)
+    if allow_edge_fit:
+        centroid = centroid_5pt_ring_sq(measured_amplitudes, center, antenna & 0xFF)
+        return RingPosition(center, antenna, centroid, True)
+    return RingPosition(center, antenna, -1.0, False)
+
+
 def centroid_5pt_sqrt_hover(
     powers: Sequence[int], center_idx: int, peak_ant: int
 ) -> float:

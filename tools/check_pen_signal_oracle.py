@@ -125,6 +125,45 @@ class WindowsSignalOracle(WindowsPenOracle):
             result.append(hp.PositionBaseline(iq[:9], iq[9:], powers, measured))
         return result
 
+    def ring_positions(
+        self, powers: Sequence[Sequence[int]], measured: Sequence[Sequence[int]],
+        peaks: Sequence[int], limits: tuple[int, int, int, int], allow_edge: tuple[bool, bool],
+        conditioned: Sequence[Sequence[int]] | None = None,
+    ) -> tuple[tuple[float, float], tuple[int, int], bool]:
+        stack = SCRATCH + 0x8000
+        self.cpu.mem_write(STATE + 204, bytes(limits))
+        self.cpu.mem_write(STATE + 3200, b"\x00")
+        self.cpu.mem_write(STATE + 0x110, struct.pack("<18I", *powers[0], *powers[1]))
+        self.cpu.mem_write(STATE + 0x1A0, struct.pack("<18I", *measured[0], *measured[1]))
+        peak_bytes = struct.pack("<2b", *peaks)
+        self.cpu.mem_write(POSITION_FRAME + 0x440, peak_bytes)
+        self.cpu.mem_write(POSITION_FRAME + 0x442, peak_bytes)
+        self.cpu.mem_write(STATE + 0x930, struct.pack("<2d", -1.0, -1.0))
+        self.cpu.mem_write(stack, struct.pack("<6Q", STATE + 0x258, STATE + 0x25C,
+                                             POSITION_FRAME + 0x440, POSITION_FRAME + 0x442, *allow_edge))
+        self.cpu.reg_write(self.reg.UC_ARM64_REG_X7, STATE + 0x25A)
+        self.call(0x2D408, STATE, STATE + 0x960, STATE + 0x110, STATE + 0x9F0, STATE + 0x1A0,
+                  STATE + 0x930, STATE + 0x25E)
+        if conditioned is None:
+            coordinates = struct.unpack("<2d", self.cpu.mem_read(STATE + 0x930, 16))
+            antennas = struct.unpack("<2b", self.cpu.mem_read(STATE + 0x258, 2))
+        else:
+            self.cpu.mem_write(STATE + 3200, b"\x00")
+            self.cpu.mem_write(stack + 0x900, struct.pack("<18I", *conditioned[0], *conditioned[1]))
+            self.cpu.mem_write(stack + 0x990, struct.pack("<18I", *measured[0], *measured[1]))
+            self.cpu.mem_write(stack + 48, peak_bytes + bytes(allow_edge) + bytes(2) + peak_bytes)
+            self.cpu.mem_write(stack + 0xF78, struct.pack("<2d", -1.0, -1.0))
+            self.cpu.reg_write(self.reg.UC_ARM64_REG_X19, STATE)
+            self.cpu.reg_write(self.reg.UC_ARM64_REG_D10, struct.unpack("<Q", struct.pack("<d", -1.0))[0])
+            end = self.base + 0x2C61C
+            self.cpu.emu_start(self.base + 0x2C460, end, timeout=100000, count=5000)
+            if self.cpu.reg_read(self.reg.UC_ARM64_REG_PC) != end:
+                raise RuntimeError("DLL routine did not select both conditioned ring positions")
+            coordinates = struct.unpack("<2d", self.cpu.mem_read(stack + 0xF78, 16))
+            antennas = struct.unpack("<2b", self.cpu.mem_read(stack + 0xFD4, 2))
+        edge_fit = bool(self.cpu.mem_read(STATE + 3200, 1)[0])
+        return coordinates, antennas, edge_fit
+
     def init_pen_position_model(self, config: bytes, model_id: int) -> int:
         self.cpu.mem_write(POSITION_CONFIG, config)
         self.cpu.mem_write(STATE + 256, struct.pack("<Q", POSITION_CONFIG))
@@ -292,6 +331,43 @@ def check_position(oracle: WindowsSignalOracle, rng: random.Random) -> None:
     print("Position: 8,000 centroid and 5,500 complex peak cases matched")
 
 
+def compare_ring_position(
+    oracle: WindowsSignalOracle, powers: Sequence[Sequence[int]], measured: Sequence[Sequence[int]],
+    peaks: Sequence[int], bounds: tuple[int, int, int, int], edge: tuple[bool, bool],
+    case: int, conditioned: Sequence[Sequence[int]] | None = None,
+) -> None:
+    native, antennas, edge_fit = oracle.ring_positions(powers, measured, peaks, bounds, edge, conditioned)
+    search = powers if conditioned is None else conditioned
+    expected = [hp.estimate_ring_position(
+        search[bank], [math.sqrt(p) for p in powers[bank]], [math.sqrt(p) for p in measured[bank]],
+        peaks[bank], (bounds[2 * bank], bounds[2 * bank + 1]), allow_edge_fit=any(edge),
+    ) for bank in range(2)]
+    inputs = (case, peaks, bounds, edge, conditioned is not None)
+    compare("ring center antennas", antennas, tuple(position.antenna for position in expected), inputs)
+    compare("ring edge fit", edge_fit, any(position.measured_fit for position in expected), inputs)
+    for bank, position in enumerate(expected):
+        if not math.isclose(native[bank], position.centroid, abs_tol=2e-12, rel_tol=1e-12):
+            compare("ring centroid after center selection", native[bank], position.centroid, (*inputs, bank))
+
+
+def check_ring_position(oracle: WindowsSignalOracle, rng: random.Random) -> None:
+    for case in range(1024):
+        ranges = (case % 5, 67 - case % 6, case % 4, 45 - case % 5)
+        peaks = [rng.choice((low, high, rng.randint(low, high)))
+                 for low, high in ((ranges[0], ranges[1]), (ranges[2], ranges[3]))]
+        edge = bool(case & 1), bool(case & 2)
+        rows = [[rng.randrange(2**32) for _ in range(9)] for _ in range(4)]
+        if case % 16 == 0:
+            rows[0] = [case] * 9
+        if case % 7 == 0:
+            rows[3] = [0] * 9
+        measured = [[power if ranges[2 * bank] <= peaks[bank] + i - 4 <= ranges[2 * bank + 1] else 0
+                     for i, power in enumerate(rows[bank])] for bank in range(2)]
+        compare_ring_position(oracle, rows[:2], measured, peaks, ranges, edge, case)
+        compare_ring_position(oracle, rows[:2], measured, peaks, ranges, edge, case, rows[2:])
+    print("Ring position: 1,024 initial and 1,024 conditioned two-bank cases matched")
+
+
 def check_position_tracking(oracle: WindowsSignalOracle, rng: random.Random) -> None:
     valid = hp.PositionEvidence(primary_present=True)
     missing = hp.PositionEvidence()
@@ -414,6 +490,7 @@ def main() -> int:
         oracle = WindowsSignalOracle(args.dll)
         rng = random.Random(0x0C83)
         check_position(oracle, rng)
+        check_ring_position(oracle, rng)
         check_position_tracking(oracle, rng)
         check_digital(oracle, rng)
         check_pen_id(oracle, rng)

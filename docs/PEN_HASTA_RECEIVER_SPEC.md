@@ -265,9 +265,23 @@ imaginary²` and returns its index and power. An all-zero range returns the
 starting index and zero power. Selecting the row and the range for each pen
 state is a separate step.
 
+The standard ring path selects the first three-sample window with the highest
+sum of amplitudes. Its midpoint is the candidate ring center. Windows adds
+the local center offset to the reported ring antenna number. At least two
+antennas inside the usable range, it fits five samples from the corrected
+amplitudes. A prepared edge flag allows a fit using measured amplitudes near
+or beyond that margin. For the second pass, Windows searches the
+baseline-conditioned powers while retaining the first pass's amplitude rows
+for the fit. The oracle matched both ring centers, the edge-fit flag, and
+both centroids on 1,024 synthetic cases per pass. Initial estimates also
+matched on 256 assembled wire frames and second-pass estimates on the 128
+edge frames. The checks supply the prepared eligibility flags. Selecting
+which result to emit and applying the report's tilt validity gates still
+require receiver integration.
+
 Given a peak antenna index `k_peak` and local squared-power samples `P[i]` along an axis, three baseline-subtracted centroid estimators are used depending on signal regime (tip vs. interior ring vs. wide-beam hover):
 
-1. **3-Point Power-Weighted Centroid (Tip & Near-Border Ring):**
+1. **3-Point Power-Weighted Centroid (Standard Tip):**
    With configurable exponent `p` (effective power exponent `e = p / 2`, so `p = 2.0` uses linear power `P` and `p = 1.0` uses amplitude `sqrt(P)`):
    - `v_L = P[k_peak - 1]^e`, `v_C = P[k_peak]^e`, `v_R = P[k_peak + 1]^e`
    - `base = min(v_L, v_C, v_R)`

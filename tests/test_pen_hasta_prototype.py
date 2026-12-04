@@ -117,6 +117,23 @@ class PenHastaPrototypeTests(unittest.TestCase):
         self.assertEqual(boundary.powers, (0, 0, 0, 0, 9, 4, 1, 0, 1))
         self.assertEqual(boundary.measured_powers, boundary.powers)
 
+    def test_ring_position_chooses_first_maximum_and_switches_edge_inputs(self) -> None:
+        corrected = (0.0, 1.0, 2.0, 4.0, 5.0, 4.0, 2.0, 1.0, 0.0)
+        measured = (0.0, 0.0, 0.0, 2.0, 5.0, 4.0, 2.0, 1.0, 0.0)
+        powers = (0, 1, 4, 16, 25, 16, 4, 1, 0)
+        self.assertEqual(hp.estimate_ring_position(powers, corrected, measured, 22, (0, 45),
+                                                   allow_edge_fit=True),
+                         hp.RingPosition(4, 22, 22.0, False))
+        self.assertEqual(hp.estimate_ring_position(powers, corrected, measured, 0, (0, 45),
+                                                   allow_edge_fit=False),
+                         hp.RingPosition(4, 0, -1.0, False))
+        edge = hp.estimate_ring_position(powers, corrected, measured, 0, (0, 45), allow_edge_fit=True)
+        self.assertTrue(edge.measured_fit)
+        self.assertAlmostEqual(edge.centroid, 20.0 / 49.0)
+        self.assertEqual(hp.estimate_ring_position([1] * 9, corrected, measured, 22, (0, 45),
+                                                   allow_edge_fit=True),
+                         hp.RingPosition(1, 19, -1.0, False))
+
     def test_position_evidence_hold_and_mode(self) -> None:
         tracking = hp.PositionTracking()
         good = hp.PositionEvidence(primary_present=True)

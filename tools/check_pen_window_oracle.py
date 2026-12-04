@@ -16,7 +16,7 @@ if __package__ in (None, ""):
 
 from tools.check_pen_fsk_oracle import PressureSignal, WindowsFskOracle, check_fsk_pressure
 from tools.check_pen_pressure_oracle import SCRATCH, STOP, WindowsPenOracle, compare
-from tools.check_pen_signal_oracle import WindowsSignalOracle
+from tools.check_pen_signal_oracle import WindowsSignalOracle, compare_ring_position
 from tools.inspect_pen_ccp import (
     DFT_BIN, JNR_RECORDS, MAX_DFT_BINS, PressureFskTuning, decode_pressure_records, dft_fields, parse_vendor,
     position_inputs_from_records,
@@ -388,6 +388,9 @@ def check_position_rows(
         compare("position centroid mode", native_state[0], mode, (case, receiver_state))
         exponents = standard_position_exponents(receiver_config, model_class)
         native_powers = struct.unpack("<18I", cpu.mem_read(PEN_STATE + 5264, 72))
+        ring_rows = struct.unpack("<18I", cpu.mem_read(PEN_STATE + 5264 + 72, 72))
+        compare_ring_position(signal, (ring_rows[:9], ring_rows[9:]), (ring_rows[:9], ring_rows[9:]),
+                              [row["peak_antenna"] for row in expected[2:]], ranges, (False, False), case)
         peaks = list(cpu.mem_read(PEN_STATE + 5552, 2))
         native_centroids = signal.standard_tip_centroids(
             [native_powers[:9], native_powers[9:]],
@@ -412,6 +415,7 @@ def check_position_rows(
     print("Position edge selection: 72 threshold cases and 128 wire frames matched in all three modes")
     print("Interior tip position: both centroids and single-panel unit conversion matched on 128 wire frames")
     print("Edge position: both baseline-corrected banks and prepared tip centroids matched on 128 wire frames")
+    print("Ring position: initial estimates matched on 256 wire frames and conditioned estimates on 128")
 
 
 def check_edge_baselines(
@@ -460,6 +464,13 @@ def check_edge_baselines(
             compare("edge tip panel units",
                     signal.scale_panel_position(windows_position[bank], bank, native_scales[bank]),
                     scale_pen_antenna_centroid(centroid, scales[bank]), (case, bank))
+
+    ring_powers = [row.powers for row in native_inputs[2:]]
+    ring_measured = [row.measured_powers for row in native_inputs[2:]]
+    ring_conditioned = [row.powers for row in native_rows[2:]]
+    allow_edge = bool(case & 16), bool(case & 32)
+    compare_ring_position(signal, ring_powers, ring_measured, peaks[2:], ranges, allow_edge, case)
+    compare_ring_position(signal, ring_powers, ring_measured, peaks[2:], ranges, allow_edge, case, ring_conditioned)
 
 
 def check_pressure_masks(
