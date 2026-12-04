@@ -46,6 +46,7 @@ struct g6ts_pen_ccp_frame {
 	u8 chip;
 	u8 ring_code;
 	u8 qualifier;
+	u8 digital_only;
 	bool limits_present;
 	u8 low[G6TS_PEN_BANKS];
 	u8 high[G6TS_PEN_BANKS];

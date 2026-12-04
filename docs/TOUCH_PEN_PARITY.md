@@ -237,12 +237,16 @@ usable bins disappear, merges the two estimates and identifies when to
 request digital refinement. The kernel decodes six digital symbols on
 the aligned, two-bank OLED FSK path and uses their strengths to decide
 confidence. It handles hybrid and digital-only pressure and scales the
-identity curve for report assembly. The comparison with the
-installed Windows processor matched 32,640 bank estimates from 16,384
-synthetic CCP windows, 61,440 refinements and 1,053 scaled values. A
-further 1,024 raw digital pressure windows and 12,288
-confidence/refinement/scaling cases matched. Alternate carrier paths,
-custom curves and live routing remain open.
+identity curve for report assembly. The comparison with the installed Windows processor matched 32,640 bank
+estimates from 16,384 synthetic CCP windows, 61,440 refinements and 1,053
+scaled values. A further 1,024 raw digital pressure windows and 12,288
+confidence/refinement/scaling cases matched. The experimental driver now
+decodes type-11 role-5 pressure windows directly into `pressure_value` and
+`contact_state` (hover, ink or unknown), including rejected-qualifier
+reference-power checks and `0x62[11]` digital-only mode, matching the
+installed Windows receiver across 1,024 sequential raw type-11 wire windows
+(`python -m tests.replay_pen_pressure_wire /path/to/TouchPenProcessor0C83.dll`).
+Alternate carrier paths, custom curves and live input dispatch remain open.
 
 [`g6ts_pen_input.c`](../src/g6ts_pen_input.c) maps decoded samples to a
 separate direct-input pen device. The caller supplies the oriented panel

@@ -144,6 +144,7 @@ class Frame(ct.Structure):
         ("chip", ct.c_uint8),
         ("ring_code", ct.c_uint8),
         ("qualifier", ct.c_uint8),
+        ("digital_only", ct.c_uint8),
         ("limits_present", ct.c_bool),
         ("low", ct.c_uint8 * 2),
         ("high", ct.c_uint8 * 2),
@@ -258,9 +259,25 @@ class PhysicalResult(ct.Structure):
         return tuple(getattr(self, field) for field, _ in self._fields_)
 
 
+class PressureFskConfig(ct.Structure):
+    _fields_ = [
+        ("carriers", (ct.c_uint8 * 2) * 6),
+        ("gain", ct.c_uint8),
+        ("single_carrier_scale", ct.c_uint8),
+    ]
+
+
+class PressureTuning(ct.Structure):
+    _fields_ = [("fsk", PressureFskConfig), ("threshold_bits", ct.c_uint32)]
+
+
+class PressureResult(ct.Structure):
+    _fields_ = [("pressure", ct.c_uint16), ("contact_state", ct.c_uint8)]
+
+
 class ButtonProfile(ct.Structure):
     _fields_ = [("fsk", ButtonFskConfig), ("one_power", ct.c_uint16), ("zero_power", ct.c_uint16),
-                ("physical", PhysicalTuning)]
+                ("physical", PhysicalTuning), ("pressure", PressureTuning)]
 
 
 class ButtonReceiver(ct.Structure):
@@ -276,8 +293,11 @@ class Stream(ct.Structure):
         ("last_position_scan", ct.c_uint16), ("last_pressure_scan", ct.c_uint16), ("last_button_scan", ct.c_uint16),
         ("evidence", ct.c_uint8 * 2), ("ring", ct.c_int), ("button", ButtonReceiver),
         ("button_pairs", ct.c_uint64), ("button_messages", ct.c_uint64), ("physical_windows", ct.c_uint64),
-        ("physical_decoded", ct.c_uint64), ("physical", PhysicalState), ("physical_result", PhysicalResult),
-        ("controls", Controls), ("physical_reference", ct.c_int16 * 2), ("physical_phase_gate", ct.c_uint8),
+        ("physical_decoded", ct.c_uint64), ("pressure_decoded", ct.c_uint64),
+        ("physical", PhysicalState), ("physical_result", PhysicalResult),
+        ("controls", Controls), ("pressure_result", PressureResult),
+        ("pressure_previous", ct.c_uint16 * 2), ("physical_reference", ct.c_int16 * 2),
+        ("physical_phase_gate", ct.c_uint8),
     ]
 
 
@@ -392,10 +412,6 @@ class Pressure(ct.Structure):
     _fields_ = [("banks", PressureBank * 2), ("index", ct.c_uint16), ("refinement_bin", ct.c_int8)]
 
 
-class PressureFskConfig(ct.Structure):
-    _fields_ = [("carriers", (ct.c_uint8 * 2) * 6), ("gain", ct.c_uint8), ("single_carrier_scale", ct.c_uint8)]
-
-
 class PressureSymbols(ct.Structure):
     _fields_ = [("strength", ct.c_int32 * 6), ("word", ct.c_uint8)]
 
@@ -430,7 +446,7 @@ def position_records(rng, kind, window_type, bins, window, chip):
 
 
 def pressure_records(powers, masks, kind, window, bins, digital_mode=3, window_type=11, cycle=0,
-                     chip=2, qualifier=0):
+                     chip=2, qualifier=0, ring_code=0, digital_only=0):
     jnr_size, layout, mask_offset, mode_offset = (96, "<2H", 50, 92) if kind == 0x58 else (100, "<2I", 52, 98)
     jnr = bytearray(jnr_size)
     struct.pack_into(layout, jnr, mask_offset, *masks)
@@ -440,16 +456,17 @@ def pressure_records(powers, masks, kind, window, bins, digital_mode=3, window_t
                       for bank in powers)
     dft = struct.pack("<IBBHBB2x", window, bins, window, 0, 0, window_type) + bitmap
     metadata = struct.pack("<IBB10x", cycle, window, window_type)
-    detection = struct.pack("<9xB2xBBBx", qualifier, chip, window, window_type)
+    detection = struct.pack("<9xBBBBBBx", qualifier, ring_code, digital_only, chip, window, window_type)
     return [record(kind, jnr), record(0x59, bytes(64)), record(0x5A, selection), record(0x5C, dft),
             record(0x5E, bytes(28)), record(0x5F, metadata), record(0x62, detection), record(0x81, bytes(16))]
 
 
 def fsk_pressure_records(banks, powers, amplitudes, thresholds, kind, window, masks=(0xFFFF, 0xFFFF),
-                         digital_mode=3, window_type=11, cycle=0, chip=2, qualifier=0):
+                         digital_mode=3, window_type=11, cycle=0, chip=2, qualifier=0,
+                         ring_code=0, digital_only=0):
     samples = [[tone.power_at(4) for tone in bank] for bank in banks]
     records = pressure_records([bank[:6] for bank in samples], masks, kind, window, 16, digital_mode,
-                               window_type, cycle, chip, qualifier)
+                               window_type, cycle, chip, qualifier, ring_code, digital_only)
     frame_rows = b"".join(
         DFT_BIN.pack(0, power, *tone.real, *tone.imaginary, tone.first_antenna,
                      tone.first_antenna + 8, tone.first_antenna + 4, 0)
@@ -530,6 +547,16 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.c_uint16, ct.POINTER(PressureSymbols), ct.c_uint32, ct.c_bool, ct.c_bool,
         ]
         cls.ccp.g6ts_pen_finish_pressure.restype = ct.c_uint16
+        cls.ccp.g6ts_pen_pressure_contact.argtypes = [
+            ct.c_uint16, ct.POINTER(PressureSymbols), ct.c_uint32, ct.c_bool, ct.c_bool,
+            ct.c_uint8, ct.POINTER(PressureResult),
+        ]
+        cls.ccp.g6ts_pen_pressure_contact.restype = None
+        cls.ccp.g6ts_pen_process_pressure.argtypes = [
+            ct.POINTER(Frame), ct.POINTER(PressureTuning), ct.POINTER(ct.c_uint16),
+            ct.POINTER(PressureResult),
+        ]
+        cls.ccp.g6ts_pen_process_pressure.restype = ct.c_int
         cls.ccp.g6ts_pen_polar_angles.argtypes = [
             ct.POINTER(ct.c_int64), ct.POINTER(TiltTuning), ct.POINTER(Tilt),
         ]
@@ -1110,11 +1137,10 @@ class KernelPenCcpTests(unittest.TestCase):
             self.assertEqual(status, -errno.ENODATA)
             self.assertEqual(bytes(actual), bytes(ct.sizeof(actual)))
 
-        for masks, mode in (((0xFFFE, 0xFFFF), 3), ((0xFFFF, 0xFFFF), 1)):
-            records = fsk_pressure_records(banks, reference, amplitudes, thresholds, 0x80, 9, masks, mode)
-            result, frame, _buffer = self.parse(b"".join(records))
-            self.assertEqual(result, 3)
-            self.assertEqual(self.decode_pressure(frame, tuning)[0], -errno.ENODATA)
+        records = fsk_pressure_records(banks, reference, amplitudes, thresholds, 0x80, 9, (0xFFFF, 0xFFFF), 1)
+        result, frame, _buffer = self.parse(b"".join(records))
+        self.assertEqual(result, 3)
+        self.assertEqual(self.decode_pressure(frame, tuning)[0], -errno.ENODATA)
 
     def test_kernel_pressure_confidence_uses_rounded_binary32_magnitude_and_root(self):
         symbols = PressureSymbols((ct.c_int32 * 6)(-2**31, 16777217, -4, 5, 8, 0), 0x2d)
@@ -1530,3 +1556,49 @@ class KernelPenCcpTests(unittest.TestCase):
         lift = record(0x63, b"\x01\0\0\0")
         self.assertEqual(self.stream_ingest(stream, capimg(11, [(0xff00, lift)]), ct.byref(profile)), 1)
         self.assertEqual((stream.button.mode, stream.button_pairs, stream.button.first_ready), (0, 1, False))
+
+    def test_kernel_stream_decodes_pressure_and_contact_state(self):
+        profile = ButtonProfile()
+        carriers = ((7, 8), (9, 10), (11, 12), (255, 13), (255, 14), (255, 15))
+        for idx, pair in enumerate(carriers):
+            profile.pressure.fsk.carriers[idx][:] = pair
+        profile.pressure.fsk.gain = 10
+        profile.pressure.fsk.single_carrier_scale = 10
+        profile.pressure.threshold_bits = 0x42c80000
+        stream = Stream()
+
+        # Rejected qualifier with nonzero reference power -> hover (contact_state=0, pressure=0).
+        tone = FskTone(15, (100,) * 9, (0,) * 9)
+        recs = fsk_pressure_records(
+            ([tone] * 16, [tone] * 16), [100] + [0] * 31, [30] * 32, [1] * 8,
+            0x80, 1, window_type=11, cycle=1, chip=5, qualifier=2,
+        )
+        self.assertEqual(self.stream_ingest(stream, capimg(1, [(0xff00, b"".join(recs))]), ct.byref(profile)), 1)
+        self.assertEqual((stream.pressure_decoded, stream.pressure_result.pressure,
+                          stream.pressure_result.contact_state), (1, 0, 0))
+
+        # Rejected qualifier with all-zero reference powers -> unknown (contact_state=2, pressure=0).
+        recs = fsk_pressure_records(
+            ([tone] * 16, [tone] * 16), [0] * 32, [30] * 32, [1] * 8,
+            0x80, 2, window_type=11, cycle=2, chip=5, qualifier=3,
+        )
+        self.assertEqual(self.stream_ingest(stream, capimg(2, [(0xff00, b"".join(recs))]), ct.byref(profile)), 1)
+        self.assertEqual((stream.pressure_decoded, stream.pressure_result.pressure,
+                          stream.pressure_result.contact_state), (2, 0, 2))
+
+        # Active hybrid frame with valid coarse frequency power -> ink (contact_state=1, pressure > 0).
+        bank = [FskTone(15, (200 if i == 2 else (120 if i == 3 else 0),) * 9, (0,) * 9) for i in range(16)]
+        powers = [t.power_at(4) for t in bank * 2]
+        recs = fsk_pressure_records(
+            (bank, bank), powers, [30] * 32, [1] * 8,
+            0x80, 3, masks=(0x7f, 0x7f), digital_mode=0, window_type=11, cycle=3, chip=5, qualifier=0,
+        )
+        self.assertEqual(self.stream_ingest(stream, capimg(3, [(0xff00, b"".join(recs))]), ct.byref(profile)), 1)
+        self.assertEqual((stream.pressure_decoded, stream.pressure_result.contact_state), (3, 1))
+        self.assertGreater(stream.pressure_result.pressure, 0)
+
+        # Lift clears cached pressure state and previous bank indices.
+        lift = record(0x63, b"\x01\0\0\0")
+        self.assertEqual(self.stream_ingest(stream, capimg(4, [(0xff00, lift)]), ct.byref(profile)), 1)
+        self.assertEqual((stream.pressure_result.pressure, stream.pressure_result.contact_state,
+                          tuple(stream.pressure_previous)), (0, 0, (0, 0)))

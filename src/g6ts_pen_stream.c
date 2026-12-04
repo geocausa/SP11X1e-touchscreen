@@ -16,6 +16,7 @@ void g6ts_pen_stream_reset(struct g6ts_pen_stream *stream)
 	g6ts_pen_physical_reset(&stream->physical);
 	memset(stream->evidence, 0, sizeof(stream->evidence));
 	memset(stream->physical_reference, 0, sizeof(stream->physical_reference));
+	memset(stream->pressure_previous, 0, sizeof(stream->pressure_previous));
 	stream->last_position_scan = 0;
 	stream->last_pressure_scan = 0;
 	stream->last_button_scan = 0;
@@ -25,6 +26,7 @@ void g6ts_pen_stream_reset(struct g6ts_pen_stream *stream)
 	};
 	stream->physical_result = (struct g6ts_pen_physical_result){};
 	stream->controls = (struct g6ts_pen_controls){};
+	stream->pressure_result = (struct g6ts_pen_pressure_result){};
 	stream->physical_phase_gate = 0;
 }
 
@@ -107,6 +109,18 @@ static void g6ts_pen_stream_physical(struct g6ts_pen_stream *stream,
 				 &control, &empty);
 }
 
+static void g6ts_pen_stream_pressure(struct g6ts_pen_stream *stream,
+				     const struct g6ts_pen_button_profile *profile,
+				     const struct g6ts_pen_ccp_frame *frame)
+{
+	if (!profile ||
+	    g6ts_pen_process_pressure(frame, &profile->pressure,
+				      stream->pressure_previous, &stream->pressure_result))
+		return;
+
+	stream->pressure_decoded++;
+}
+
 static int g6ts_pen_stream_section(struct g6ts_pen_stream *stream, const u8 *data, size_t len,
 				   u16 scan, const struct g6ts_pen_button_profile *profile)
 {
@@ -141,6 +155,7 @@ static int g6ts_pen_stream_section(struct g6ts_pen_stream *stream, const u8 *dat
 	case G6TS_PEN_CCP_PRESSURE:
 		stream->last_pressure_scan = scan;
 		stream->pressure_windows++;
+		g6ts_pen_stream_pressure(stream, profile, &frame);
 		break;
 	case G6TS_PEN_CCP_PHYSICAL:
 		stream->physical_windows++;

@@ -401,7 +401,6 @@ int g6ts_pen_decode_pressure(const struct g6ts_pen_ccp_frame *frame,
 {
 	struct g6ts_fsk_reference reference = {};
 	unsigned int symbol, tone;
-	u16 required = 0;
 	int ret;
 
 	memset(symbols, 0, sizeof(*symbols));
@@ -416,12 +415,8 @@ int g6ts_pen_decode_pressure(const struct g6ts_pen_ccp_frame *frame,
 				continue;
 			if (carrier >= G6TS_FSK_CARRIER_ROWS)
 				return -EINVAL;
-			required |= BIT(carrier);
 		}
 	}
-	if ((frame->frequency_mask[0] & required) != required ||
-	    (frame->frequency_mask[1] & required) != required)
-		return -ENODATA;
 	ret = g6ts_fsk_select_reference(frame, tuning->carriers[0], tuning->gain, &reference);
 	if (ret)
 		return ret;
@@ -490,16 +485,17 @@ static u32 g6ts_pressure_confidence_floor(u32 threshold)
 	return shift >= 0 ? root >> shift : root << -shift;
 }
 
-u16 g6ts_pen_finish_pressure(u16 coarse, const struct g6ts_pen_pressure_symbols *symbols,
-			     u32 threshold_bits, bool digital_only, bool window_present)
+void g6ts_pen_pressure_contact(u16 coarse, const struct g6ts_pen_pressure_symbols *symbols,
+			       u32 threshold_bits, bool digital_only, bool window_present,
+			       u8 companion, struct g6ts_pen_pressure_result *result)
 {
 	u32 cutoff = g6ts_pressure_confidence_floor(threshold_bits);
 	unsigned int i;
-	u8 word = 0, confidence = 0;
+	u8 word = 0, confidence = 0, contact;
 	u16 raw;
 
 	if (symbols) {
-		word = symbols->word;
+		word = symbols->word & G6TS_PRESSURE_SYMBOL_MASK;
 		for (i = 0; i < G6TS_PEN_PRESSURE_SYMBOLS; i++) {
 			s64 magnitude = symbols->strength[i];
 
@@ -508,5 +504,87 @@ u16 g6ts_pen_finish_pressure(u16 coarse, const struct g6ts_pen_pressure_symbols 
 		}
 	}
 	raw = g6ts_pen_refine_pressure(coarse, word, confidence, digital_only, window_present);
-	return g6ts_pen_scale_pressure(raw);
+	if (digital_only) {
+		contact = window_present ? G6TS_PEN_CONTACT_UNKNOWN : G6TS_PEN_CONTACT_HOVER;
+	} else {
+		contact = G6TS_PEN_CONTACT_INK;
+		if (confidence & 0x38) {
+			unsigned int fine = 0;
+			int bit;
+
+			for (bit = 5; bit >= 2; bit--) {
+				if (!(confidence & BIT(bit))) {
+					fine |= BIT(bit - 2);
+					break;
+				}
+				fine |= (word & BIT(bit)) >> 2;
+			}
+			if (companion <= 1 && !fine && !(word & 3))
+				contact = coarse ? G6TS_PEN_CONTACT_UNKNOWN
+						 : G6TS_PEN_CONTACT_HOVER;
+		}
+	}
+	*result = (struct g6ts_pen_pressure_result){
+		.pressure = g6ts_pen_scale_pressure(raw),
+		.contact_state = contact,
+	};
+}
+
+u16 g6ts_pen_finish_pressure(u16 coarse, const struct g6ts_pen_pressure_symbols *symbols,
+			     u32 threshold_bits, bool digital_only, bool window_present)
+{
+	struct g6ts_pen_pressure_result result;
+
+	g6ts_pen_pressure_contact(coarse, symbols, threshold_bits, digital_only,
+				  window_present, 0, &result);
+	return result.pressure;
+}
+
+int g6ts_pen_process_pressure(const struct g6ts_pen_ccp_frame *frame,
+			      const struct g6ts_pen_pressure_tuning *tuning,
+			      u16 previous[G6TS_PEN_BANKS],
+			      struct g6ts_pen_pressure_result *result)
+{
+	struct g6ts_pen_pressure_symbols symbols = {};
+	struct g6ts_pen_pressure estimated = {};
+	bool digital_only, fsk_enabled;
+	int ret;
+
+	if (frame->window_type != G6TS_PEN_PRESSURE_WINDOW ||
+	    frame->chip != G6TS_PEN_PRESSURE_ROLE)
+		return -ENODATA;
+
+	if (frame->qualifier >= 2 && frame->qualifier <= 4) {
+		bool has_reference = false;
+		unsigned int bin;
+
+		if (frame->reference_power) {
+			for (bin = 0; bin < 7; bin++) {
+				if (get_unaligned_le32(frame->reference_power + bin * 4) ||
+				    get_unaligned_le32(frame->reference_power + (16 + bin) * 4)) {
+					has_reference = true;
+					break;
+				}
+			}
+		}
+		*result = (struct g6ts_pen_pressure_result){
+			.pressure = 0,
+			.contact_state = has_reference ? G6TS_PEN_CONTACT_HOVER
+						       : G6TS_PEN_CONTACT_UNKNOWN,
+		};
+		return 0;
+	}
+
+	digital_only = frame->digital_only == 1;
+	fsk_enabled = frame->ring_code < 2 || frame->ring_code > 4;
+	if (!digital_only) {
+		ret = g6ts_pen_estimate_pressure(frame, previous, false, &estimated);
+		if (ret)
+			return ret;
+	}
+	if (frame->ring_code <= 1)
+		g6ts_pen_decode_pressure(frame, &tuning->fsk, &symbols);
+	g6ts_pen_pressure_contact(estimated.index, &symbols, tuning->threshold_bits,
+				  digital_only, fsk_enabled, frame->ring_code, result);
+	return 0;
 }

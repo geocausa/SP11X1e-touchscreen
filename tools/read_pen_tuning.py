@@ -28,6 +28,7 @@ POSITION_EDGE_THRESHOLDS = 0x5A0
 PEN_LIFECYCLE_TIMING = 0x708
 PEN_LIFECYCLE_MOTION = 0x710
 PEN_CONTROL_TUNING = 0x6DC
+PEN_PRESSURE_THRESHOLD = 0x6E0
 PEN_PHYSICAL_MINIMUM_POWER = 0x570
 PEN_BUTTON_THRESHOLDS = 0x2CA0
 PEN_MOTION_NAMES = ("initial_radius", "base_radius", "speed_gain")
@@ -76,6 +77,10 @@ def read_pen_physical_minimum_power(dll: Path) -> int:
     return int.from_bytes(_read_project_fields(dll, PEN_PHYSICAL_MINIMUM_POWER, 4), "little")
 
 
+def read_pen_pressure_threshold(dll: Path) -> int:
+    return int.from_bytes(_read_project_fields(dll, PEN_PRESSURE_THRESHOLD, 4), "little")
+
+
 def read_pen_button_thresholds(dll: Path) -> tuple[int, int]:
     return struct.unpack("<HH", _read_project_fields(dll, PEN_BUTTON_THRESHOLDS, 4))
 
@@ -84,11 +89,22 @@ def button_profile_header(dll: Path, tuning: bytes) -> str:
     pairs = carrier_pairs(tuning, 4)
     if len(pairs) != 8 or any(row is None or row >= 16 for pair in pairs for row in pair):
         raise ValueError("expected eight paired carriers in the reviewed button project")
+    pressure_pairs = carrier_pairs(tuning, 5)
+    if len(pressure_pairs) != 6 or any(
+        row is not None and row >= 16 for pair in pressure_pairs for row in pair
+    ):
+        raise ValueError("expected six pressure carriers in the reviewed OLED project")
     one, zero = read_pen_button_thresholds(dll)
     minimum_power = read_pen_physical_minimum_power(dll)
     primary, secondary = read_pen_control_tuning(dll)
+    pressure_threshold = read_pen_pressure_threshold(dll)
     gain = tuning[TUNING_FIELDS["fsk_power_gain"]]
+    single_scale = tuning[TUNING_FIELDS["single_carrier_floor_scale"]]
     rows = "\n".join(f"\t\t\t{{ {a}, {b} }}," for a, b in pairs)
+    pressure_rows = "\n".join(
+        f"\t\t\t\t{{ {0xff if a is None else a}, {0xff if b is None else b} }},"
+        for a, b in pressure_pairs
+    )
     return f"""/* Generated from the local OLED project. */
 static const struct g6ts_pen_button_profile g6ts_pen_button_profile = {{
 	.fsk = {{
@@ -105,6 +121,16 @@ static const struct g6ts_pen_button_profile g6ts_pen_button_profile = {{
 			.primary = {primary},
 			.secondary = {secondary},
 		}},
+	}},
+	.pressure = {{
+		.fsk = {{
+			.carriers = {{
+{pressure_rows}
+			}},
+			.gain = {gain},
+			.single_carrier_scale = {single_scale},
+		}},
+		.threshold_bits = 0x{pressure_threshold:08x}U,
 	}},
 }};
 #define G6TS_PEN_BUTTON_PROFILE (&g6ts_pen_button_profile)"""
