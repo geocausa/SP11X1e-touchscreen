@@ -168,6 +168,9 @@ def main() -> int:
         exponents = [standard_position_exponents(receiver, model) for model in range(4)]
         panel = read_position_panel_config(args.dll)
         geometry = position_panel_geometry(panel)
+        edge_gains = read_position_edge_gains(args.dll)
+        edge_gain_bits = tuple(tuple(struct.unpack("<2I", struct.pack("<2f", *pair)) for pair in banks)
+                               for banks in edge_gains)
         upper_edge_threshold, lower_edge_threshold = read_position_edge_thresholds(args.dll)
         result = {"project_id": PROJECT, "carrier_pairs_by_role": {
             role: carrier_pairs(tuning, role) for role in ROLE_TABLES
@@ -176,7 +179,8 @@ def main() -> int:
             "standard_position_exponents_by_model": {
                 model: dict(enumerate(modes)) for model, modes in enumerate(exponents)},
             "standard_tilt_margins": dict(zip(("ring", "tip"), standard_tilt_margins(receiver))),
-            "position_edge_gains_by_mode": dict(enumerate(read_position_edge_gains(args.dll))),
+            "position_edge_gains_by_mode": dict(enumerate(edge_gains)),
+            "position_edge_gain_bits_by_mode": dict(enumerate(edge_gain_bits)),
             "position_edge_thresholds": {"upper": upper_edge_threshold, "lower": lower_edge_threshold},
             "position_prefer_ring": position_prefers_ring(receiver),
             "position_report_geometry": asdict(position_report_geometry(panel)),

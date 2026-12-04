@@ -14,8 +14,11 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
-from tools.inspect_pen_ccp import DFT_BIN, parse_vendor, position_tracking_inputs
-from tools.pen_hasta_prototype import PositionTracking
+from tools.inspect_pen_ccp import DFT_BIN, parse_vendor, position_inputs_from_records, position_tracking_inputs
+from tools.pen_hasta_prototype import (
+    PositionTracking, estimate_provisional_ring_position, position_peak_matches, select_position_edge_mode,
+    select_position_mode,
+)
 
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -32,9 +35,56 @@ typedef int8_t s8;
 typedef uint16_t u16;
 typedef int16_t s16;
 typedef uint32_t u32;
+typedef int32_t s32;
+typedef uint64_t u64;
+typedef int64_t s64;
 """,
     "string.h": "#include <string.h>\n",
-    "errno.h": "".join(f"#define {name} {getattr(errno, name)}\n" for name in ("EINVAL", "EMSGSIZE", "EPROTO")),
+    "errno.h": "".join(f"#define {name} {getattr(errno, name)}\n"
+                     for name in ("EINVAL", "EMSGSIZE", "ENODATA", "EPROTO")),
+    "limits.h": "#include <stdint.h>\n#define U32_MAX UINT32_MAX\n",
+    "bitops.h": """
+#include <stdint.h>
+static inline int fls(unsigned int value)
+{
+    return value ? 32 - __builtin_clz(value) : 0;
+}
+static inline int fls64(uint64_t value)
+{
+    return value ? 64 - __builtin_clzll(value) : 0;
+}
+""",
+    "log2.h": """
+#include <stdbool.h>
+static inline bool is_power_of_2(unsigned long value)
+{
+    return value && !(value & (value - 1));
+}
+""",
+    "math.h": """
+#include <stdint.h>
+#include <stdlib.h>
+static inline uint32_t int_sqrt64(uint64_t value)
+{
+    uint64_t low = 0, high = UINT32_MAX;
+    while (low < high) {
+        uint64_t middle = low + (high - low + 1) / 2;
+        if (middle * middle <= value)
+            low = middle;
+        else
+            high = middle - 1;
+    }
+    return low;
+}
+""",
+    "math64.h": """
+#include <stdint.h>
+static inline uint64_t div64_u64_rem(uint64_t numerator, uint64_t divisor, uint64_t *remainder)
+{
+    *remainder = numerator % divisor;
+    return numerator / divisor;
+}
+""",
     "unaligned.h": """
 #include <linux/types.h>
 static inline u16 get_unaligned_le16(const u8 *p)
@@ -87,6 +137,36 @@ class Tracker(ct.Structure):
     ]
 
 
+class PositionTuning(ct.Structure):
+    _fields_ = [
+        ("upper_threshold", ct.c_uint32),
+        ("lower_threshold", ct.c_uint32),
+        ("edge_gain", ((ct.c_uint32 * 2) * 2) * 3),
+        ("prefer_ring", ct.c_bool),
+    ]
+
+
+class PositionRow(ct.Structure):
+    _fields_ = [
+        ("measured", ct.c_uint32 * 9),
+        ("corrected", ct.c_uint32 * 9),
+        ("first", ct.c_int8),
+        ("peak", ct.c_int8),
+    ]
+
+
+class Position(ct.Structure):
+    _fields_ = [
+        ("primary", PositionRow * 2),
+        ("secondary", PositionRow * 2),
+        ("ring_q32", ct.c_int64 * 2),
+        ("state", ct.c_int),
+        ("edge_mode", ct.c_uint8),
+        ("peaks_match", ct.c_bool),
+        ("ring_valid", ct.c_bool),
+    ]
+
+
 def evidence_bits(banks):
     return tuple(sum(getattr(bank, name) << bit for bit, name in enumerate(EVIDENCE_NAMES)) for bank in banks)
 
@@ -125,7 +205,7 @@ class KernelPenCcpTests(unittest.TestCase):
         library = scratch / "pen_ccp.so"
         subprocess.run([
             *CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
-            "-I", str(scratch), str(SRC / "g6ts_pen_ccp.c"), "-o", str(library),
+            "-I", str(scratch), str(SRC / "g6ts_pen_ccp.c"), str(SRC / "g6ts_pen_position.c"), "-o", str(library),
         ], check=True)
         cls.ccp = ct.CDLL(str(library))
         cls.ccp.g6ts_pen_ccp_parse.argtypes = [ct.c_void_p, ct.c_size_t, ct.POINTER(Frame)]
@@ -138,6 +218,10 @@ class KernelPenCcpTests(unittest.TestCase):
         cls.ccp.g6ts_pen_ccp_reset.restype = None
         cls.ccp.g6ts_pen_ccp_track.argtypes = [ct.POINTER(Tracker), ct.POINTER(Frame), ct.POINTER(ct.c_uint8)]
         cls.ccp.g6ts_pen_ccp_track.restype = ct.c_int
+        cls.ccp.g6ts_pen_prepare_position.argtypes = [
+            ct.POINTER(Frame), ct.POINTER(PositionTuning), ct.c_int, ct.POINTER(ct.c_uint8), ct.POINTER(Position),
+        ]
+        cls.ccp.g6ts_pen_prepare_position.restype = ct.c_int
 
     def parse(self, data):
         buffer = ct.create_string_buffer(data)
@@ -260,3 +344,87 @@ class KernelPenCcpTests(unittest.TestCase):
                 self.assertEqual(native_ring, {None: 0, False: 1, True: 2}[ring])
             seen_ring.add(native_ring)
         self.assertEqual(seen_ring, {0, 1, 2})
+
+    def test_kernel_integer_position_processing_matches_replay(self):
+        rng = random.Random(0x35F28)
+        outcomes = set()
+        limits = ((0, 67), (0, 45))
+        for case in range(768):
+            kind, window_type, window = (0x58, 0x80)[case % 2], 7 + case % 2, case & 255
+            records = position_records(rng, kind, window_type, 2, window, window_type - 6)
+            records[1] = record(0x5A, struct.pack("<136x4B5xBBx", 0, 0, 1, 1, window_type, window))
+            records[3] = record(0x5D, struct.pack("<4x4B4x", *limits[0], *limits[1]))
+            rows = []
+            for bank, (low, high) in enumerate(limits):
+                for group in range(2):
+                    peak = (low, high, 18 + 3 * bank + 2 * group)[(case // 3 + bank + group) % 3]
+                    first = peak - 4
+                    real = [rng.randint(-800, 800) for _ in range(9)]
+                    imaginary = [rng.randint(-800, 800) for _ in range(9)]
+                    real[4] = rng.randint(10000, 32000)
+                    if group and case % 11 == 0:
+                        real = imaginary = [0] * 9
+                    if not group and case % 17 == 0:
+                        peak += -1 if peak == high else 1
+                    rows.append(DFT_BIN.pack(0, 0, *real, *imaginary, first, first + 8, peak, 0))
+            payload = struct.pack("<IBBHBB2x", case, 2, window, 0, 0, window_type) + b"".join(rows)
+            records[2] = record(0x5C, payload)
+            data = b"".join(records)
+            parsed = [asdict(item) for item in parse_vendor(data, include_dft_bins=True)]
+            dft = next(item["fields"] for item in parsed if item["kind"] == 0x5C)
+            inputs = position_tracking_inputs(parsed, dft)
+            evidence = (ct.c_uint8 * 2)(*evidence_bits(inputs.banks))
+
+            powers = tuple(dft[f"bank{bank}_bins"][0]["real"][4] ** 2
+                           + dft[f"bank{bank}_bins"][0]["imaginary"][4] ** 2 for bank in range(2))
+            stronger = max(powers)
+            upper, lower = ((stronger - 1, 0), (stronger, stronger - 1), (stronger, stronger))[case % 3]
+            gain_choices = (0.0, 0.0031, 0.11, 0.26, 0.49, 0.7, 0.999, 0.125)
+            if case % 13 == 0:
+                gain_choices += (0.000000002, 2.3, 19.61, 2**32)
+            gains = tuple(tuple(tuple(rng.choice(gain_choices) for _ in range(2))
+                                for _ in range(2)) for _ in range(3))
+            ring_enabled = case % 5 != 0
+            prefer_ring = case % 4 != 0
+            tuning = PositionTuning(upper, lower)
+            tuning.prefer_ring = prefer_ring
+            for mode, banks in enumerate(gains):
+                for bank, pair in enumerate(banks):
+                    tuning.edge_gain[mode][bank][:] = struct.unpack("<2I", struct.pack("<2f", *pair))
+            result, frame, _buffer = self.parse(data)
+            self.assertEqual(result, 1)
+            actual = Position()
+            ring_status = 2 if ring_enabled else 1
+            with self.subTest(case=case):
+                self.assertEqual(self.ccp.g6ts_pen_prepare_position(
+                    ct.byref(frame), ct.byref(tuning), ring_status, evidence, ct.byref(actual),
+                ), 0)
+                edge_mode = select_position_edge_mode(powers, inputs.receiver_state, upper, lower)
+                expected = position_inputs_from_records(parsed, dft, gains[edge_mode], include_ring=ring_enabled)
+                self.assertIsNotNone(expected)
+                self.assertEqual(actual.edge_mode, edge_mode)
+                peaks_match = all(position_peak_matches(row["powers"], row["first_antenna"],
+                                                       row["peak_antenna"]) for row in expected[:2])
+                self.assertEqual(actual.peaks_match, peaks_match)
+                _, state, _ = select_position_mode(inputs.receiver_state, peaks_match, ring_enabled,
+                                                  prefer_ring, inputs.banks)
+                native_rows = tuple(actual.primary)
+                ring = None
+                if ring_enabled and peaks_match:
+                    native_rows += tuple(actual.secondary)
+                    ring = estimate_provisional_ring_position(
+                        (expected[2]["powers"], expected[3]["powers"]),
+                        (expected[0]["first_antenna"], expected[1]["first_antenna"]),
+                    )
+                    if ring is None:
+                        state = 6
+                for native, row in zip(native_rows, expected):
+                    self.assertEqual(tuple(native.corrected), tuple(row["powers"]))
+                    self.assertEqual(tuple(native.measured), tuple(row.get("measured_powers", row["powers"])))
+                    self.assertEqual((native.first, native.peak), (row["first_antenna"], row["peak_antenna"]))
+                self.assertEqual(actual.state, state)
+                self.assertEqual(actual.ring_valid, ring is not None)
+                self.assertEqual(tuple(actual.ring_q32), tuple(round(value * 2**32) for value in ring)
+                                 if ring is not None else (0, 0))
+                outcomes.add(state)
+        self.assertEqual(outcomes, {1, 2, 5, 6})

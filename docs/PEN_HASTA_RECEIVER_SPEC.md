@@ -313,6 +313,16 @@ eligible ring rows. Replay exposes these two antenna coordinates and the
 resulting state under `initial_position.provisional_ring` and
 `initial_position.bank_states_after_ring`.
 
+The kernel position preparation mirrors this calculation with integer
+arithmetic. It takes the panel's binary32 gain encodings from
+`position_edge_gain_bits_by_mode` in local tuning output. It rounds measured
+power and edge multiplication separately, and reproduces the provisional
+ring's square-root and moment rounding before expressing the coordinates
+in signed Q32 antenna units. The host C tests compare 768 complete synthetic
+wire frames through bank extraction, edge mode and powers, tip and ring
+selection and the provisional estimate. This stage prepares measurements for
+the later fit and report assembly.
+
 For rows crossing an antenna boundary, Windows estimates the missing powers
 from a reference sample adjacent to the boundary. It uses the mode-specific
 gain for the low or high edge of that bank. The lower edge decreases from

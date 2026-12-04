@@ -3,8 +3,8 @@
 The [production-v1 candidate](../production-v1/README.md) provides verified
 finger multitouch on the tested Surface Pro 11 OLED. Native pen processing has
 an [offline prototype and Windows comparison tools](PEN_HASTA_RECEIVER_SPEC.md),
-a kernel parser and position tracker, and a Linux input adapter for decoded
-reports. The live receiver and companion features remain open.
+a kernel parser and position processing, and a Linux input adapter for
+decoded reports. The live receiver and companion features remain open.
 
 ## Capability and evidence map
 
@@ -16,7 +16,7 @@ reports. The live receiver and companion features remain open.
 | Geometry | Feature 0x06 parsed, 46x68 accepted, physical resolution set | Other panels/geometries unsupported; orientation flags are recorded, not a general orientation transform |
 | Power management | OFF by default, asynchronous cold recovery; final Patch 8 cold-booted real `s2idle` + post-wake touch passed (`test7`, 147 ms post-exit init, +1,052 Heat frames, 0 resets); optional SLEEP/warm path | Repeated `s2idle` cycles and battery-draw measurements |
 | Firmware-decoded fallback pen (`Col07`, report 0x01) | No Linux decoding/input path | Descriptor-verified packet layout and live pen test in fallback mode |
-| Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | Kernel parser and tracker for position windows. Offline MPP/Hasta pressure, digital signal, tilt and report formatting components | Kernel signal processing, complete report assembly and live tests |
+| Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | Kernel position parsing, tracking, power preparation and provisional ring estimation. Offline pressure, digital signal, tilt and report formatting components | Conditioned position and tilt, complete report assembly and live tests |
 | Pen hover/pressure/tilt/barrel/eraser | Kernel input adapter tested with synthetic decoded samples | Live receiver output, caller-supplied panel geometry, live event and lifecycle validation |
 | Pen-aware palm rejection | Finger shape/bezel guards exist; no pen-driven rejection | Valid timestamped pen location/proximity and tested suppression policy |
 | Pen ID, battery, Bluetooth adaptation (`Col05`) | Offline pen ID assembly and preliminary battery parsing | Validate receiver data and battery on hardware, then evaluate host identity and BlueZ/HID integration |
@@ -117,8 +117,16 @@ traced.
 Host C tests compare the parser against the offline decoder on 256 wire-format
 blocks, including both JNR layouts and all supported DFT bank lengths. Another
 512 frames compare the tracker through evidence refresh, expiry and lift.
-Both kernel components build independently. Live routing of CCP data into
-the parser remains open.
+
+[`g6ts_pen_position.c`](../src/g6ts_pen_position.c) accepts these decoded
+position windows. It applies the mode-specific edge correction, checks peak
+agreement, selects the initial tip or ring state and produces the provisional
+ring estimate in fixed-point antenna units. The host test exercises 768
+wire-format frames through the kernel parser and this preparation stage. The
+local tuning exporter supplies the gain encodings needed by the integer
+implementation. The parser, preparation stage and input adapter build
+against both ARM64 Surface kernel trees. Live routing and the conditioned
+position fit remain open.
 
 [`g6ts_pen_input.c`](../src/g6ts_pen_input.c) maps decoded samples to a
 separate direct-input pen device. The caller supplies the oriented panel
