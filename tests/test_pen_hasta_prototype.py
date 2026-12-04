@@ -134,6 +134,18 @@ class PenHastaPrototypeTests(unittest.TestCase):
                                                    allow_edge_fit=True),
                          hp.RingPosition(1, 19, -1.0, False))
 
+    def test_prepared_pen_sample_flags_and_release(self) -> None:
+        previous = hp.PreparedPenSample((500, 600), 120, (300, 400), 15, hp.PEN_IN_RANGE, 7)
+        sample = dict(coordinates=(-30, 40), pressure=150, polar_tilt=(500, 600), scan_time=16,
+                      button=3, eraser_switch=1, status=9)
+        hover = hp.prepare_pen_sample(hp.PenReceiverSample(**sample, sample_kind=4, contact_state=0), previous)
+        self.assertEqual(hover, hp.PreparedPenSample((0, 40), 0, (0, 0), 16, hp.PEN_IN_RANGE | hp.PEN_INVERT, 9))
+        contact = hp.prepare_pen_sample(hp.PenReceiverSample(**sample, sample_kind=4, contact_state=1), previous)
+        self.assertEqual(contact, hp.PreparedPenSample((0, 40), 150, (500, 600), 16,
+                                                        hp.PEN_IN_RANGE | hp.PEN_ERASER | hp.PEN_INVERT, 9))
+        released = hp.prepare_pen_sample(hp.PenReceiverSample(**sample, sample_kind=0, contact_state=1), previous)
+        self.assertEqual(released, hp.PreparedPenSample((500, 600), 0, (0, 0), 15, 0, 7))
+
     def test_standard_tilt_uses_ring_or_tip_margin_and_rejects_large_center_shifts(self) -> None:
         center = hp.RingPosition(4, 4, 4.0, False)
         powers = (0, 1, 4, 16, 25, 16, 4, 1, 0)

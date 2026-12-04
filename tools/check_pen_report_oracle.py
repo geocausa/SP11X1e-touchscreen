@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from itertools import product
 import math
 from pathlib import Path
 import random
@@ -16,8 +17,9 @@ if __package__ in (None, ""):
 from tools.check_pen_pressure_oracle import BANK, CONFIG, SCRATCH, STATE, TEMP, WINDOW, WindowsPenOracle, compare
 from tools.check_pen_signal_oracle import WindowsSignalOracle
 from tools.pen_hasta_prototype import (
-    PEN_MODEL_GEOMETRY, SP11_PITCH_X_MM, SP11_PITCH_Y_MM, PenReport, RingPosition,
-    calculate_standard_polar_tilt_azimuth, pen_model_class, prepare_pen_report, standard_tilt_from_ring,
+    PEN_MODEL_GEOMETRY, SP11_PITCH_X_MM, SP11_PITCH_Y_MM, PenReceiverSample, PenReport, PreparedPenSample,
+    RingPosition, calculate_standard_polar_tilt_azimuth, pen_model_class, prepare_pen_report,
+    prepare_pen_sample, standard_tilt_from_ring,
 )
 from tools.read_pen_tuning import (
     position_panel_geometry, read_position_panel_config, read_position_receiver_config, standard_tilt_margins,
@@ -77,6 +79,27 @@ class WindowsReportOracle(WindowsPenOracle):
         saved, = struct.unpack("<I", self.cpu.mem_read(last_scan_time, 4))
         return PenReport(*fields), saved
 
+    def prepare_sample(
+        self, sample: PenReceiverSample, previous: PreparedPenSample, report_mode: int,
+    ) -> PreparedPenSample:
+        self.cpu.mem_write(STATE + 8, struct.pack("<H2B2I3H2x", previous.scan_time, previous.flags,
+                                                  previous.status, *previous.coordinates,
+                                                  previous.pressure, *previous.polar_tilt))
+        source = bytearray(184)
+        struct.pack_into("<2i", source, 0, *sample.coordinates)
+        struct.pack_into("<H", source, 32, sample.scan_time)
+        struct.pack_into("<3H", source, 132, *sample.polar_tilt, sample.pressure)
+        struct.pack_into("<IBB2xI", source, 148, sample.button, sample.contact_state, sample.status,
+                         sample.sample_kind)
+        struct.pack_into("<I", source, 180, sample.eraser_switch)
+        self.cpu.mem_write(WINDOW, bytes(source))
+        self.cpu.mem_write(BANK, bytes(20))
+        self.call(0xF610, STATE, report_mode, BANK, WINDOW)
+        scan, flags, status, x, y, pressure, tilt, azimuth = struct.unpack(
+            "<H2B2I3H", self.cpu.mem_read(BANK, 18),
+        )
+        return PreparedPenSample((x, y), pressure, (tilt, azimuth), scan, flags, status)
+
     def polar_angles(self, dx: float, dy: float, model: int, flip_x: bool, flip_y: bool) -> tuple[int, int]:
         panel_tuning = SCRATCH + 0x6000
         self.cpu.mem_write(panel_tuning + 1228, struct.pack("<ff", 1.0, 1.0))
@@ -122,6 +145,31 @@ class WindowsReportOracle(WindowsPenOracle):
             self.cpu.reg_write(register, struct.unpack("<Q", struct.pack("<d", value))[0])
         self.call(0x2D650, STATE, BANK, WINDOW)
         return struct.unpack("<2H", self.cpu.mem_read(BANK + 96, 4))
+
+
+def check_prepared_sample_reports(oracle: WindowsReportOracle) -> None:
+    rng = random.Random(0x0C83)
+    flags = set()
+    previous = PreparedPenSample((12, 24), 96, (152, 542), 65534, 3, 1)
+    cases = product(range(6), range(4), range(5), (0, 1, 2), range(4))
+    for case, (kind, contact, button, erase, mode) in enumerate(cases):
+        axes = (rng.randrange(-1200, 16000), rng.randrange(-900, 12000))
+        tilt = (0xFFFF if case % 7 == 0 else rng.randrange(9000), rng.randrange(36000))
+        sample = PenReceiverSample(axes, rng.randrange(65536), tilt, rng.randrange(65536),
+                                   kind, contact, button, erase, rng.randrange(256))
+        native = oracle.prepare_sample(sample, previous, mode)
+        expected = prepare_pen_sample(sample, previous, mode)
+        compare("prepared pen report input", native, expected, (case, sample, mode))
+        native_report, scan = oracle.report(native.coordinates, native.pressure, native.polar_tilt,
+                                            native.flags, native.scan_time, previous.scan_time,
+                                            swap_tilt_axes=False, orientation=None, axis_maxima=(0, 0))
+        report = prepare_pen_report(expected.coordinates, expected.pressure, expected.polar_tilt,
+                                    expected.flags, expected.scan_time, previous.scan_time)
+        compare("assembled pen report", (native_report, scan), (report, report.next_scan_time), (case, sample, mode))
+        flags.add(native.flags)
+        previous = expected
+    compare("prepared flag combinations", flags, {0, 1, 3, 5, 7, 9, 17, 25}, ())
+    print("Windows prepared pen samples and formatted reports: 1,440 cases matched")
 
 
 def check_report(oracle: WindowsReportOracle) -> None:
@@ -193,6 +241,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         oracle = WindowsReportOracle(args.dll)
+        check_prepared_sample_reports(oracle)
         check_report(oracle)
         check_polar_angles(oracle)
         check_tilt_from_ring(oracle, WindowsSignalOracle(args.dll), args.dll)

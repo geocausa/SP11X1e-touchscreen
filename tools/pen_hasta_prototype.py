@@ -608,6 +608,57 @@ def enforce_monotonic_scantime(new_scantime: int, last_scantime: int) -> int:
     return new_u16
 
 
+PEN_IN_RANGE = 0x01
+PEN_TIP = 0x02
+PEN_BARREL = 0x04
+PEN_INVERT = 0x08
+PEN_ERASER = 0x10
+
+
+@dataclass(frozen=True)
+class PenReceiverSample:
+    coordinates: tuple[int, int]
+    pressure: int
+    polar_tilt: tuple[int, int]
+    scan_time: int
+    sample_kind: int
+    contact_state: int
+    button: int
+    eraser_switch: int
+    status: int
+
+
+@dataclass(frozen=True)
+class PreparedPenSample:
+    coordinates: tuple[int, int]
+    pressure: int
+    polar_tilt: tuple[int, int]
+    scan_time: int
+    flags: int
+    status: int
+
+
+def prepare_pen_sample(
+    sample: PenReceiverSample, previous: PreparedPenSample, report_mode: int = 0,
+) -> PreparedPenSample:
+    """Build the input to the host report formatter from prepared receiver fields."""
+    if sample.sample_kind == 0:
+        return replace(previous, pressure=0, polar_tilt=(0, 0), flags=0)
+
+    x, y = sample.coordinates
+    contact = sample.contact_state == 1 or (report_mode == 2 and sample.sample_kind != 4)
+    flags = PEN_IN_RANGE
+    if contact:
+        flags |= PEN_ERASER if sample.button == 3 else PEN_TIP
+    if sample.button == 2:
+        flags |= PEN_BARREL
+    elif sample.button == 3 and (sample.eraser_switch == 1 or sample.contact_state == 0):
+        flags |= PEN_INVERT
+    polar = sample.polar_tilt if sample.contact_state and sample.polar_tilt[0] != 0xFFFF else (0, 0)
+    return PreparedPenSample((max(0, x), max(0, y)), sample.pressure if contact else 0, polar,
+                             sample.scan_time, flags=flags, status=report_mode or sample.status)
+
+
 @dataclass(frozen=True)
 class PenReport:
     flags: int

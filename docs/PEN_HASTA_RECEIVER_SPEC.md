@@ -381,6 +381,22 @@ X tilt is `atan(sin(azimuth_rad) × t)` and Y tilt is
 truncated to signed centidegrees. An input angle of `0xffff` yields zero for
 both tilts and bypasses the optional X/Y position orientation transform.
 
+The receiver first constructs a sample for the host formatter. Its flags
+carry proximity (`0x01`), tip contact (`0x02`), barrel (`0x04`), eraser
+selection (`0x08`) and eraser contact (`0x10`). Prepared button value `2`
+sets the barrel flag. Value `3` uses the eraser contact flag in place of the
+tip flag, and the prepared eraser switch controls whether the selection flag
+is carried during contact. Hover clears pressure. The formatter's release
+input keeps the previous coordinates and raw scan time, with flags,
+pressure and angles cleared. This describes the prepared sample builder's
+output for a release state supplied by its caller. The lift-only manager path
+can instead reset without returning a new sample.
+
+The Windows sample builder and formatter matched on 1,440 synthetic cases
+covering prepared contact states, button values, report modes and releases.
+The verification supplies those receiver fields and does not infer a
+contact or a button transition from the presence of a CCP packet.
+
 The host report caps pressure at 4,095. For a scan time at most 149 ticks
 behind or equal to the previous value, it reports `(last + 1) & 0xffff`.
 A report with zero flags clears the saved scan time for the next report.
