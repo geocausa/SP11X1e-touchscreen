@@ -180,9 +180,11 @@ The original Windows parser and position preparation matched both groups in
 both banks on 128 synthetic wire frames. For the same frames, the oracle fed
 the prepared primary rows into the Windows standard interior tip branch
 and compared both centroids and their single-panel coordinate conversion
-with `standard_tip_position()`. It selected modes 0 and 1 explicitly across
-both window types. The mode-specific, per-bank exponents come from the
-OLED project block in the hash-checked local Windows DLL.
+with `standard_tip_position()`. It used prepared receiver states for modes 0
+and 1 across both window types. The oracle ran the Windows mode selection
+and pen model selection before the two-axis centroid branch. The exponents
+are specific to each model class, mode and bank. All four model classes
+use the OLED project block in the hash-checked local Windows DLL.
 `tools/read_pen_tuning.py` can read those exponent pairs locally.
 
 The unit conversion rounds each centroid using the bank's single-precision
@@ -193,8 +195,27 @@ divided by its antenna count minus one. The oracle executes the original
 geometry selection and initializer, matches both installed scales bit for
 bit, and uses them for the interior frame checks. The scale and its
 geometry inputs can be read locally with `tools/read_pen_tuning.py`.
-Full position replay still needs automatic branch selection, edge centroid
-handling and final orientation.
+Full position replay still needs the upstream prepared detection fields,
+the estimator branch decision, edge centroids and final orientation.
+
+The prepared position flags have a per-bank hold counter. On prepared
+windows in states 1 and 2, a valid primary detection or a refresh flag
+sets that bank's counter to 20. When those two inputs are absent, a live
+counter supplies primary and secondary evidence and decrements. After
+expiry, a separate flag can preserve secondary evidence alone. Other
+window states leave the counters alone. The Windows comparison covers
+4,096 consecutive prepared frames, including hold expiry and interrupted
+sequences.
+
+Receiver states 1 and 2 select centroid mode 1. They initialize the
+position state codes to 2 when a ring signal is available and either
+the project prefers the ring or neither bank has valid primary evidence.
+Otherwise they set the state codes to 1. Receiver states 0 and 5 select
+centroid mode 0 and state code 4. Other receiver states select mode 3 and
+state code 5. A missing position signal forces state code 5 on both axes.
+The original branch and replay matched all 8,192 combinations of receiver
+state byte, signal validity, ring availability, project preference and
+the two primary validity flags.
 
 For rows crossing an antenna boundary, Windows estimates the missing powers
 from a reference sample adjacent to the boundary. It uses the mode-specific

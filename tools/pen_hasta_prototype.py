@@ -18,7 +18,7 @@ and not wired into the Linux kernel touchscreen driver.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 import struct
 from typing import Iterable, Literal, Sequence
@@ -253,6 +253,70 @@ def standard_tip_position(
     if centroid < 0.0:
         return None
     return centroid, scale_pen_antenna_centroid(centroid, units_per_antenna)
+
+
+@dataclass(frozen=True)
+class PositionEvidence:
+    """Prepared detection flags for a single antenna bank."""
+
+    primary_present: bool = False
+    primary_rejected: bool = False
+    secondary_present: bool = False
+    secondary_rejected: bool = False
+    refresh_hold: bool = False
+    keep_secondary: bool = False
+
+    @property
+    def valid_primary(self) -> bool:
+        return self.primary_present and not self.primary_rejected
+
+
+@dataclass
+class PositionTracking:
+    """Carry native position evidence across prepared windows."""
+
+    hold: tuple[int, int] = (0, 0)
+
+    def update(
+        self, banks: tuple[PositionEvidence, PositionEvidence], window_state: int,
+    ) -> tuple[PositionEvidence, PositionEvidence]:
+        if window_state not in (1, 2):
+            return banks
+
+        updated = []
+        remaining = []
+        for bank, hold in zip(banks, self.hold):
+            if bank.valid_primary or bank.refresh_hold:
+                remaining.append(20)
+                updated.append(bank)
+            elif hold:
+                remaining.append(hold - 1)
+                updated.append(replace(bank, primary_present=True, primary_rejected=False,
+                                       secondary_present=True, secondary_rejected=False))
+            else:
+                remaining.append(0)
+                if bank.keep_secondary:
+                    bank = replace(bank, secondary_present=True, secondary_rejected=False)
+                updated.append(bank)
+        self.hold = remaining[0], remaining[1]
+        return updated[0], updated[1]
+
+
+def select_position_mode(
+    receiver_state: int, signal_valid: bool, ring_available: bool, prefer_ring: bool,
+    banks: tuple[PositionEvidence, PositionEvidence],
+) -> tuple[int, int, int]:
+    """Return the centroid tuning mode and the two initial position state codes."""
+    if receiver_state in (1, 2):
+        mode = 1
+        state = 2 if ring_available and (prefer_ring or not any(bank.valid_primary for bank in banks)) else 1
+    elif receiver_state in (0, 5):
+        mode, state = 0, 4
+    else:
+        mode, state = 3, 5
+    if not signal_valid:
+        state = 5
+    return mode, state, state
 
 
 def centroid_5pt_ring_sq(

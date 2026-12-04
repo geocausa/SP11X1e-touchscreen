@@ -94,6 +94,26 @@ class PenHastaPrototypeTests(unittest.TestCase):
         self.assertIsNone(hp.standard_tip_position([3] * 9, 16, 20, 2.0, 101.0))
         self.assertIsNone(hp.standard_tip_position([0] * 8 + [30], 16, 24, 2.0, 101.0))
 
+    def test_position_evidence_hold_and_mode(self) -> None:
+        tracking = hp.PositionTracking()
+        good = hp.PositionEvidence(primary_present=True)
+        missing = hp.PositionEvidence()
+        banks = tracking.update((good, missing), 1)
+        self.assertEqual(tracking.hold, (20, 0))
+        self.assertEqual(hp.select_position_mode(1, True, True, False, banks), (1, 1, 1))
+        self.assertEqual(hp.select_position_mode(1, True, True, True, banks), (1, 2, 2))
+        tracking.update((missing, missing), 0)
+        self.assertEqual(tracking.hold, (20, 0))
+        for _ in range(20):
+            banks = tracking.update((missing, missing), 2)
+            self.assertTrue(banks[0].valid_primary and banks[0].secondary_present)
+            self.assertEqual(banks[1], missing)
+        banks = tracking.update((missing, missing), 2)
+        self.assertEqual(banks, (missing, missing))
+        self.assertEqual(hp.select_position_mode(1, True, True, False, banks), (1, 2, 2))
+        self.assertEqual(hp.select_position_mode(1, False, True, False, banks), (1, 5, 5))
+        self.assertEqual(hp.select_position_mode(5, True, False, False, banks), (0, 4, 4))
+
     def test_polar_tilt_azimuth_and_cartesian_hid_projection(self) -> None:
         # 30-degree tilt along +X for default model (L = 1/0.13919821 = 7.184 mm)
         # sin(30 deg) = 0.5 -> dist = 3.592 mm -> dx_ant = 3.592 / pitch_x

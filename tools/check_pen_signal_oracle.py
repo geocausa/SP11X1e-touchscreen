@@ -8,6 +8,7 @@ are pefile and unicorn. No capture or physical pen is needed.
 from __future__ import annotations
 
 import argparse
+from itertools import product
 import math
 from pathlib import Path
 import random
@@ -22,6 +23,9 @@ from tools import pen_hasta_prototype as hp
 from tools.check_pen_pressure_oracle import (
     BANK, CONFIG, RESULT, SCRATCH, STATE, WINDOW, WindowsPenOracle, compare,
 )
+
+POSITION_FRAME = SCRATCH + 0x5800
+POSITION_CONFIG = SCRATCH + 0x6800
 
 
 def bits(value: int, width: int) -> bytes:
@@ -64,15 +68,13 @@ class WindowsSignalOracle(WindowsPenOracle):
 
     def standard_tip_centroids(
         self, rows: Sequence[Sequence[int]], centers: Sequence[int], peaks: Sequence[int],
-        exponents: tuple[tuple[float, float], tuple[float, float]], mode: int,
+        mode: int,
     ) -> tuple[float, float]:
         # Supply prepared rows at the entry to the native two-axis interior branch.
         stack = SCRATCH + 0x8000
         self.cpu.mem_write(stack + 0x948, struct.pack("<18I", *rows[0], *rows[1]))
         self.cpu.mem_write(stack + 4048, bytes(centers))
-        self.cpu.mem_write(STATE + 8, struct.pack("<Q", CONFIG))
         self.cpu.mem_write(STATE + 228, struct.pack("<i", mode))
-        self.cpu.mem_write(CONFIG + 280, struct.pack("<4f", *exponents[0], *exponents[1]))
         self.cpu.reg_write(self.reg.UC_ARM64_REG_X19, STATE)
         self.cpu.reg_write(self.reg.UC_ARM64_REG_W26, peaks[0])
         self.cpu.reg_write(self.reg.UC_ARM64_REG_W27, peaks[1])
@@ -82,6 +84,51 @@ class WindowsSignalOracle(WindowsPenOracle):
         if self.cpu.reg_read(self.reg.UC_ARM64_REG_PC) != after_centroids:
             raise RuntimeError("DLL routine did not compute both standard tip centroids")
         return struct.unpack("<2d", self.cpu.mem_read(stack + 3944, 16))
+
+    def init_pen_position_model(self, config: bytes, model_id: int) -> int:
+        self.cpu.mem_write(POSITION_CONFIG, config)
+        self.cpu.mem_write(STATE + 256, struct.pack("<Q", POSITION_CONFIG))
+        self.cpu.mem_write(POSITION_FRAME + 712, bytes((model_id,)))
+        self.cpu.reg_write(self.reg.UC_ARM64_REG_W9, model_id)
+        self.cpu.reg_write(self.reg.UC_ARM64_REG_X20, STATE)
+        self.cpu.reg_write(self.reg.UC_ARM64_REG_X21, POSITION_FRAME)
+        after_model = self.base + 0x2F218
+        self.cpu.emu_start(self.base + 0x2F17C, after_model, timeout=100000, count=100)
+        if self.cpu.reg_read(self.reg.UC_ARM64_REG_PC) != after_model:
+            raise RuntimeError("DLL routine did not select the pen model tuning")
+        return struct.unpack("<I", self.cpu.mem_read(STATE, 4))[0]
+
+    def select_position_state(
+        self, banks: tuple[hp.PositionEvidence, hp.PositionEvidence], window_state: int,
+        receiver_state: int, signal_valid: bool, ring_available: bool, prefer_ring: bool,
+    ) -> tuple[tuple[hp.PositionEvidence, hp.PositionEvidence], tuple[int, int, int]]:
+        offsets = (65, 69, 67, 71, 73, 75)
+        for axis, bank in enumerate(banks):
+            fields = (bank.primary_present, bank.primary_rejected, bank.secondary_present,
+                      bank.secondary_rejected, bank.refresh_hold, bank.keep_secondary)
+            for offset, value in zip(offsets, fields):
+                self.cpu.mem_write(POSITION_FRAME + offset + axis, bytes((value,)))
+        self.cpu.mem_write(POSITION_FRAME + 688, bytes((window_state,)))
+        self.cpu.mem_write(POSITION_FRAME + 1008, bytes((signal_valid,)))
+        self.cpu.mem_write(STATE + 256, struct.pack("<Q", POSITION_CONFIG))
+        self.cpu.mem_write(STATE + 3199, bytes((ring_available,)))
+        self.cpu.mem_write(POSITION_CONFIG + 1249, bytes((prefer_ring,)))
+        self.call(0x34608, STATE, POSITION_FRAME)
+
+        for register, value in (
+            (self.reg.UC_ARM64_REG_W10, receiver_state), (self.reg.UC_ARM64_REG_W11, 4),
+            (self.reg.UC_ARM64_REG_W19, 1), (self.reg.UC_ARM64_REG_X20, STATE),
+            (self.reg.UC_ARM64_REG_X21, POSITION_FRAME), (self.reg.UC_ARM64_REG_X22, STATE + 228),
+        ):
+            self.cpu.reg_write(register, value)
+        after_state = self.base + (0x2F65C if signal_valid and receiver_state in (0, 1, 2, 5) else 0x2F5F8)
+        self.cpu.emu_start(self.base + 0x2F538, after_state, timeout=100000, count=100)
+        if self.cpu.reg_read(self.reg.UC_ARM64_REG_PC) != after_state:
+            raise RuntimeError("DLL routine did not classify the position state")
+        state0, state1, mode = struct.unpack("<2B2xI", self.cpu.mem_read(STATE + 224, 8))
+        evidence = [hp.PositionEvidence(*(bool(self.cpu.mem_read(POSITION_FRAME + offset + axis, 1)[0])
+                                          for offset in offsets)) for axis in range(2)]
+        return (evidence[0], evidence[1]), (mode, state0, state1)
 
     def scale_panel_position(self, centroid: float, axis: int, scale: float) -> int:
         self.cpu.mem_write(STATE + 248, struct.pack("<Q", CONFIG))
@@ -205,6 +252,40 @@ def check_position(oracle: WindowsSignalOracle, rng: random.Random) -> None:
     print("Position: 8,000 centroid and 5,500 complex peak cases matched")
 
 
+def check_position_tracking(oracle: WindowsSignalOracle, rng: random.Random) -> None:
+    valid = hp.PositionEvidence(primary_present=True)
+    missing = hp.PositionEvidence()
+    for receiver in range(256):
+        for signal, ring, prefer, bank0, bank1 in product((False, True), repeat=5):
+            banks = (valid if bank0 else missing, valid if bank1 else missing)
+            effective, states = oracle.select_position_state(banks, 0, receiver, signal, ring, prefer)
+            cases = (receiver, signal, ring, prefer, bank0, bank1)
+            compare("unheld position evidence", effective, banks, cases)
+            compare("position state", states, hp.select_position_mode(receiver, signal, ring, prefer, banks), cases)
+    print("Position mode: all 8,192 prepared state combinations matched")
+
+    tracking = hp.PositionTracking()
+    oracle.cpu.mem_write(STATE + 2344, bytes(2))
+    for case in range(4096):
+        if case % 64 == 0:
+            banks = (valid, hp.PositionEvidence(refresh_hold=True))
+        elif case % 64 < 35:
+            banks = (missing, missing)
+        else:
+            banks = (hp.PositionEvidence(*(bool(rng.getrandbits(1)) for _ in range(6))),
+                     hp.PositionEvidence(*(bool(rng.getrandbits(1)) for _ in range(6))))
+        window = (1, 1, 2, 0)[case % 4]
+        receiver = rng.randrange(7)
+        signal, ring, prefer = (bool(rng.getrandbits(1)) for _ in range(3))
+        adjusted = tracking.update(banks, window)
+        actual, states = oracle.select_position_state(banks, window, receiver, signal, ring, prefer)
+        compare("position evidence carry", actual, adjusted, (case,))
+        compare("position hold counters", tuple(oracle.cpu.mem_read(STATE + 2344, 2)), tracking.hold, (case,))
+        compare("position modes after carry", states,
+                hp.select_position_mode(receiver, signal, ring, prefer, adjusted), (case,))
+    print("Position evidence carry: both hold counters, evidence, and states matched on 4,096 sequential frames")
+
+
 def check_digital(oracle: WindowsSignalOracle, rng: random.Random) -> None:
     accepted = 0
     for value in range(2**16):
@@ -293,6 +374,7 @@ def main() -> int:
         oracle = WindowsSignalOracle(args.dll)
         rng = random.Random(0x0C83)
         check_position(oracle, rng)
+        check_position_tracking(oracle, rng)
         check_digital(oracle, rng)
         check_pen_id(oracle, rng)
         check_downlink_pairs(oracle, rng)

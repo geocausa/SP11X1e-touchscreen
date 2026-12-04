@@ -21,7 +21,8 @@ from tools.pen_hasta_prototype import single_panel_position_scales
 PROJECT = 0x0C83
 TUNING_OFFSET = 0x20F0
 TUNING_LENGTH = 298
-STANDARD_POSITION_EXPONENTS = 0x2340
+POSITION_RECEIVER_CONFIG = 0x2224
+POSITION_MODEL_STRIDE = 300
 POSITION_EDGE_GAINS = 0x5D0
 ROLE_TABLES = {0: (0xEC, 1), 1: (0xB4, 2), 2: (0xD0, 2), 4: (0x04, 8), 5: (0x68, 6)}
 TUNING_FIELDS = {
@@ -51,10 +52,17 @@ def read_pen_tuning(dll: Path) -> bytes:
     return _read_project_fields(dll, TUNING_OFFSET, TUNING_LENGTH)
 
 
-def read_standard_position_exponents(dll: Path) -> tuple[tuple[float, float], tuple[float, float]]:
+def read_position_receiver_config(dll: Path) -> bytes:
+    """Read the local OLED receiver configuration and its four model tables."""
+    return _read_project_fields(dll, POSITION_RECEIVER_CONFIG, 1250)
+
+
+def standard_position_exponents(config: bytes, model_class: int) -> tuple[tuple[float, float], tuple[float, float]]:
     """Read the two primary-bank exponent pairs for standard receiver modes 0 and 1."""
-    bank0_mode0, bank1_mode0, bank0_mode1, bank1_mode1 = struct.unpack(
-        "<4f", _read_project_fields(dll, STANDARD_POSITION_EXPONENTS, 16),
+    if not 0 <= model_class < 4 or len(config) < 4 * POSITION_MODEL_STRIDE:
+        raise ValueError("incomplete standard pen model tuning")
+    bank0_mode0, bank1_mode0, bank0_mode1, bank1_mode1 = struct.unpack_from(
+        "<4f", config, model_class * POSITION_MODEL_STRIDE + 284,
     )
     return (bank0_mode0, bank1_mode0), (bank0_mode1, bank1_mode1)
 
@@ -117,11 +125,15 @@ def main() -> int:
     args = parser.parse_args()
     try:
         tuning = read_pen_tuning(args.dll)
+        receiver = read_position_receiver_config(args.dll)
+        exponents = [standard_position_exponents(receiver, model) for model in range(4)]
         geometry = position_panel_geometry(read_position_panel_config(args.dll))
         result = {"project_id": PROJECT, "carrier_pairs_by_role": {
             role: carrier_pairs(tuning, role) for role in ROLE_TABLES
         }, "settings": {name: tuning[offset] for name, offset in TUNING_FIELDS.items()},
-            "standard_position_exponents_by_mode": dict(enumerate(read_standard_position_exponents(args.dll))),
+            "standard_position_exponents_by_mode": dict(enumerate(exponents[0])),
+            "standard_position_exponents_by_model": {
+                model: dict(enumerate(modes)) for model, modes in enumerate(exponents)},
             "position_edge_gains_by_mode": dict(enumerate(read_position_edge_gains(args.dll))),
             "position_panel_geometry": {**asdict(geometry), "scales": geometry.scales()}}
     except (OSError, ValueError) as exc:

@@ -22,12 +22,14 @@ from tools.inspect_pen_ccp import (
     position_inputs_from_records,
 )
 from tools.pen_hasta_prototype import (
-    SlotAllocator, combine_hybrid_pressure_10bit, estimate_pressure_bank,
+    PositionEvidence, SlotAllocator, combine_hybrid_pressure_10bit, estimate_pressure_bank, pen_model_class,
+    select_position_mode,
     scale_pressure_internal, select_pressure_refinement, standard_tip_position,
 )
 from tools.read_pen_tuning import (
     TUNING_FIELDS, carrier_pairs, position_panel_geometry, read_pen_tuning,
-    read_position_edge_gains, read_position_panel_config, read_standard_position_exponents,
+    read_position_edge_gains, read_position_panel_config, read_position_receiver_config,
+    standard_position_exponents,
 )
 
 ROUTE = 0x67080
@@ -258,7 +260,7 @@ def check_pressure_block_boundaries(oracle: WindowsPenOracle, packets: list[byte
 
 def check_position_rows(
     oracle: WindowsPenOracle, signal: WindowsSignalOracle, rng: random.Random,
-    exponents: tuple[tuple[float, float], tuple[float, float]],
+    receiver_config: bytes,
     edge_gains: tuple[tuple[tuple[float, float], tuple[float, float]], ...],
     panel_config: bytes,
 ) -> None:
@@ -328,13 +330,24 @@ def check_position_rows(
         if clipped:
             continue
         primary = expected[:2]
-        mode = (case // 2) % 2
+        model_id = (0, 8, 0x10, 0x13)[case // 4 % 4]
+        model_class = pen_model_class(model_id)
+        compare("position model tuning", signal.init_pen_position_model(receiver_config, model_id),
+                model_class, (case, model_id))
+        receiver_state = (case // 2) % 2
+        evidence = (PositionEvidence(True), PositionEvidence(True))
+        _, native_state = signal.select_position_state(
+            evidence, 1, receiver_state, True, False, bool(receiver_config[1249]),
+        )
+        mode, _, _ = select_position_mode(receiver_state, True, False, bool(receiver_config[1249]), evidence)
+        compare("position centroid mode", native_state[0], mode, (case, receiver_state))
+        exponents = standard_position_exponents(receiver_config, model_class)
         native_powers = struct.unpack("<18I", cpu.mem_read(PEN_STATE + 5264, 72))
         peaks = list(cpu.mem_read(PEN_STATE + 5552, 2))
         native_centroids = signal.standard_tip_centroids(
             [native_powers[:9], native_powers[9:]],
             [peak - row["first_antenna"] for peak, row in zip(peaks, primary)],
-            peaks, exponents, mode,
+            peaks, native_state[0],
         )
         for axis, row in enumerate(primary):
             position = standard_tip_position(
@@ -549,7 +562,7 @@ def main() -> int:
         pressure_signals = check_fsk_pressure(WindowsFskOracle(args.dll), tuning)
         check_pressure_masks(oracle, rng, pressure_signals, tuning)
         check_position_rows(oracle, WindowsSignalOracle(args.dll), rng,
-                            read_standard_position_exponents(args.dll), read_position_edge_gains(args.dll),
+                            read_position_receiver_config(args.dll), read_position_edge_gains(args.dll),
                             read_position_panel_config(args.dll))
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")

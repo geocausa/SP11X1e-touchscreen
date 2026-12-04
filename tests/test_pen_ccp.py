@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from tools.inspect_pen_ccp import HEAT_REPORT_IDS, PressureFskTuning, inspect_report, parse_vendor, replay_windows
-from tools.read_pen_tuning import carrier_pairs, position_panel_geometry
+from tools.read_pen_tuning import carrier_pairs, position_panel_geometry, standard_position_exponents
 
 
 def record(kind, data=b"", flags=0):
@@ -33,6 +33,15 @@ def spb_body(vendor):
 
 
 class PenCcpTests(unittest.TestCase):
+    def test_position_exponents_keep_model_mode_and_bank_order(self):
+        config = bytearray(1250)
+        for model in range(4):
+            struct.pack_into("<4f", config, 284 + model * 300, model + 1, model + 2, model + 3, model + 4)
+        self.assertEqual(standard_position_exponents(config, 0), ((1, 2), (3, 4)))
+        self.assertEqual(standard_position_exponents(config, 3), ((4, 5), (6, 7)))
+        with self.assertRaisesRegex(ValueError, "model tuning"):
+            standard_position_exponents(config, 4)
+
     def test_single_panel_geometry_keeps_axes_and_trim_separate(self):
         config = bytearray(0x77A)
         config[0x38] = 1
