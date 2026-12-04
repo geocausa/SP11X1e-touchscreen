@@ -3,13 +3,17 @@
 #include <linux/errno.h>
 #include <linux/math.h>
 #include <linux/string.h>
+#include <linux/unaligned.h>
 
 #include "g6ts_pen_pressure.h"
 
 #define G6TS_PRESSURE_FRAC_BITS	23
 #define G6TS_PRESSURE_MAX_INDEX	256
 #define G6TS_PRESSURE_BANK_MASK	0x7f
-#define G6TS_PRESSURE_SYMBOLS	0x3f
+#define G6TS_PRESSURE_SYMBOL_MASK	0x3f
+#define G6TS_PRESSURE_CARRIER_ROWS	16
+#define G6TS_PRESSURE_FSK_MODE		3
+#define G6TS_PRESSURE_SINGLE_STRENGTH	48879
 
 struct g6ts_pressure_segment {
 	u8 start;
@@ -48,48 +52,63 @@ static s64 g6ts_pressure_round(s64 value)
 	return value < 0 ? -(s64)magnitude : (s64)magnitude;
 }
 
+static u32 g6ts_pressure_round_root(u64 radicand)
+{
+	u64 root = int_sqrt64(radicand >> 2);
+	u64 midpoint = 2 * root + 1;
+
+	return root + (radicand >= midpoint * midpoint);
+}
+
 /* A square root of a positive binary32 integer, returned on the Q23 grid. */
 static s64 g6ts_pressure_sqrt(u64 value)
 {
 	unsigned int exponent;
 	int shift;
-	u64 radicand, root, midpoint;
+	u64 radicand;
 
 	if (!value)
 		return 0;
 	exponent = (fls64(value) - 1 - G6TS_PRESSURE_FRAC_BITS) / 2;
 	shift = G6TS_PRESSURE_FRAC_BITS + 2 - 2 * exponent;
 	radicand = shift >= 0 ? value << shift : value >> -shift;
-	root = int_sqrt64(radicand >> 2);
-	midpoint = 2 * root + 1;
-	root += radicand >= midpoint * midpoint;
-	return root << exponent;
+	return (s64)g6ts_pressure_round_root(radicand) << exponent;
+}
+
+/* Divide positive binary32 values on the same grid, rounding to 24 bits. */
+static u32 g6ts_pressure_divide(u64 numerator, u64 denominator, int *exponent)
+{
+	u32 ratio = BIT(23);
+	u64 remainder;
+	int bit;
+
+	*exponent = fls64(numerator) - fls64(denominator);
+	if (*exponent < 0)
+		numerator <<= -*exponent;
+	else
+		denominator <<= *exponent;
+	if (numerator < denominator) {
+		(*exponent)--;
+		numerator <<= 1;
+	}
+	remainder = numerator - denominator;
+	for (bit = 22; bit >= 0; bit--) {
+		remainder <<= 1;
+		if (remainder >= denominator) {
+			remainder -= denominator;
+			ratio |= BIT(bit);
+		}
+	}
+	return ratio + (2 * remainder > denominator ||
+			(2 * remainder == denominator && (ratio & 1)));
 }
 
 static u16 g6ts_pressure_frequency_index(u64 magnitude, u64 frequency)
 {
-	int exponent = fls64(magnitude) - fls64(frequency);
-	u32 ratio = BIT(23);
-	u64 remainder, half;
+	int exponent, shift;
 	s64 index;
-	int bit, shift;
-
-	/* The frequency denominator is several thousand times the magnitude. */
-	magnitude <<= -exponent;
-	if (magnitude < frequency) {
-		exponent--;
-		magnitude <<= 1;
-	}
-	remainder = magnitude - frequency;
-	for (bit = 22; bit >= 0; bit--) {
-		remainder <<= 1;
-		if (remainder >= frequency) {
-			remainder -= frequency;
-			ratio |= BIT(bit);
-		}
-	}
-	ratio += 2 * remainder > frequency ||
-		 (2 * remainder == frequency && (ratio & 1));
+	u32 ratio = g6ts_pressure_divide(magnitude, frequency, &exponent);
+	u64 half;
 
 	shift = 23 - exponent;
 	index = g6ts_pressure_round((s64)ratio * 22054884 - ((s64)945 << shift));
@@ -214,9 +233,9 @@ u16 g6ts_pen_refine_pressure(u16 coarse, u8 word, u8 confidence,
 	if (digital_only) {
 		if (!window_present)
 			return 0;
-		if ((confidence & G6TS_PRESSURE_SYMBOLS) != G6TS_PRESSURE_SYMBOLS)
+		if ((confidence & G6TS_PRESSURE_SYMBOL_MASK) != G6TS_PRESSURE_SYMBOL_MASK)
 			return G6TS_PEN_PRESSURE_INVALID;
-		return (word & G6TS_PRESSURE_SYMBOLS) << 4;
+		return (word & G6TS_PRESSURE_SYMBOL_MASK) << 4;
 	}
 	if (coarse > G6TS_PRESSURE_MAX_INDEX)
 		return G6TS_PEN_PRESSURE_INVALID;
@@ -250,4 +269,203 @@ u16 g6ts_pen_scale_pressure(u16 raw)
 	if (raw == G6TS_PEN_PRESSURE_INVALID)
 		return raw;
 	return raw <= 1024 ? raw * 4 : 4096;
+}
+
+struct g6ts_pressure_reference {
+	u32 divisor[2];
+	u32 floor[2];
+	u32 score;
+	s8 antenna;
+	u8 bank;
+	u8 carrier;
+};
+
+static u32 g6ts_pressure_power_at(const struct g6ts_pen_dft_row *row, unsigned int offset)
+{
+	int real = row->real[offset], imaginary = row->imaginary[offset];
+
+	return (u32)(real * real) + (u32)(imaginary * imaginary);
+}
+
+static u32 g6ts_pressure_score(u32 power, u32 divisor)
+{
+	int exponent;
+	u32 significand;
+
+	significand = g6ts_pressure_divide(g6ts_pressure_round(power),
+					   g6ts_pressure_round(divisor + 1), &exponent);
+	/* A positive normalized binary32 encoding sorts in numeric order. */
+	return ((exponent + 126) << 23) + significand;
+}
+
+static int g6ts_pressure_select_reference(const struct g6ts_pen_ccp_frame *frame,
+					  const struct g6ts_pen_pressure_fsk_tuning *tuning,
+					  struct g6ts_pressure_reference *best)
+{
+	struct g6ts_pen_dft_row row;
+	unsigned int bank, carrier;
+	u32 minimum = ~0U, maximum = 0;
+
+	for (bank = 0; bank < G6TS_PEN_BANKS; bank++) {
+		struct g6ts_pressure_reference candidate = { .bank = bank };
+		s8 first_peak = 0;
+
+		for (carrier = 0; carrier < 2; carrier++) {
+			unsigned int bin = tuning->carriers[0][carrier];
+			unsigned int index = bank * G6TS_PRESSURE_CARRIER_ROWS + bin;
+			u16 threshold = get_unaligned_le16(frame->reference_threshold +
+							   (2 * bank + carrier) * 2);
+			u32 amplitude, power, center, score;
+
+			if (!threshold || threshold == 0xffff)
+				return -ENODATA;
+			g6ts_pen_ccp_read_row(frame, bank, bin, &row);
+			if (carrier && row.peak != first_peak)
+				return -ENODATA;
+			first_peak = row.peak;
+			center = g6ts_pressure_power_at(&row, 4);
+			if (center < minimum)
+				minimum = center;
+			if (center > maximum)
+				maximum = center;
+
+			candidate.floor[carrier] = 2U * tuning->gain * threshold;
+			amplitude = get_unaligned_le16(frame->reference_amplitude + index * 2);
+			candidate.divisor[carrier] = (2U * amplitude * amplitude) / 9;
+			power = get_unaligned_le32(frame->reference_power + index * 4);
+			if (power <= candidate.floor[carrier])
+				continue;
+			score = g6ts_pressure_score(power, candidate.divisor[carrier]);
+			if (score <= candidate.score)
+				continue;
+			candidate.score = score;
+			candidate.antenna = row.peak;
+			candidate.carrier = carrier;
+		}
+		if (candidate.score > best->score)
+			*best = candidate;
+	}
+	if (4ULL * minimum < maximum || !best->score)
+		return -ENODATA;
+	return 0;
+}
+
+static s32 g6ts_pressure_symbol(const struct g6ts_pen_ccp_frame *frame,
+				const struct g6ts_pressure_reference *reference,
+				const u8 carriers[2], u8 scale)
+{
+	struct g6ts_pen_dft_row zero, one;
+	bool have_zero = carriers[0] != G6TS_PEN_CARRIER_ABSENT;
+	bool have_one = carriers[1] != G6TS_PEN_CARRIER_ABSENT;
+	const struct g6ts_pen_dft_row *origin;
+	u32 zero_power, one_power;
+	u8 offset;
+
+	if (!have_zero && !have_one)
+		return 0;
+	if (have_zero)
+		g6ts_pen_ccp_read_row(frame, reference->bank, carriers[0], &zero);
+	if (have_one)
+		g6ts_pen_ccp_read_row(frame, reference->bank, carriers[1], &one);
+	origin = have_one && (!have_zero || reference->carrier) ? &one : &zero;
+	offset = reference->antenna - origin->first;
+	if (offset >= G6TS_PEN_ANTENNAS_PER_ROW)
+		return 0;
+	if (!have_zero || !have_one) {
+		u32 threshold = scale * reference->divisor[have_one];
+		bool strong = g6ts_pressure_power_at(origin, offset) > threshold;
+
+		return strong == have_one ? G6TS_PRESSURE_SINGLE_STRENGTH :
+					    -G6TS_PRESSURE_SINGLE_STRENGTH;
+	}
+	zero_power = g6ts_pressure_power_at(&zero, offset);
+	one_power = g6ts_pressure_power_at(&one, offset);
+	if (zero_power < reference->floor[0] && one_power < reference->floor[1])
+		return 0;
+	if (!reference->divisor[0] || !reference->divisor[1])
+		return 0;
+	return (s32)(one_power / reference->divisor[1] - zero_power / reference->divisor[0]);
+}
+
+int g6ts_pen_decode_pressure(const struct g6ts_pen_ccp_frame *frame,
+			     const struct g6ts_pen_pressure_fsk_tuning *tuning,
+			     struct g6ts_pen_pressure_symbols *symbols)
+{
+	struct g6ts_pressure_reference reference = {};
+	unsigned int symbol, tone;
+	u16 required = 0;
+	int ret;
+
+	memset(symbols, 0, sizeof(*symbols));
+	if (frame->window_type != G6TS_PEN_PRESSURE_WINDOW ||
+	    frame->bins != G6TS_PRESSURE_CARRIER_ROWS ||
+	    frame->digital_receiver_mode != G6TS_PRESSURE_FSK_MODE ||
+	    !frame->reference_threshold || !frame->reference_power || !frame->reference_amplitude ||
+	    !frame->banks[0] || !frame->banks[1])
+		return -ENODATA;
+	for (symbol = 0; symbol < G6TS_PEN_PRESSURE_SYMBOLS; symbol++) {
+		for (tone = 0; tone < 2; tone++) {
+			u8 carrier = tuning->carriers[symbol][tone];
+
+			if (symbol && carrier == G6TS_PEN_CARRIER_ABSENT)
+				continue;
+			if (carrier >= G6TS_PRESSURE_CARRIER_ROWS)
+				return -EINVAL;
+			required |= BIT(carrier);
+		}
+	}
+	if ((frame->frequency_mask[0] & required) != required ||
+	    (frame->frequency_mask[1] & required) != required)
+		return -ENODATA;
+	ret = g6ts_pressure_select_reference(frame, tuning, &reference);
+	if (ret)
+		return ret;
+	for (symbol = 0; symbol < G6TS_PEN_PRESSURE_SYMBOLS; symbol++) {
+		s32 strength = g6ts_pressure_symbol(frame, &reference, tuning->carriers[symbol],
+						  tuning->single_carrier_scale);
+
+		symbols->strength[symbol] = strength;
+		symbols->word = (symbols->word << 1) | (strength > 0);
+	}
+	return 0;
+}
+
+/* Return the integer part of the rounded binary32 square root. */
+static u32 g6ts_pressure_confidence_floor(u32 threshold)
+{
+	u32 exponent, significand, root;
+	int shift;
+
+	if (threshold == BIT(31))	/* negative zero */
+		return 0;
+	if (threshold >= 0x5e800000)	/* sqrt(threshold) >= 2^31 or invalid */
+		return BIT(31);
+	if (threshold < 0x3f800000)	/* sqrt(threshold) < 1 */
+		return 0;
+	exponent = (threshold >> 23) - 127;
+	significand = (threshold & 0x7fffff) | BIT(23);
+	root = g6ts_pressure_round_root((u64)significand << (25 + (exponent & 1)));
+	shift = 23 - (int)(exponent / 2);
+	return shift >= 0 ? root >> shift : root << -shift;
+}
+
+u16 g6ts_pen_finish_pressure(u16 coarse, const struct g6ts_pen_pressure_symbols *symbols,
+			     u32 threshold_bits, bool digital_only, bool window_present)
+{
+	u32 cutoff = g6ts_pressure_confidence_floor(threshold_bits);
+	unsigned int i;
+	u8 word = 0, confidence = 0;
+	u16 raw;
+
+	if (symbols) {
+		word = symbols->word;
+		for (i = 0; i < G6TS_PEN_PRESSURE_SYMBOLS; i++) {
+			s64 magnitude = symbols->strength[i];
+
+			magnitude = magnitude < 0 ? -magnitude : magnitude;
+			confidence = (confidence << 1) | (g6ts_pressure_round(magnitude) > cutoff);
+		}
+	}
+	raw = g6ts_pen_refine_pressure(coarse, word, confidence, digital_only, window_present);
+	return g6ts_pen_scale_pressure(raw);
 }

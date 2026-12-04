@@ -587,7 +587,10 @@ correlations supplied by the preceding decoder.
 
 ### 5.2 Stage 2 — Hybrid Digital Pressure Unwrapping
 
-Given 6 decoded digital pressure bits `b[0..5]` (each gated by correlation magnitude `|corr_i| > sqrt(threshold)`):
+Given 6 decoded digital pressure bits `b[0..5]`, Windows compares
+the unsigned magnitude of each correlation against the square root of
+the caller's threshold. It rounds both operands to binary32 and requires
+the magnitude to be strictly greater.
 
 - **6-bit digital-only mode:** The result is zero when the digital window is missing. For a present window, all six bits must pass confidence to produce `p10 = (b0<<9)|(b1<<8)|(b2<<7)|(b3<<6)|(b4<<5)|(b5<<4)`. A present window with a low-confidence bit produces `0xFFFF`.
 - **Hybrid analog+digital mode (standard MPP 2.5/2.6):**
@@ -625,9 +628,9 @@ check needs the amplitude and noise records. The per-window threshold
 record is optional for coarse pressure. The kernel retains a view of
 the reference tables for the digital stage. It reproduces the frequency
 calculation's binary32 rounding with integer operations. The caller
-retains the bank caches and resets them at lift. The refinement
-accepts the packed six-bit word and confidence mask from a separate
-demodulator. The kernel scaler implements the identity curve and
+retains the bank caches and resets them at lift. The refinement consumes
+the six symbols from the kernel FSK decoder and computes confidence from
+their strengths. The kernel scaler implements the identity curve and
 preserves the invalid sentinel for report assembly.
 
 ### Comparing with the installed Windows processor
@@ -684,6 +687,14 @@ carriers and the last three use one carrier each. The same checker matches
 the bits and signed strengths on all 64 synthetic pressure words. Its selected
 FSK path uses the OLED tuning and prepared masks, both banks available,
 and synthetic reference amplitudes and thresholds.
+
+The kernel decoder reads these reference tables from the same CCP section
+as the carrier samples. For the verified OLED FSK path it requires
+explicit reference thresholds, aligned reference peaks, and both banks
+with the configured carriers available. Its signed strengths and bits
+matched Windows on 1,024 synthetic windows using both JNR layouts.
+The pressure finisher matched another 12,288 confidence, refinement and
+scaling cases against the installed processor.
 
 The DLL’s version-4 project block for `0x0C83` contains the pen tuning data
 at project offset `0x20f0`. The local extractor reads that block and reports

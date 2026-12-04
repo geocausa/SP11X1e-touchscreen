@@ -25,7 +25,7 @@ from tools.inspect_pen_ccp import (
 from tools.pen_hasta_prototype import (
     PositionBaseline, PositionEvidence, PositionTracking, SlotAllocator, adjust_position_baseline, centroid_3pt_power,
     combine_hybrid_pressure_10bit, estimate_pressure_bank, estimate_provisional_ring_position, pen_model_class,
-    position_peak_matches,
+    position_peak_matches, pressure_symbol_confidence,
     scale_pen_antenna_centroid,
     scale_pressure_internal, select_position_edge_mode, select_position_mode,
     select_pressure_refinement, standard_tilt_from_ring, standard_tip_position,
@@ -972,7 +972,7 @@ def check_pressure_masks(
             if mode == 0 and frame_kind not in (2, 3, 4):
                 coarse, _ = select_pressure_refinement(*expected_banks)
             refined = combine_hybrid_pressure_10bit(
-                coarse, bits, [value * value > PRESSURE_THRESHOLD for value in correlations],
+                coarse, bits, pressure_symbol_confidence(correlations, PRESSURE_THRESHOLD),
                 digital_only_6bit=mode == 1, digital_window_present=window_present,
             )
             compare("final pressure", actual, scale_pressure_internal(refined), (kind, count, mode))

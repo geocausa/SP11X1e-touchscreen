@@ -15,11 +15,15 @@ import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
-from tools.inspect_pen_ccp import DFT_BIN, parse_vendor, position_inputs_from_records, position_tracking_inputs
+from tools.inspect_pen_ccp import (
+    DFT_BIN, PressureFskTuning, decode_pressure_records, parse_vendor, position_inputs_from_records,
+    position_tracking_inputs,
+)
 from tools.pen_hasta_prototype import (
-    PositionBaseline, PositionTracking, adjust_position_baseline, centroid_3pt_power,
+    FskTone, PositionBaseline, PositionTracking, adjust_position_baseline, centroid_3pt_power,
     combine_hybrid_pressure_10bit, estimate_pressure_bank, estimate_provisional_ring_position,
-    estimate_ring_position, position_peak_matches, scale_pen_antenna_centroid, scale_pressure_internal,
+    estimate_ring_position, position_peak_matches, pressure_symbol_confidence, scale_pen_antenna_centroid,
+    scale_pressure_internal,
     select_position_edge_mode, select_position_mode, select_pressure_refinement,
 )
 
@@ -215,6 +219,14 @@ class Pressure(ct.Structure):
     _fields_ = [("banks", PressureBank * 2), ("index", ct.c_uint16), ("refinement_bin", ct.c_int8)]
 
 
+class PressureFskConfig(ct.Structure):
+    _fields_ = [("carriers", (ct.c_uint8 * 2) * 6), ("gain", ct.c_uint8), ("single_carrier_scale", ct.c_uint8)]
+
+
+class PressureSymbols(ct.Structure):
+    _fields_ = [("strength", ct.c_int32 * 6), ("word", ct.c_uint8)]
+
+
 def evidence_bits(banks):
     return tuple(sum(getattr(bank, name) << bit for bit, name in enumerate(EVIDENCE_NAMES)) for bank in banks)
 
@@ -252,6 +264,22 @@ def pressure_records(powers, masks, kind, window, bins, digital_mode=3):
     detection = struct.pack("<12xBBBx", 2, window, 11)
     return [record(kind, jnr), record(0x59, bytes(64)), record(0x5A, selection), record(0x5C, dft),
             record(0x5E, bytes(28)), record(0x5F, metadata), record(0x62, detection), record(0x81, bytes(16))]
+
+
+def fsk_pressure_records(banks, powers, amplitudes, thresholds, kind, window, masks=(0xFFFF, 0xFFFF),
+                         digital_mode=3):
+    samples = [[tone.power_at(4) for tone in bank] for bank in banks]
+    records = pressure_records([bank[:6] for bank in samples], masks, kind, window, 16, digital_mode)
+    frame_rows = b"".join(
+        DFT_BIN.pack(0, power, *tone.real, *tone.imaginary, tone.first_antenna,
+                     tone.first_antenna + 8, tone.first_antenna + 4, 0)
+        for bank, bank_powers in zip(banks, samples) for tone, power in zip(bank, bank_powers)
+    )
+    records[1] = record(0x59, struct.pack("<32H", *amplitudes))
+    records[2] = record(0x5A, struct.pack("<32I16xBBBx", *powers, 0, 11, window))
+    records[3] = record(0x5C, struct.pack("<IBBHBB2x", window, 16, window, 0, 0, 11) + frame_rows)
+    records[-1] = record(0x81, struct.pack("<8H", *thresholds))
+    return records
 
 
 @unittest.skipUnless(CC and shutil.which(CC[0]), "an available host C compiler is required")
@@ -311,6 +339,14 @@ class KernelPenCcpTests(unittest.TestCase):
         cls.ccp.g6ts_pen_refine_pressure.restype = ct.c_uint16
         cls.ccp.g6ts_pen_scale_pressure.argtypes = [ct.c_uint16]
         cls.ccp.g6ts_pen_scale_pressure.restype = ct.c_uint16
+        cls.ccp.g6ts_pen_decode_pressure.argtypes = [
+            ct.POINTER(Frame), ct.POINTER(PressureFskConfig), ct.POINTER(PressureSymbols),
+        ]
+        cls.ccp.g6ts_pen_decode_pressure.restype = ct.c_int
+        cls.ccp.g6ts_pen_finish_pressure.argtypes = [
+            ct.c_uint16, ct.POINTER(PressureSymbols), ct.c_uint32, ct.c_bool, ct.c_bool,
+        ]
+        cls.ccp.g6ts_pen_finish_pressure.restype = ct.c_uint16
 
     def parse(self, data):
         buffer = ct.create_string_buffer(data)
@@ -770,3 +806,70 @@ class KernelPenCcpTests(unittest.TestCase):
                         self.assertEqual(self.ccp.g6ts_pen_refine_pressure(0, word, confidence, True, True), expected)
                         self.assertEqual(self.ccp.g6ts_pen_refine_pressure(0, word, confidence, True, False), 0)
         self.assertEqual(self.ccp.g6ts_pen_scale_pressure(0xffff), 0xffff)
+
+    def decode_pressure(self, frame, tuning):
+        config = PressureFskConfig(gain=tuning.gain, single_carrier_scale=tuning.lone_power_scale)
+        for pair, values in zip(config.carriers, tuning.carriers):
+            pair[:] = [255 if row is None else row for row in values]
+        symbols = PressureSymbols()
+        result = self.ccp.g6ts_pen_decode_pressure(ct.byref(frame), ct.byref(config), ct.byref(symbols))
+        return result, symbols
+
+    def finish_pressure(self, coarse, symbols, threshold, digital, present=True):
+        threshold_bits, = struct.unpack("<I", struct.pack("<f", threshold))
+        return self.ccp.g6ts_pen_finish_pressure(coarse, ct.byref(symbols) if symbols is not None else None,
+                                                threshold_bits, digital, present)
+
+    def test_kernel_pressure_decodes_symbols_from_wire_and_scales_the_result(self):
+        rng = random.Random(0x26910)
+        tuning = PressureFskTuning(((0, 1), (2, 3), (4, 5), (None, 6), (None, 7), (None, 8)), 10, 10)
+        for case in range(512):
+            real = tuple(rng.randrange(85, 145) for _ in range(6))
+            tail = tuple(90 if case & (1 << index) else 1 for index in range(3))
+            tones = [FskTone(16, (power,) * 9, (0,) * 9) for power in real + tail + (0,) * 7]
+            banks = tones, [FskTone(32, tone.real, tone.imaginary) for tone in tones]
+            reference = [rng.randrange(2**32) for _ in range(32)]
+            amplitudes = [rng.randrange(1 << 16) if case & 1 else rng.randrange(22, 45) for _ in range(32)]
+            thresholds = tuple(rng.randrange(1, 6) for _ in range(8))
+            records = fsk_pressure_records(banks, reference, amplitudes, thresholds,
+                                           (0x58, 0x80)[case % 2], case % 256)
+            block = b"".join(records)
+            result, frame, _buffer = self.parse(block)
+            self.assertEqual(result, 3)
+            replay = [asdict(r) for r in parse_vendor(block, include_dft_bins=True)]
+            window = next(r["fields"] for r in replay if r["kind"] == 0x5C)
+            bits, strengths = decode_pressure_records(replay, window, tuning)
+            result, actual = self.decode_pressure(frame, tuning)
+            self.assertEqual(result, 0, f"pressure FSK case {case}")
+            self.assertEqual(tuple(actual.strength), tuple(strengths))
+            self.assertEqual(actual.word, int("".join(map(str, bits)), 2))
+            coarse = rng.randrange(257)
+            for digital in (False, True):
+                expected = combine_hybrid_pressure_10bit(coarse, bits, [abs(s) > 4 for s in strengths], digital)
+                self.assertEqual(self.finish_pressure(coarse, actual, 16.0, digital),
+                                 scale_pressure_internal(expected))
+
+        for block in (b"".join(records[:-1]), b"".join(records[:-1] + [record(0x81, bytes(16))])):
+            result, frame, _buffer = self.parse(block)
+            self.assertEqual(result, 3)
+            status, actual = self.decode_pressure(frame, tuning)
+            self.assertEqual(status, -errno.ENODATA)
+            self.assertEqual(bytes(actual), bytes(ct.sizeof(actual)))
+
+        for masks, mode in (((0xFFFE, 0xFFFF), 3), ((0xFFFF, 0xFFFF), 1)):
+            records = fsk_pressure_records(banks, reference, amplitudes, thresholds, 0x80, 9, masks, mode)
+            result, frame, _buffer = self.parse(b"".join(records))
+            self.assertEqual(result, 3)
+            self.assertEqual(self.decode_pressure(frame, tuning)[0], -errno.ENODATA)
+
+    def test_kernel_pressure_confidence_uses_rounded_binary32_magnitude_and_root(self):
+        symbols = PressureSymbols((ct.c_int32 * 6)(-2**31, 16777217, -4, 5, 8, 0), 0x2d)
+        for threshold in (-0.0, 0.0, 0.99999994, 16.0, 24.999998, 25.0, 2**48, 2**62):
+            valid = pressure_symbol_confidence(symbols.strength, threshold)
+            bits = [(symbols.word >> bit) & 1 for bit in range(5, -1, -1)]
+            for digital in (False, True):
+                expected = combine_hybrid_pressure_10bit(85, bits, valid, digital)
+                self.assertEqual(self.finish_pressure(85, symbols, threshold, digital),
+                                 scale_pressure_internal(expected))
+        self.assertEqual(self.finish_pressure(85, None, 16.0, True, False), 0)
+        self.assertEqual(self.finish_pressure(85, None, 16.0, True, True), 0xffff)

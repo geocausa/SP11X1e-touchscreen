@@ -19,7 +19,7 @@ if __package__ in (None, ""):
 
 from tools.pen_hasta_prototype import (
     apply_pressure_curve, calculate_coarse_pressure_index, combine_hybrid_pressure_10bit,
-    scale_pressure_internal,
+    pressure_symbol_confidence, scale_pressure_internal,
 )
 
 DLL_SHA256 = "615a28136f14678298dcd9f009c9295456a9e7ce878717b58d371d343b4c7132"
@@ -90,14 +90,18 @@ class WindowsPenOracle:
         return struct.unpack("<H", self.cpu.mem_read(RESULT, 2))[0]
 
     def hybrid(self, coarse: int, bits: list[int], valid: list[bool], digital: bool) -> int:
+        return self.refine_correlations(coarse, bits, [10 if flag else 4 for flag in valid], 16.0, digital)
+
+    def refine_correlations(self, coarse: int, bits: list[int], strengths: list[int],
+                            threshold: float, digital: bool, *, window_present: bool = True) -> int:
         self.cpu.mem_write(STATE + 64, struct.pack("<Q", CONFIG))
-        self.cpu.mem_write(CONFIG, struct.pack("<f", 16.0))
+        self.cpu.mem_write(CONFIG, struct.pack("<f", threshold))
         self.cpu.mem_write(RESULT, struct.pack("<H6x", coarse))
         window = bytearray(800)
-        struct.pack_into("<6i", window, 672, *(10 if flag else 4 for flag in valid))
+        struct.pack_into("<6i", window, 672, *strengths)
         window[704:710] = bytes(bits)
         window[774] = digital
-        window[776] = 1  # Digital window present.
+        window[776] = window_present
         self.cpu.mem_write(WINDOW, bytes(window))
         self.call(HYBRID, STATE, RESULT, WINDOW)
         return struct.unpack("<H", self.cpu.mem_read(RESULT, 2))[0]
@@ -168,6 +172,20 @@ def main() -> int:
                                 combine_hybrid_pressure_10bit(coarse, bits, valid, digital),
                                 (coarse, bits, valid, digital))
         print(f"Hybrid and digital pressure: {(len(coarse_values) + 1) * 64**2} cases matched")
+
+        for case in range(1024):
+            strengths = [random_source.choice((-2**31, -16777217, -4, 0, 5, 16777217)) for _ in range(6)]
+            square, = struct.unpack("<I", struct.pack("<f", abs(strengths[0]) ** 2))
+            threshold, = struct.unpack("<f", struct.pack("<I", max(0, square + case % 5 - 2)))
+            digital, present = bool(case & 1), bool(case & 2)
+            coarse = 0 if digital else coarse_values[case % len(coarse_values)]
+            word = bit_pattern(case % 64)
+            valid = pressure_symbol_confidence(strengths, threshold)
+            compare("pressure confidence at rounding boundaries",
+                    oracle.refine_correlations(coarse, word, strengths, threshold, digital, window_present=present),
+                    combine_hybrid_pressure_10bit(coarse, word, valid, digital, digital_window_present=present),
+                    (case,))
+        print("Pressure confidence: 1,024 rounding boundary cases matched")
 
         coefficients = ((0, 1, 0, 0, 1), (1, 3, -2, 0, 1), (2, 1, 0, 0, 7),
                         (2, 1, -90, 0, 4), (2, 3, 7, 1, 1), (2, 1, 0, 0, 0))

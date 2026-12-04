@@ -871,6 +871,13 @@ def combine_hybrid_pressure_10bit(
     return (candidate << 2) | lsb
 
 
+def pressure_symbol_confidence(strengths: Sequence[int], threshold: float) -> list[bool]:
+    """Compare binary32 correlation magnitudes with the rounded square root."""
+    threshold = _f32(threshold)
+    cutoff = _f32(math.sqrt(threshold)) if threshold >= 0 else math.nan
+    return [_f32(abs(value)) > cutoff for value in strengths]
+
+
 def apply_pressure_curve(
     pressure: float,
     curve_type: int,
