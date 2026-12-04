@@ -2,8 +2,9 @@
 
 The [production-v1 candidate](../production-v1/README.md) provides verified
 finger multitouch on the tested Surface Pro 11 OLED. Native pen processing has
-an [offline prototype and Windows comparison tools](PEN_HASTA_RECEIVER_SPEC.md).
-Its Linux input device, live receiver, and companion features remain open.
+an [offline prototype and Windows comparison tools](PEN_HASTA_RECEIVER_SPEC.md)
+and a Linux input adapter for decoded reports. The live receiver and companion
+features remain open.
 
 ## Capability and evidence map
 
@@ -16,7 +17,7 @@ Its Linux input device, live receiver, and companion features remain open.
 | Power management | OFF by default, asynchronous cold recovery; final Patch 8 cold-booted real `s2idle` + post-wake touch passed (`test7`, 147 ms post-exit init, +1,052 Heat frames, 0 resets); optional SLEEP/warm path | Repeated `s2idle` cycles and battery-draw measurements |
 | Firmware-decoded fallback pen (`Col07`, report 0x01) | No Linux decoding/input path | Descriptor-verified packet layout and live pen test in fallback mode |
 | Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | Offline MPP/Hasta prototype with checked packet, position, pressure, digital signal, tilt and report formatting components | Full raw-window replay, pen state machine and live tests |
-| Pen hover/pressure/tilt/barrel/eraser | No Linux event reporting | Valid receiver output, Linux input mapping, limits/units, lift/reset/PM cleanup |
+| Pen hover/pressure/tilt/barrel/eraser | Kernel input adapter tested with synthetic decoded samples | Live receiver output, caller-supplied panel geometry, live event and lifecycle validation |
 | Pen-aware palm rejection | Finger shape/bezel guards exist; no pen-driven rejection | Valid timestamped pen location/proximity and tested suppression policy |
 | Pen ID, battery, Bluetooth adaptation (`Col05`) | Offline pen ID assembly and preliminary battery parsing | Validate receiver data and battery on hardware, then evaluate host identity and BlueZ/HID integration |
 | Tactile inking/haptics (`Col0A` and pen BLE) | No implementation | Verified commands, bonded BLE haptics device and application support |
@@ -104,6 +105,19 @@ tilt, and the fields Windows prepares for the operating system. The
 [receiver specification](PEN_HASTA_RECEIVER_SPEC.md) records the fixture inputs
 and the limits of each check.
 
+[`g6ts_pen_input.c`](../src/g6ts_pen_input.c) maps decoded samples to a
+separate direct-input pen device. The caller supplies the oriented panel
+coordinates, axis limits and resolution. The adapter exposes pressure up to
+4095 and tilt in hundredths of a degree. It reports the tip state first and
+releases the old tool in a separate event frame when changing between pen and
+eraser. [Linux input event codes](https://docs.kernel.org/input/event-codes.html)
+
+The fixture checks hover, tip and barrel buttons, eraser changes, bounds and
+out-of-range reports. A live receiver must configure and register the device
+and serialize input with its lifecycle. It can use the explicit release
+function for a confirmed lift, reset or suspend. The production driver does
+not call the adapter yet.
+
 ## Concrete work needed to finish pen
 
 1. Use a real compatible pen to obtain matched raw CCP streams and decoded
@@ -114,10 +128,9 @@ and the limits of each check.
    reference settings and receiver mode used by the tested algorithms. Replay
    the paired recordings and compare position, tilt, pressure and digital
    messages against Windows before feeding them to Linux input.
-3. Independently implement a bounded, kernel-appropriate receiver and explicit
-   pen lifecycle. Test malformed frames, lost/reordered windows, duplicate
-   timestamps, pen lift and reset/PM. Then add Linux `ABS_X/Y`, pressure, tilt,
-   `BTN_TOOL_PEN/RUBBER`, tip and stylus buttons with descriptor-derived units.
+3. Implement a bounded kernel receiver and connect it to the Linux input
+   adapter with descriptor-derived axis geometry. Test malformed frames,
+   lost/reordered windows, duplicate timestamps, pen lift and reset/PM.
 4. Add pen-aware palm handling from valid proximity/position data, with stale-pen
    timeout and finger/pen coexistence tests. Do not suppress fingers based only
    on the presence of an arbitrary pen-related CCP record.
