@@ -16,8 +16,8 @@ decoded reports. The live receiver and companion features remain open.
 | Geometry | Feature 0x06 parsed, 46x68 accepted, physical resolution set | Other panels/geometries unsupported; orientation flags are recorded, not a general orientation transform |
 | Power management | OFF by default, asynchronous cold recovery; final Patch 8 cold-booted real `s2idle` + post-wake touch passed (`test7`, 147 ms post-exit init, +1,052 Heat frames, 0 resets); optional SLEEP/warm path | Repeated `s2idle` cycles and battery-draw measurements |
 | Firmware-decoded fallback pen (`Col07`, report 0x01) | No Linux decoding/input path | Descriptor-verified packet layout and live pen test in fallback mode |
-| Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | Isolated driver variant routes pen windows from the finger driver's receive path. Kernel tip and ring fitting, tilt, pressure, tool selection and report assembly from prepared fields | Live receiver integration, alternate carrier paths and hardware tests |
-| Pen hover/pressure/tilt/barrel/eraser | Kernel input adapter tested with synthetic decoded samples | Live receiver output, caller-supplied panel geometry, live event and lifecycle validation |
+| Pen alongside HEAT multitouch (`Col02`, vendor section 0xFF00) | Experimental `native-heat` variant routes raw `0xFF00` CCP windows through the full kernel pipeline (type-6/7/8 position, edge, coarse hover, ring & polar tilt; type-9 physical & type-10 digital buttons with phase gate; type-11 pressure & contact state; `PenManager` lifecycle, fusion, suspend queue & report builder) into a live Linux `input_dev` when built with `PEN_DLL` | Live verification with a physical Surface Pen, alternate carrier paths, optional adaptive smoothing/jitter feel |
+| Pen hover/pressure/tilt/barrel/eraser | Wired end-to-end from raw Col02 CapImg frames to Linux `evdev` (`Microsoft Surface G6 Pen`) and verified against the installed Windows DLL in Unicorn and host C tests | Physical pen stroke accuracy, pressure feel, tilt calibration and long-run soak on hardware |
 | Pen-aware palm rejection | Finger shape/bezel guards exist; no pen-driven rejection | Valid timestamped pen location/proximity and tested suppression policy |
 | Pen ID, battery, Bluetooth adaptation (`Col05`) | Offline pen ID assembly and preliminary battery parsing | Validate receiver data and battery on hardware, then evaluate host identity and BlueZ/HID integration |
 | Tactile inking/haptics (`Col0A` and pen BLE) | No implementation | Verified commands, bonded BLE haptics device and application support |
@@ -248,20 +248,31 @@ installed Windows receiver across 1,024 sequential raw type-11 wire windows
 (`python -m tests.replay_pen_pressure_wire /path/to/TouchPenProcessor0C83.dll`).
 Alternate carrier paths, custom curves and live input dispatch remain open.
 
-[`g6ts_pen_input.c`](../src/g6ts_pen_input.c) maps decoded samples to a
-separate direct-input pen device. The caller supplies the oriented panel
-coordinates, axis limits and resolution. The installed Windows OLED project
-initializes pen report maxima of 27,388 and 18,258 and leaves the axes in
-native order. The adapter exposes pressure up to
-4095 and tilt in hundredths of a degree. It reports the tip state first and
-releases the old tool in a separate event frame when changing between pen and
-eraser. [Linux input event codes](https://docs.kernel.org/input/event-codes.html)
+[`g6ts_pen_manager.c`](../src/g6ts_pen_manager.c) connects the live decoded
+position, pressure, tilt and control outputs into the native Windows
+`PenManager` stages: coarse-vs-standard position selection, OLED border offset
+(`+100, +103`), out-of-bounds margin (`400`), `g6ts_pen_lifecycle_track`,
+interleaved position/pressure/tilt fusion (3-point cubic Hermite position
+interpolation, integer pressure interpolation with drop backfill, and 4-tap
+circular tilt/azimuth interpolation), the suspend resolution queue, synthetic
+HID pre-touch / tip-up / tool-flip transition reports, report formatting via
+`g6ts_pen_build_report`, and outer-span coordinate normalization. Replayed
+against the installed Windows `PenManager::Process` across 20 randomized
+multi-phase strokes (`585` frames, `537` reports), every output report matched
+Windows bit-for-bit (`python -m tests.replay_pen_manager_wire /path/to/TouchPenProcessor0C83.dll`),
+and `replay_pen_position_wire` matched all `1,024` raw type-6/7/8 windows
+including coarse hover centroids, edge-antenna fits, tail-amplitude interference
+checks, ring fits and polar tilt.
 
-The fixture checks hover, tip and barrel buttons, eraser changes, bounds and
-out-of-range reports. A live receiver must configure and register the device
-and serialize input with its lifecycle. It can use the explicit release
-function for a confirmed lift, reset or suspend. The production driver does
-not call the adapter yet.
+[`g6ts_pen_input.c`](../src/g6ts_pen_input.c) maps decoded samples to a
+separate direct-input pen device (`Microsoft Surface G6 Pen`). In the
+`native-heat` build with `PEN_DLL`, the driver configures the device with the
+OLED project's `27,388 x 18,258` logical bounds and `100` units/mm resolution,
+dispatches every report emitted by `g6ts_pen_stream_ingest`, and calls
+`g6ts_pen_input_release` on lift, suspend, reset, recovery and malformed
+reports. Host C tests exercise both synthetic adapter sequences and full raw
+Col02 CapImg streams through `g6ts_pen_stream_ingest` into recorded Linux
+`evdev` events. Live verification with a physical Surface Pen remains open.
 
 ## Concrete work needed to finish pen
 

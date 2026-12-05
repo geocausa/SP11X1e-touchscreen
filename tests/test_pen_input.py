@@ -32,7 +32,7 @@ struct input_dev {
     unsigned long propbit[1];
     bool key_cap[KEY_CNT], abs_cap[ABS_CNT], fail_alloc;
     struct input_absinfo axes[ABS_CNT], *absinfo;
-    struct event events[32];
+    struct event events[256];
     unsigned int count;
 };
 
@@ -238,6 +238,345 @@ int main(void)
 """
 
 
+END_TO_END_FIXTURE = """
+#include <linux/errno.h>
+#include <linux/input.h>
+#include <string.h>
+#include "g6ts_pen_input.h"
+#include "g6ts_pen_stream.h"
+
+static void put_le16(u8 *dst, u16 v)
+{
+    dst[0] = (u8)(v & 0xff);
+    dst[1] = (u8)(v >> 8);
+}
+
+static void put_le32(u8 *dst, u32 v)
+{
+    put_le16(dst, (u16)(v & 0xffff));
+    put_le16(dst + 2, (u16)(v >> 16));
+}
+
+static size_t append_rec(u8 *dst, u8 type, const void *body, size_t body_len)
+{
+    dst[0] = type;
+    dst[1] = 0;
+    put_le16(dst + 2, (u16)body_len);
+    if (body_len)
+        memcpy(dst + 4, body, body_len);
+    return 4 + body_len;
+}
+
+static size_t wrap_capimg(u8 *dst, u16 scan, const u8 *meta, size_t meta_len)
+{
+    u32 sec_len = (u32)(7 + meta_len);
+    u32 cont_len = 7 + sec_len;
+
+    put_le16(dst, scan);
+    put_le32(dst + 2, cont_len);
+    put_le16(dst + 6, 0);
+    dst[8] = 0;
+    put_le32(dst + 9, sec_len);
+    put_le16(dst + 13, 0xff00);
+    dst[15] = 0;
+    memcpy(dst + 16, meta, meta_len);
+    return 2 + cont_len;
+}
+
+static void write_dft_row(u8 *dst, s8 first, s8 peak, s16 center_amp)
+{
+    static const s16 shape[9] = { 10, 40, 120, 280, 400, 280, 120, 40, 10 };
+    unsigned int i;
+
+    memset(dst, 0, 48);
+    put_le32(dst + 4, (u32)((s32)center_amp * center_amp));
+    for (i = 0; i < 9; i++) {
+        s16 v = (s16)(((s32)shape[i] * center_amp) / 400);
+
+        put_le16(dst + 8 + i * 2, (u16)v);
+    }
+    dst[44] = (u8)first;
+    dst[45] = (u8)(first + 8);
+    dst[46] = (u8)peak;
+}
+
+static size_t build_pos_block(u8 *dst, u8 wtype, u8 scan, u8 peak0, u8 peak1,
+                              s8 ring_shift0, s8 ring_shift1)
+{
+    u8 jnr[100] = { 0 };
+    u8 sel[148] = { 0 };
+    u8 dft[12 + 4 * 48] = { 0 };
+    u8 lim[12] = { 0 };
+    u8 meta[16] = { 0 };
+    u8 det[16] = { 0 };
+    size_t pos = 0;
+
+    jnr[60] = 1;
+    jnr[61] = 1;
+    jnr[62] = (wtype != 6);
+    jnr[63] = (wtype != 6);
+    sel[136] = 0;
+    sel[137] = 0;
+    sel[138] = 1;
+    sel[139] = 1;
+    sel[145] = wtype;
+    sel[146] = scan;
+
+    put_le32(dft, scan);
+    dft[4] = 2;
+    dft[5] = scan;
+    dft[9] = wtype;
+    write_dft_row(dft + 12 + 0 * 48, (s8)(peak0 - 4), (s8)peak0, 400);
+    write_dft_row(dft + 12 + 1 * 48, (s8)(peak0 - 4 + ring_shift0),
+                  (s8)(peak0 + ring_shift0), wtype == 6 ? 0 : 220);
+    write_dft_row(dft + 12 + 2 * 48, (s8)(peak1 - 4), (s8)peak1, 380);
+    write_dft_row(dft + 12 + 3 * 48, (s8)(peak1 - 4 + ring_shift1),
+                  (s8)(peak1 + ring_shift1), wtype == 6 ? 0 : 210);
+
+    lim[4] = 0;
+    lim[5] = 67;
+    lim[6] = 0;
+    lim[7] = 45;
+
+    put_le32(meta, 1);
+    meta[4] = scan;
+    meta[5] = wtype;
+
+    det[8] = 1;
+    det[12] = (u8)(wtype - 6);
+    det[13] = scan;
+    det[14] = wtype;
+
+    pos += append_rec(dst + pos, 0x80, jnr, sizeof(jnr));
+    pos += append_rec(dst + pos, 0x5a, sel, sizeof(sel));
+    pos += append_rec(dst + pos, 0x5c, dft, sizeof(dft));
+    pos += append_rec(dst + pos, 0x5d, lim, sizeof(lim));
+    pos += append_rec(dst + pos, 0x5f, meta, sizeof(meta));
+    pos += append_rec(dst + pos, 0x62, det, sizeof(det));
+    if (wtype == 6) {
+        static const u8 gen[64] = { 0 };
+        static const u8 noise[28] = { 0 };
+        static const u8 mags[(46 + 68 + 2) * 4] = { 0 };
+
+        pos += append_rec(dst + pos, 0x57, gen, sizeof(gen));
+        pos += append_rec(dst + pos, 0x5e, noise, sizeof(noise));
+        pos += append_rec(dst + pos, 0x5b, mags, sizeof(mags));
+    }
+    return pos;
+}
+
+static size_t build_prs_block(u8 *dst, u8 scan, u8 coarse_bin, u32 cycle)
+{
+    u8 jnr[100] = { 0 };
+    u8 amp[64] = { 0 };
+    u8 sel[148] = { 0 };
+    u8 dft[12 + 32 * 48] = { 0 };
+    u8 noise[28] = { 0 };
+    u8 meta[16] = { 0 };
+    u8 det[16] = { 0 };
+    u8 thr[16] = { 0 };
+    unsigned int b, r;
+    size_t pos = 0;
+
+    put_le32(jnr + 52, 0xffff);
+    put_le32(jnr + 56, 0xffff);
+    jnr[98] = 3;
+    for (b = 0; b < 32; b++)
+        put_le16(amp + b * 2, 30);
+    for (b = 0; b < 8; b++)
+        put_le16(thr + b * 2, 1);
+    sel[145] = 11;
+    sel[146] = scan;
+    put_le32(dft, scan);
+    dft[4] = 16;
+    dft[5] = scan;
+    dft[9] = 11;
+    for (b = 0; b < 2; b++) {
+        for (r = 0; r < 16; r++) {
+            u8 *row = dft + 12 + (b * 16 + r) * 48;
+            s16 v = 0;
+
+            unsigned int a;
+
+            if (r == coarse_bin)
+                v = 400;
+            else if (r == 8 || r == 10 || r == 12 || r == 13 || r == 14 || r == 15)
+                v = 160;
+            else if (r == 7 || r == 9 || r == 11)
+                v = 110;
+
+            put_le32(row + 4, (u32)((s32)v * v));
+            for (a = 0; a < 9; a++)
+                put_le16(row + 8 + a * 2, (u16)v);
+            put_le32(sel + (b * 16 + r) * 4, (u32)((s32)v * v));
+            row[44] = 10;
+            row[45] = 18;
+            row[46] = 14;
+        }
+    }
+    put_le32(meta, cycle);
+    meta[4] = scan;
+    meta[5] = 11;
+    det[8] = 1;
+    det[12] = 5;
+    det[13] = scan;
+    det[14] = 11;
+
+    pos += append_rec(dst + pos, 0x80, jnr, sizeof(jnr));
+    pos += append_rec(dst + pos, 0x59, amp, sizeof(amp));
+    pos += append_rec(dst + pos, 0x5a, sel, sizeof(sel));
+    pos += append_rec(dst + pos, 0x5c, dft, sizeof(dft));
+    pos += append_rec(dst + pos, 0x5e, noise, sizeof(noise));
+    pos += append_rec(dst + pos, 0x5f, meta, sizeof(meta));
+    pos += append_rec(dst + pos, 0x62, det, sizeof(det));
+    pos += append_rec(dst + pos, 0x81, thr, sizeof(thr));
+    return pos;
+}
+
+static void dispatch_stream(struct g6ts_pen_stream *stream, struct g6ts_pen_input *pen,
+                            const u8 *pkt, size_t len,
+                            const struct g6ts_pen_button_profile *profile)
+{
+    int ret = g6ts_pen_stream_ingest(stream, pkt, len, profile);
+    u8 i;
+
+    if (ret < 0) {
+        g6ts_pen_input_release(pen);
+        return;
+    }
+    for (i = 0; i < stream->report_count; i++)
+        g6ts_pen_input_report(pen, &stream->reports[i]);
+}
+
+int main(void)
+{
+    struct input_dev dev = { 0 };
+    struct g6ts_pen_input pen = { 0 };
+    struct g6ts_pen_stream stream = { 0 };
+    struct g6ts_pen_button_profile profile = {
+        .pressure = {
+            .fsk = {
+                .carriers = {
+                    { 7, 8 }, { 9, 10 }, { 11, 12 },
+                    { 0xff, 13 }, { 0xff, 14 }, { 0xff, 15 },
+                },
+                .gain = 2,
+                .single_carrier_scale = 2,
+            },
+            .threshold_bits = 0x42c80000U, /* 100.0f */
+        },
+        .position = {
+            .prepare = {
+                .upper_threshold = 40000U,
+                .lower_threshold = 4000U,
+                .edge_gain = {
+                    { { 0x3d8f5c29U, 0x3d8f5c29U }, { 0x3d8f5c29U, 0x3d8f5c29U } },
+                    { { 0x3d8f5c29U, 0x3d8f5c29U }, { 0x3d8f5c29U, 0x3d8f5c29U } },
+                    { { 0x3d8f5c29U, 0x3d8f5c29U }, { 0x3d8f5c29U, 0x3d8f5c29U } },
+                },
+            },
+            .tilt = {
+                .pitch_mm = { 0x4081db99U, 0x40806081U },
+                .inverse_length = 0x3e6ee3c3U,
+                .ring_margin = 0x3f400000U,
+                .tip_margin = 0x3fa00000U,
+            },
+            .exponents = {
+                { 0x3f19999aU, 0x3f400000U },
+                { 0x3f000000U, 0x3f400000U },
+            },
+            .scales = { 0x43cae726U, 0x43c896c1U },
+        },
+        .manager = {
+            .lifecycle = { 5, 5, 5, 5, 5 },
+            .motion = { 800, 1200, 2 },
+            .report = { .x_max = 27388, .y_max = 18258, .orient = true },
+            .border_offset = { 100, 103 },
+            .bounds_margin = 400,
+            .outer_span = { 27389, 18259 },
+            .resolution = { 100, 100 },
+        },
+    };
+    static u8 meta[4096];
+    static u8 pkt[4200];
+    size_t mlen, plen;
+    unsigned int i;
+    bool saw_hover = false, saw_touch = false, saw_pressure = false, saw_release = false;
+
+    assert(g6ts_pen_input_configure(&pen, &dev,
+                                    profile.manager.report.x_max,
+                                    profile.manager.report.y_max,
+                                    profile.manager.resolution[0],
+                                    profile.manager.resolution[1]) == 0);
+    g6ts_pen_stream_reset(&stream);
+    stream.controls.tool = 1;
+
+    /* Approach + hover -> BTN_TOOL_PEN=1, BTN_TOUCH=0 */
+    mlen = build_pos_block(meta, 6, 10, 25, 18, 0, 0);
+    plen = wrap_capimg(pkt, 10, meta, mlen);
+    dispatch_stream(&stream, &pen, pkt, plen, &profile);
+    assert(pen.active_tool == BTN_TOOL_PEN);
+
+    mlen = build_pos_block(meta, 7, 20, 25, 18, 1, 0);
+    plen = wrap_capimg(pkt, 20, meta, mlen);
+    dispatch_stream(&stream, &pen, pkt, plen, &profile);
+
+    /* Interleaved pressure + position ink stroke -> BTN_TOUCH=1 + ABS_PRESSURE > 0 */
+    for (i = 0; i < 4; i++) {
+        mlen = build_prs_block(meta, (u8)(30 + i * 10), 3, 2 + i);
+        plen = wrap_capimg(pkt, (u16)(30 + i * 10), meta, mlen);
+        dispatch_stream(&stream, &pen, pkt, plen, &profile);
+
+        mlen = build_pos_block(meta, (i & 1) ? 8 : 7, (u8)(35 + i * 10),
+                               (u8)(26 + i), (u8)(19 + i), 1, 0);
+        plen = wrap_capimg(pkt, (u16)(35 + i * 10), meta, mlen);
+        dispatch_stream(&stream, &pen, pkt, plen, &profile);
+    }
+
+    for (i = 0; i < dev.count; i++) {
+        if (dev.events[i].type == EV_KEY && dev.events[i].code == BTN_TOOL_PEN &&
+            dev.events[i].value == 1)
+            saw_hover = true;
+        if (dev.events[i].type == EV_KEY && dev.events[i].code == BTN_TOUCH &&
+            dev.events[i].value == 1)
+            saw_touch = true;
+        if (dev.events[i].type == EV_ABS && dev.events[i].code == ABS_PRESSURE &&
+            dev.events[i].value > 0)
+            saw_pressure = true;
+    }
+    assert(saw_hover && saw_touch && saw_pressure);
+
+    /* Lift record (0x63) cleanly releases BTN_TOOL_PEN and BTN_TOUCH */
+    dev.count = 0;
+    {
+        u8 lift_body[4] = { 1, 0, 0, 0 };
+
+        mlen = append_rec(meta, 0x63, lift_body, sizeof(lift_body));
+        plen = wrap_capimg(pkt, 100, meta, mlen);
+        dispatch_stream(&stream, &pen, pkt, plen, &profile);
+    }
+    assert(pen.active_tool == 0);
+    for (i = 0; i < dev.count; i++) {
+        if (dev.events[i].type == EV_KEY && dev.events[i].code == BTN_TOOL_PEN &&
+            dev.events[i].value == 0)
+            saw_release = true;
+    }
+    assert(saw_release);
+
+    /* Re-enter hover then inject malformed packet -> immediate safe release */
+    mlen = build_pos_block(meta, 6, 110, 20, 15, 0, 0);
+    plen = wrap_capimg(pkt, 110, meta, mlen);
+    dispatch_stream(&stream, &pen, pkt, plen, &profile);
+    assert(pen.active_tool == BTN_TOOL_PEN);
+
+    dev.count = 0;
+    dispatch_stream(&stream, &pen, pkt, 3, &profile);
+    assert(pen.active_tool == 0 && stream.malformed_reports == 1);
+    return 0;
+}
+"""
+
+
 @unittest.skipUnless(CC and shutil.which(CC[0]), "an available host C compiler is required")
 class LinuxPenInputTests(unittest.TestCase):
     def test_configuration_and_event_sequences(self):
@@ -256,6 +595,35 @@ class LinuxPenInputTests(unittest.TestCase):
                     "-I", str(scratch), "-I", str(SRC),
                     *(str(SRC / name) for name in ("g6ts_pen_input.c", "g6ts_pen_report.c", "g6ts_pen_tilt.c",
                                                    "g6ts_pen_position.c", "g6ts_pen_ccp.c")),
+                    str(fixture), "-o", str(executable),
+                ],
+                [str(executable)],
+            )
+            for command in commands:
+                result = subprocess.run(command, cwd=scratch, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_end_to_end_capimg_stream_to_evdev(self):
+        with tempfile.TemporaryDirectory(prefix="sp11-pen-e2e-") as directory:
+            scratch = Path(directory)
+            linux = scratch / "linux"
+            linux.mkdir()
+            for name, contents in HEADERS.items():
+                (linux / name).write_text(contents, encoding="ascii")
+            fixture = scratch / "e2e.c"
+            fixture.write_text(END_TO_END_FIXTURE, encoding="ascii")
+            executable = scratch / "test_pen_e2e"
+            sources = (
+                "g6ts_pen_ccp.c", "g6ts_pen_position.c", "g6ts_pen_tilt.c",
+                "g6ts_pen_pressure.c", "g6ts_pen_controls.c", "g6ts_pen_physical.c",
+                "g6ts_pen_lifecycle.c", "g6ts_pen_motion.c", "g6ts_pen_report.c",
+                "g6ts_pen_manager.c", "g6ts_pen_stream.c", "g6ts_pen_input.c",
+            )
+            commands = (
+                [
+                    *CC, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-I", str(scratch), "-I", str(SRC),
+                    *(str(SRC / name) for name in sources),
                     str(fixture), "-o", str(executable),
                 ],
                 [str(executable)],
