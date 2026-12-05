@@ -14,23 +14,23 @@ from tests.replay_pen_position_wire import (
 )
 from tests.replay_pen_pressure_wire import make_pressure_window
 from tests.test_pen_ccp_c import (
-    KernelPenCcpTests, LifecycleTiming, ManagerInput, ManagerTuning, MotionTuning,
-    PenManager, PenReportEvent, ReportGeometry, Stream, Tilt, capimg, record,
+    FilterBand, FilterTuning, KernelPenCcpTests, LifecycleTiming, ManagerInput, ManagerTuning,
+    MotionTuning, PenManager, PenReportEvent, PredictorTuning, ReportGeometry, Stream, Tilt,
+    capimg, record,
 )
 from tools.check_pen_pressure_oracle import compare
 from tools.read_pen_tuning import (
     carrier_pairs, position_border_offset, position_outer_span, position_report_geometry,
-    read_pen_bounds_margin, read_pen_lifecycle_timing, read_pen_motion_tuning,
-    read_pen_tuning, read_position_panel_config,
+    read_pen_bounds_margin, read_pen_filter_tuning, read_pen_lifecycle_timing,
+    read_pen_motion_tuning, read_pen_predictor_tuning, read_pen_tuning,
+    read_position_panel_config,
 )
 
 
 class WindowsPenManagerOracle(WindowsReceiverPositionOracle):
-    """Windows PenManager::Init (0x0A008) + PenManager::Process (0x0AD98) in Unicorn."""
+    """Unhooked Windows PenManager::Init (0x0A008) + PenManager::Process (0x0AD98) in Unicorn."""
 
     def __init__(self, dll: Path):
-        from unicorn import UC_HOOK_CODE
-
         super().__init__(dll)
         cpu, reg = self.cpu, self.reg
         self.pm = self.host + 0x540
@@ -49,29 +49,21 @@ class WindowsPenManagerOracle(WindowsReceiverPositionOracle):
         cpu.emu_start(self.base + 0x6C514, self.base + 0x6C548, count=50000)
 
         panel = read_position_panel_config(dll)
-        rgeom = position_report_geometry(panel)
-        cpu.mem_write(self.pm + 16, struct.pack("<2I", *rgeom.axis_maxima))
+        self.rgeom = position_report_geometry(panel)
+        cpu.mem_write(self.pm + 16, struct.pack("<2I", *self.rgeom.axis_maxima))
         self.pm_out = self._alloc(2048)
-
-        # Bypass optional velocity smoother (0x11178) and wall-clock jitter filter (0x0C930)
-        # so 0x0B588 -> 0x12980 -> 0x0E450 -> 0x11958 -> 0x0F388 can be compared directly.
-        def passthrough_x1(uc, _addr, _size, _data):
-            uc.reg_write(reg.UC_ARM64_REG_X0, uc.reg_read(reg.UC_ARM64_REG_X1))
-            uc.reg_write(reg.UC_ARM64_REG_PC, uc.reg_read(reg.UC_ARM64_REG_LR))
-
-        for rva in (0x11178, 0x0C930):
-            target = self.base + rva
-            cpu.hook_add(UC_HOOK_CODE, passthrough_x1, begin=target, end=target)
 
     def process_manager_frame(
         self, *, role: int, qual: int, cs: int, x: int, y: int, cx: int, cy: int,
         prs: int, tilt: int, az: int, scan: int, tool: int, invert: int,
         pos_state: int = 0, axis0: int = 4, axis1: int = 4, frame_kind: int = 0,
-        ring_enabled: bool = False,
+        ring_enabled: bool = False, snr: float = 0.0, pen_type: int = 0,
+        low_hover: int = 0, noise_mode: int = 0,
     ) -> list[tuple[int, int, int, int, int, int]]:
         cpu = self.cpu
         cpu.mem_write(self.pm + 5504, struct.pack("<2I", tool, invert))
         ro = bytearray(368)
+        struct.pack_into("<4i", ro, 8, 0, self.rgeom.axis_maxima[0], 0, self.rgeom.axis_maxima[1])
         struct.pack_into("<f", ro, 112, 240.0)
         struct.pack_into("<H", ro, 116, prs)
         struct.pack_into("<2i", ro, 120, x, y)
@@ -85,14 +77,16 @@ class WindowsPenManagerOracle(WindowsReceiverPositionOracle):
         struct.pack_into("<I", ro, 196, pos_state)
         ro[200] = qual
         ro[202] = cs
+        ro[209] = low_hover
+        ro[210] = 1 if (ring_enabled or noise_mode) else 0
         if ring_enabled:
-            ro[209] = 1
-            ro[210] = 1
             ro[221] = 1 if tilt != 0xFFFF else 0
+        ro[281] = pen_type
+        struct.pack_into("<f", ro, 336, snr)
         struct.pack_into("<I", ro, 356, invert)
         cpu.mem_write(self.receiver_out, bytes(ro))
         cpu.mem_write(self.pm_out, bytes(512))
-        self.call(0x0AD98, self.pm, self.pm_out, self.receiver_out, instruction_limit=200000)
+        self.call(0x0AD98, self.pm, self.pm_out, self.receiver_out, instruction_limit=500000)
         raw = bytes(cpu.mem_read(self.pm_out, 320))
         cnt = raw[290]
         reports = []
@@ -105,6 +99,8 @@ class WindowsPenManagerOracle(WindowsReceiverPositionOracle):
 def build_oled_manager_tuning(dll: Path) -> ManagerTuning:
     panel = read_position_panel_config(dll)
     rgeom = position_report_geometry(panel)
+    flt = read_pen_filter_tuning(dll)
+    pred = read_pen_predictor_tuning(dll)
     return ManagerTuning(
         lifecycle=LifecycleTiming(*read_pen_lifecycle_timing(dll)),
         motion=MotionTuning(*read_pen_motion_tuning(dll)),
@@ -112,6 +108,33 @@ def build_oled_manager_tuning(dll: Path) -> ManagerTuning:
             rgeom.axis_maxima[0], rgeom.axis_maxima[1], True,
             rgeom.orientation[0], rgeom.orientation[1], rgeom.orientation[2],
             rgeom.swap_tilt_axes,
+        ),
+        filter=FilterTuning(
+            bands=(FilterBand * 4)(*(FilterBand(*b) for b in flt["bands"])),
+            noise_alpha=flt["noise_alpha"],
+            low_hover_alpha=flt["low_hover_alpha"],
+            tilt_offset_alpha=flt["tilt_offset_alpha"],
+            pressure_alpha=flt["pressure_alpha"],
+            ink_mode2_alpha_base=flt["ink_mode2_alpha_base"],
+            fit_change_alpha_cap=flt["fit_change_alpha_cap"],
+            edge_alpha_cap=flt["edge_alpha_cap"],
+            pressure_deadband=flt["pressure_deadband"],
+            tilt_deadband=flt["tilt_deadband"],
+            azimuth_deadband=flt["azimuth_deadband"],
+            jitter_lock_frames=flt["jitter_lock_frames"],
+            fit_change_frames=flt["fit_change_frames"],
+            fast_move_enable=flt["fast_move_enable"],
+            jitter_lock_enable=flt["jitter_lock_enable"],
+            enabled=flt["enabled"],
+        ),
+        predictor=PredictorTuning(
+            entry_dist=(ct.c_int16 * 5)(*pred["entry_dist"]),
+            clip_outside_margin=pred["clip_outside_margin"],
+            clip_inner_margin=pred["clip_inner_margin"],
+            exit_margin=(ct.c_uint16 * 2)(*pred["exit_margin"]),
+            exit_speed=(ct.c_uint16 * 2)(*pred["exit_speed"]),
+            entry_scale=pred["entry_scale"],
+            enabled=pred["enabled"],
         ),
         border_offset=(ct.c_int32 * 2)(*position_border_offset(panel)),
         bounds_margin=read_pen_bounds_margin(dll),
@@ -136,7 +159,9 @@ def replay_manager_strokes(dll: Path, kernel) -> tuple[int, int]:
     def step(tag: str, *, role: int, qual: int, cs: int, x: int, y: int, cx: int, cy: int,
              prs: int, tilt: int, az: int, tool: int, invert: int,
              pos_state: int = 0, axis0: int = 4, axis1: int = 4,
-             frame_kind: int = 0, check_tilt: bool = False) -> None:
+             frame_kind: int = 0, check_tilt: bool = False,
+             snr: float = 0.0, pen_type: int = 0, low_hover: int = 0,
+             noise_mode: int = 0) -> None:
         nonlocal total_frames, total_reports, scan
         scan = (scan + 5) & 0xFFFF
         if scan == 0:
@@ -145,15 +170,19 @@ def replay_manager_strokes(dll: Path, kernel) -> tuple[int, int]:
             role=role, qual=qual, cs=cs, x=x, y=y, cx=cx, cy=cy,
             prs=prs, tilt=tilt, az=az, scan=scan, tool=tool, invert=invert,
             pos_state=pos_state, axis0=axis0, axis1=axis1, frame_kind=frame_kind,
-            ring_enabled=check_tilt,
+            ring_enabled=check_tilt, snr=snr, pen_type=pen_type,
+            low_hover=low_hover, noise_mode=noise_mode,
         )
+        snr_bits, = struct.unpack("<I", struct.pack("<f", snr))
         inp = ManagerInput(
             x=x, y=y, coarse_x=cx, coarse_y=cy, polar=Tilt(tilt, az),
             tool=tool, invert=invert, pressure=prs, scan_time=scan,
             role=role, frame_kind=frame_kind, qualifier=qual, contact_state=cs,
             axis_state=(ct.c_uint8 * 2)(axis0, axis1), pos_state=pos_state,
             valid=(x >= 0 and axis0 < 5), coarse_valid=(cx >= 0 and axis0 != 6),
-            digital_only=False,
+            digital_only=False, snr_bits=snr_bits, pen_type=pen_type,
+            low_hover=low_hover, noise_mode=1 if (check_tilt or noise_mode) else 0,
+            tilt_off_valid=1 if (check_tilt and tilt != 0xFFFF) else 0,
         )
         k_cnt = kernel.g6ts_pen_manager_step(ct.byref(mgr), ct.byref(tuning), ct.byref(inp), out_buf, 16)
         if check_tilt:
@@ -288,6 +317,78 @@ def replay_manager_strokes(dll: Path, kernel) -> tuple[int, int]:
     for k in range(5):
         step(f"e_loss{k}", role=0, frame_kind=6, qual=3, cs=2, x=-1, y=-1, cx=-1, cy=-1,
              prs=0, tilt=0xFFFF, az=0xFFFF, tool=3, invert=1, axis0=6, axis1=6, check_tilt=True)
+
+    # Stress 1: 95-frame tilt/azimuth stroke (evicts >79-entry median window + 360deg wrap + deadband + SNR Kalman).
+    x, y = 10000, 7000
+    for k in range(95):
+        snr = (0.35, 0.92, 0.65, 0.18)[(k // 10) % 4]
+        prs = 800 + (k * 35) % 3200
+        if k == 40:
+            prs = 4096
+        step(f"long_p{k}", role=5, frame_kind=11, qual=0, cs=1, x=-1, y=-1, cx=-1, cy=-1,
+             prs=prs, tilt=0xFFFF, az=0xFFFF, tool=1, invert=0, axis0=5, axis1=5,
+             check_tilt=True, snr=snr)
+        x += 60 if (k % 30) < 15 else -45
+        y += 35 if (k % 24) < 12 else -25
+        tilt = 1500 + (k * 40) % 4500
+        az = (35200 + k * 90) % 36000
+        step(f"long_xy{k}", role=(1, 2)[k & 1], frame_kind=7, qual=0, cs=2,
+             x=x, y=y, cx=x, cy=y, prs=0, tilt=tilt, az=az, tool=1, invert=0,
+             pos_state=1, check_tilt=True, snr=snr)
+    # Transition Kalman -> EMA hover before lift
+    for k in range(12):
+        step(f"long_hovp{k}", role=5, frame_kind=11, qual=0, cs=0, x=-1, y=-1, cx=-1, cy=-1,
+             prs=0, tilt=0xFFFF, az=0xFFFF, tool=1, invert=0, axis0=5, axis1=5, check_tilt=True)
+        x += 50
+        y += 30
+        step(f"long_hov{k}", role=(1, 2)[k & 1], frame_kind=7, qual=0, cs=2,
+             x=x, y=y, cx=x, cy=y, prs=0, tilt=2000, az=500, tool=1, invert=0,
+             pos_state=1, check_tilt=True)
+    step("long_lift", role=7, frame_kind=0, qual=0, cs=0, x=-1, y=-1, cx=-1, cy=-1,
+         prs=0, tilt=0xFFFF, az=0xFFFF, tool=1, invert=0, axis0=5, axis1=5, check_tilt=True)
+
+    # Stress 2: Stationary jitter lock in hover (>10 frames within radius) + ink + breakout.
+    for k in range(18):
+        jx = 14000 + (k % 3) * 4
+        jy = 9000 + ((k + 1) % 3) * 4
+        step(f"jl_hov{k}", role=(1, 2)[k & 1], frame_kind=7, qual=0, cs=2,
+             x=jx, y=jy, cx=jx, cy=jy, prs=0, tilt=0xFFFF, az=0xFFFF,
+             tool=1, invert=0, pos_state=1, low_hover=1 if k < 4 else 0)
+    for k in range(18):
+        step(f"jl_p{k}", role=5, frame_kind=11, qual=0, cs=1, x=-1, y=-1, cx=-1, cy=-1,
+             prs=1500 + (k % 2) * 5, tilt=0xFFFF, az=0xFFFF, tool=1, invert=0, axis0=5, axis1=5)
+        jx = 14000 + (k % 2) * 3 if k < 14 else 14000 + (k - 13) * 150
+        jy = 9000 + (k % 2) * 2 if k < 14 else 9000 + (k - 13) * 100
+        step(f"jl_ink{k}", role=(1, 2)[k & 1], frame_kind=7, qual=0, cs=2,
+             x=jx, y=jy, cx=jx, cy=jy, prs=0, tilt=0xFFFF, az=0xFFFF,
+             tool=1, invert=0, pos_state=1, snr=0.8)
+    step("jl_lift", role=7, frame_kind=0, qual=0, cs=0, x=-1, y=-1, cx=-1, cy=-1,
+         prs=0, tilt=0xFFFF, az=0xFFFF, tool=1, invert=0, axis0=5, axis1=5)
+
+    # Stress 3: Edge entry lookahead + edge clipping + fast edge exit extrapolation.
+    for pen_type in (1, 2, 3, 4):
+        for k in range(6):
+            step(f"edge_in{pen_type}_p{k}", role=5, frame_kind=11, qual=0, cs=1,
+                 x=-1, y=-1, cx=-1, cy=-1, prs=1200 + k * 100, tilt=0xFFFF, az=0xFFFF,
+                 tool=1, invert=0, axis0=5, axis1=5, pen_type=pen_type)
+            ex = 50 + k * 220
+            ey = 8000 + k * 40
+            step(f"edge_in{pen_type}_xy{k}", role=(1, 2)[k & 1], frame_kind=7, qual=0, cs=2,
+                 x=ex, y=ey, cx=ex, cy=ey, prs=0, tilt=0xFFFF, az=0xFFFF,
+                 tool=1, invert=0, pos_state=1, pen_type=pen_type, snr=0.75)
+        # Sweep fast toward right edge (x_max = 27388) and lift right at edge
+        for k in range(6):
+            step(f"edge_out{pen_type}_p{k}", role=5, frame_kind=11, qual=0, cs=1,
+                 x=-1, y=-1, cx=-1, cy=-1, prs=1800, tilt=0xFFFF, az=0xFFFF,
+                 tool=1, invert=0, axis0=5, axis1=5, pen_type=pen_type)
+            ex = 26200 + k * 210
+            ey = 8300 + k * 30
+            step(f"edge_out{pen_type}_xy{k}", role=(1, 2)[k & 1], frame_kind=7, qual=0, cs=2,
+                 x=ex, y=ey, cx=ex, cy=ey, prs=0, tilt=0xFFFF, az=0xFFFF,
+                 tool=1, invert=0, pos_state=1, pen_type=pen_type, snr=0.75)
+        step(f"edge_out{pen_type}_lift", role=7, frame_kind=0, qual=0, cs=0,
+             x=-1, y=-1, cx=-1, cy=-1, prs=0, tilt=0xFFFF, az=0xFFFF,
+             tool=1, invert=0, axis0=5, axis1=5, pen_type=pen_type)
 
     return total_frames, total_reports
 

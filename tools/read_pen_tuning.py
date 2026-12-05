@@ -28,6 +28,7 @@ POSITION_EDGE_THRESHOLDS = 0x5A0
 PEN_LIFECYCLE_TIMING = 0x708
 PEN_LIFECYCLE_MOTION = 0x710
 PEN_BORDER_OFFSET_ENABLE = 0x6D5
+PEN_FILTER_BASE = 0x490
 PEN_BOUNDS_MARGIN = 0x71C
 PEN_CONTROL_TUNING = 0x6DC
 PEN_PRESSURE_THRESHOLD = 0x6E0
@@ -119,6 +120,59 @@ def read_pen_bounds_margin(dll: Path) -> int:
     return struct.unpack("<I", _read_project_fields(dll, PEN_BOUNDS_MARGIN, 4))[0]
 
 
+def read_pen_filter_tuning(dll: Path) -> dict[str, object]:
+    """Read native FilterManager tuning fields from the OLED project."""
+    raw = _read_project_fields(dll, PEN_FILTER_BASE, 748)
+    bands = []
+    for i in range(4):
+        j_sq, alpha_bits, denom_bits = struct.unpack_from("<3I", raw, 660 + i * 12)
+        bands.append((j_sq, alpha_bits, denom_bits))
+    noise_alpha, = struct.unpack_from("<I", raw, 296)
+    fast_move_enable = raw[304]
+    low_hover_alpha, = struct.unpack_from("<I", raw, 368)
+    tilt_offset_alpha, pressure_alpha, ink_mode2_alpha, fit_change_cap = struct.unpack_from("<4I", raw, 712)
+    pressure_db, tilt_db, az_db = struct.unpack_from("<3H", raw, 728)
+    fit_change_frames = raw[734]
+    edge_alpha_cap, = struct.unpack_from("<I", raw, 736)
+    return {
+        "bands": tuple(bands),
+        "noise_alpha": noise_alpha,
+        "low_hover_alpha": low_hover_alpha,
+        "tilt_offset_alpha": tilt_offset_alpha,
+        "pressure_alpha": pressure_alpha,
+        "ink_mode2_alpha_base": ink_mode2_alpha,
+        "fit_change_alpha_cap": fit_change_cap,
+        "edge_alpha_cap": edge_alpha_cap,
+        "pressure_deadband": pressure_db,
+        "tilt_deadband": tilt_db,
+        "azimuth_deadband": az_db,
+        "jitter_lock_frames": 10,
+        "fit_change_frames": fit_change_frames,
+        "fast_move_enable": fast_move_enable,
+        "jitter_lock_enable": 1,
+        "enabled": 1,
+    }
+
+
+def read_pen_predictor_tuning(dll: Path) -> dict[str, object]:
+    """Read native PenPredictor edge tuning fields from the OLED project."""
+    raw = _read_project_fields(dll, PEN_FILTER_BASE + 600, 32)
+    entry_dist = struct.unpack_from("<5h", raw, 4)
+    clip_outside, clip_inner = struct.unpack_from("<hH", raw, 14)
+    exit_margin_0, exit_speed_0, exit_margin_1, exit_speed_1 = struct.unpack_from("<4H", raw, 18)
+    entry_scale, = struct.unpack_from("<H", raw, 26)
+    enabled = raw[28]
+    return {
+        "entry_dist": entry_dist,
+        "clip_outside_margin": clip_outside,
+        "clip_inner_margin": clip_inner,
+        "exit_margin": (exit_margin_0, exit_margin_1),
+        "exit_speed": (exit_speed_0, exit_speed_1),
+        "entry_scale": entry_scale,
+        "enabled": enabled,
+    }
+
+
 def position_outer_span(config: bytes) -> tuple[int, int]:
     """Read the outer logical span (x_span, y_span) used by the report normalizer."""
     panel = _position_panel_offset(config)
@@ -181,6 +235,8 @@ def button_profile_header(dll: Path, tuning: bytes) -> str:
     border_offset = position_border_offset(panel)
     outer_span = position_outer_span(panel)
     bounds_margin = read_pen_bounds_margin(dll)
+    flt = read_pen_filter_tuning(dll)
+    pred = read_pen_predictor_tuning(dll)
 
     rows = "\n".join(f"\t\t\t{{ {a}, {b} }}," for a, b in pairs)
     pressure_rows = "\n".join(
@@ -191,6 +247,11 @@ def button_profile_header(dll: Path, tuning: bytes) -> str:
         f"\t\t\t\t{{ {{ 0x{m[0][0]:08x}U, 0x{m[0][1]:08x}U }}, {{ 0x{m[1][0]:08x}U, 0x{m[1][1]:08x}U }} }},"
         for m in edge_gain_bits
     )
+    filter_band_rows = "\n".join(
+        f"\t\t\t\t{{ {b[0]}U, 0x{b[1]:08x}U, 0x{b[2]:08x}U }},"
+        for b in flt["bands"]
+    )
+    pred_dists = ", ".join(str(v) for v in pred["entry_dist"])
     return f"""/* Generated from the local OLED project. */
 static const struct g6ts_pen_button_profile g6ts_pen_button_profile = {{
 	.fsk = {{
@@ -270,6 +331,35 @@ static const struct g6ts_pen_button_profile g6ts_pen_button_profile = {{
 			.flip_y = {flip_y},
 			.swap_position = {swap_pos},
 			.swap_tilt = {swap_tilt},
+		}},
+		.filter = {{
+			.bands = {{
+{filter_band_rows}
+			}},
+			.noise_alpha = 0x{flt["noise_alpha"]:08x}U,
+			.low_hover_alpha = 0x{flt["low_hover_alpha"]:08x}U,
+			.tilt_offset_alpha = 0x{flt["tilt_offset_alpha"]:08x}U,
+			.pressure_alpha = 0x{flt["pressure_alpha"]:08x}U,
+			.ink_mode2_alpha_base = 0x{flt["ink_mode2_alpha_base"]:08x}U,
+			.fit_change_alpha_cap = 0x{flt["fit_change_alpha_cap"]:08x}U,
+			.edge_alpha_cap = 0x{flt["edge_alpha_cap"]:08x}U,
+			.pressure_deadband = {flt["pressure_deadband"]}U,
+			.tilt_deadband = {flt["tilt_deadband"]}U,
+			.azimuth_deadband = {flt["azimuth_deadband"]}U,
+			.jitter_lock_frames = {flt["jitter_lock_frames"]}U,
+			.fit_change_frames = {flt["fit_change_frames"]}U,
+			.fast_move_enable = {flt["fast_move_enable"]}U,
+			.jitter_lock_enable = {flt["jitter_lock_enable"]}U,
+			.enabled = {flt["enabled"]}U,
+		}},
+		.predictor = {{
+			.entry_dist = {{ {pred_dists} }},
+			.clip_outside_margin = {pred["clip_outside_margin"]},
+			.clip_inner_margin = {pred["clip_inner_margin"]}U,
+			.exit_margin = {{ {pred["exit_margin"][0]}U, {pred["exit_margin"][1]}U }},
+			.exit_speed = {{ {pred["exit_speed"][0]}U, {pred["exit_speed"][1]}U }},
+			.entry_scale = {pred["entry_scale"]}U,
+			.enabled = {pred["enabled"]}U,
 		}},
 		.border_offset = {{ {border_offset[0]}, {border_offset[1]} }},
 		.bounds_margin = {bounds_margin},

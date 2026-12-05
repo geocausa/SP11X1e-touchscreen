@@ -411,9 +411,115 @@ class PenReportEvent(ct.Structure):
     ]
 
 
+class FilterBand(ct.Structure):
+    _fields_ = [("jitter_sq", ct.c_uint32), ("alpha_base", ct.c_uint32), ("vel_denom", ct.c_uint32)]
+
+
+class FilterTuning(ct.Structure):
+    _fields_ = [
+        ("bands", FilterBand * 4),
+        ("noise_alpha", ct.c_uint32), ("low_hover_alpha", ct.c_uint32),
+        ("tilt_offset_alpha", ct.c_uint32), ("pressure_alpha", ct.c_uint32),
+        ("ink_mode2_alpha_base", ct.c_uint32), ("fit_change_alpha_cap", ct.c_uint32),
+        ("edge_alpha_cap", ct.c_uint32),
+        ("pressure_deadband", ct.c_uint16), ("tilt_deadband", ct.c_uint16),
+        ("azimuth_deadband", ct.c_uint16), ("jitter_lock_frames", ct.c_uint16),
+        ("fit_change_frames", ct.c_uint8), ("fast_move_enable", ct.c_uint8),
+        ("jitter_lock_enable", ct.c_uint8), ("enabled", ct.c_uint8),
+    ]
+
+
+class PredictorTuning(ct.Structure):
+    _fields_ = [
+        ("entry_dist", ct.c_int16 * 5),
+        ("clip_outside_margin", ct.c_int16),
+        ("clip_inner_margin", ct.c_uint16),
+        ("exit_margin", ct.c_uint16 * 2),
+        ("exit_speed", ct.c_uint16 * 2),
+        ("entry_scale", ct.c_uint16),
+        ("enabled", ct.c_uint8),
+    ]
+
+
+class FilterNode(ct.Structure):
+    _fields_ = [
+        ("sample", ReportSample),
+        ("raw_x", ct.c_int32), ("raw_y", ct.c_int32),
+        ("tilt_off_x", ct.c_int32), ("tilt_off_y", ct.c_int32),
+        ("fit_state", ct.c_int32 * 2),
+        ("snr_bits", ct.c_uint32), ("pos_state", ct.c_uint32),
+        ("frame", ct.c_uint8), ("hover_band", ct.c_uint8),
+        ("low_hover", ct.c_uint8), ("noise_mode", ct.c_uint8),
+        ("tilt_off_valid", ct.c_uint8), ("tilt_off_hold", ct.c_uint8),
+        ("tilt_off_force_reset", ct.c_uint8), ("fit_reset_a", ct.c_uint8),
+        ("fit_reset_b", ct.c_uint8), ("edge_flag", ct.c_uint8),
+        ("jitter_locked", ct.c_uint8),
+    ]
+
+
+class AngleEntry(ct.Structure):
+    _fields_ = [("value", ct.c_int32), ("age", ct.c_uint16)]
+
+
+class AngleFilter(ct.Structure):
+    _fields_ = [
+        ("entries", AngleEntry * 79),
+        ("last_unwrapped", ct.c_uint64),
+        ("hold_count", ct.c_uint16), ("out_val", ct.c_uint16),
+        ("count", ct.c_uint8),
+    ]
+
+
+class KalmanState(ct.Structure):
+    _fields_ = [
+        ("x", ct.c_uint64 * 4),
+        ("p00", ct.c_uint64), ("p01", ct.c_uint64), ("p11", ct.c_uint64),
+        ("q", ct.c_uint64), ("r", ct.c_uint64),
+        ("vel_ema", ct.c_uint64),
+        ("prev_raw_x", ct.c_uint64), ("prev_raw_y", ct.c_uint64),
+        ("conf_ema", ct.c_uint32), ("stage", ct.c_uint32),
+        ("prev_seq", ct.c_uint8),
+    ]
+
+
+class FilterState(ct.Structure):
+    _fields_ = [
+        ("tilt", AngleFilter), ("azimuth", AngleFilter), ("kalman", KalmanState),
+        ("prev_x", ct.c_int32), ("prev_y", ct.c_int32),
+        ("prev_fit_state", ct.c_int32 * 2),
+        ("jl_anchor_x", ct.c_int32), ("jl_anchor_y", ct.c_int32),
+        ("jl_last_x", ct.c_int32), ("jl_last_y", ct.c_int32),
+        ("jl_count", ct.c_uint32),
+        ("tilt_off_x", ct.c_uint32), ("tilt_off_y", ct.c_uint32),
+        ("prev_state", ct.c_uint32), ("tool_mode", ct.c_uint32),
+        ("ink_frame_count", ct.c_uint32), ("active_mode", ct.c_uint32),
+        ("blend_rem", ct.c_uint32),
+        ("prev_pressure", ct.c_uint16),
+        ("fit_change_countdown", ct.c_uint8), ("prev_seq", ct.c_uint8),
+        ("fast_cnt", ct.c_int8), ("fast_active", ct.c_uint8),
+        ("tilt_off_valid", ct.c_uint8), ("tilt_off_reset", ct.c_uint8),
+        ("jl_locked", ct.c_uint8),
+    ]
+
+
+class PredictorState(ct.Structure):
+    _fields_ = [
+        ("buf", FilterNode * 2), ("prev", FilterNode), ("stage1", FilterNode * 12),
+        ("prev2_x", ct.c_int32), ("prev2_y", ct.c_int32),
+        ("prev2_raw_x", ct.c_int32), ("prev2_raw_y", ct.c_int32),
+        ("entry_edge", ct.c_uint32), ("entry_scale_f32", ct.c_uint32),
+        ("lookahead_dist", ct.c_int16),
+        ("prev2_seq", ct.c_uint8), ("settled", ct.c_uint8),
+        ("looking", ct.c_uint8), ("oob_hold", ct.c_uint8),
+        ("buf_count", ct.c_uint8), ("has_prev", ct.c_uint8),
+        ("has_prev2", ct.c_uint8),
+    ]
+
+
 class ManagerTuning(ct.Structure):
     _fields_ = [
         ("lifecycle", LifecycleTiming), ("motion", MotionTuning), ("report", ReportGeometry),
+        ("filter", FilterTuning), ("predictor", PredictorTuning),
         ("border_offset", ct.c_int32 * 2), ("bounds_margin", ct.c_int32),
         ("outer_span", ct.c_uint32 * 2), ("resolution", ct.c_uint32 * 2),
     ]
@@ -427,17 +533,22 @@ class ManagerInput(ct.Structure):
         ("role", ct.c_uint8), ("frame_kind", ct.c_uint8), ("qualifier", ct.c_uint8),
         ("contact_state", ct.c_uint8), ("axis_state", ct.c_uint8 * 2), ("pos_state", ct.c_uint8),
         ("valid", ct.c_bool), ("coarse_valid", ct.c_bool), ("digital_only", ct.c_bool),
+        ("fit_state", ct.c_int32 * 2), ("snr_bits", ct.c_uint32), ("tool_mode", ct.c_uint32),
+        ("hover_band", ct.c_uint8), ("pen_type", ct.c_uint8),
+        ("low_hover", ct.c_uint8), ("noise_mode", ct.c_uint8),
+        ("tilt_off_valid", ct.c_uint8), ("edge_flag", ct.c_uint8),
     ]
 
 
 class FusionNode(ct.Structure):
-    _fields_ = [("sample", ReportSample), ("frame", ct.c_uint8), ("flags", ct.c_uint8)]
+    _fields_ = [("data", FilterNode), ("flags", ct.c_uint8)]
 
 
 class FusionState(ct.Structure):
     _fields_ = [
         ("queue", FusionNode * 8), ("queue_count", ct.c_uint8),
         ("anchor_x", ct.c_int32 * 2), ("anchor_y", ct.c_int32 * 2),
+        ("anchor_snr", ct.c_uint32 * 2),
         ("anchor_frame", ct.c_uint8 * 2), ("anchor_valid", ct.c_uint8),
         ("anchor_stored", ct.c_uint8),
         ("prev_kind", ct.c_uint32),
@@ -452,14 +563,18 @@ class FusionState(ct.Structure):
 
 
 class SuspendQueue(ct.Structure):
-    _fields_ = [("items", ReportSample * 8), ("count", ct.c_uint8)]
+    _fields_ = [("items", ReportSample * 12), ("count", ct.c_uint8)]
 
 
 class PenManager(ct.Structure):
     _fields_ = [
         ("tracking", PenTracking), ("fusion", FusionState),
+        ("filter", FilterState), ("predictor", PredictorState),
         ("suspend", SuspendQueue), ("report", ReportState),
         ("last_report", PenReportEvent),
+        ("work_fused", FilterNode * 8),
+        ("work_pred", FilterNode * 12),
+        ("work_resolved", ReportSample * 12),
     ]
 
 
@@ -591,7 +706,8 @@ class KernelPenCcpTests(unittest.TestCase):
             *CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
             "-I", str(scratch), str(SRC / "g6ts_pen_ccp.c"), str(SRC / "g6ts_pen_position.c"),
             str(SRC / "g6ts_pen_pressure.c"), str(SRC / "g6ts_pen_tilt.c"),
-            str(SRC / "g6ts_pen_report.c"), str(SRC / "g6ts_pen_manager.c"),
+            str(SRC / "g6ts_pen_report.c"), str(SRC / "g6ts_pen_filter.c"),
+            str(SRC / "g6ts_pen_manager.c"),
             str(SRC / "g6ts_pen_stream.c"),
             str(SRC / "g6ts_pen_lifecycle.c"), str(SRC / "g6ts_pen_motion.c"),
             str(SRC / "g6ts_pen_controls.c"), str(SRC / "g6ts_pen_physical.c"), "-o", str(library),
@@ -1880,3 +1996,83 @@ class KernelPenCcpTests(unittest.TestCase):
         # Lift emits clean release report (flags == 0).
         lift_reps = step(7, 0, 0, -1, -1, -1, -1, 0, 0xFFFF, 0xFFFF, 80, tool=3, inv=1, axis0=5)
         self.assertTrue(lift_reps and lift_reps[-1][0] == 0)
+
+    def test_kernel_pen_filter_and_predictor(self):
+        mgr = PenManager()
+        self.ccp.g6ts_pen_manager_reset(ct.byref(mgr))
+        flt = FilterTuning(
+            bands=(FilterBand * 4)(
+                FilterBand(2500, 0x3eb33333, 0x453b8000),
+                FilterBand(7500, 0x3eb33333, 0x466a6000),
+                FilterBand(80000, 0x3eb33333, 0x47ea6000),
+                FilterBand(250, 0x3e800000, 0x466a6000),
+            ),
+            noise_alpha=0x3e800000, low_hover_alpha=0x3da3d70a,
+            tilt_offset_alpha=0x3d4ccccd, pressure_alpha=0x3f4ccccd,
+            ink_mode2_alpha_base=0x3eb33333, fit_change_alpha_cap=0x3e4ccccd,
+            edge_alpha_cap=0x3dcccccd,
+            pressure_deadband=10, tilt_deadband=500, azimuth_deadband=500,
+            jitter_lock_frames=10, fit_change_frames=8,
+            fast_move_enable=0, jitter_lock_enable=1, enabled=1,
+        )
+        pred = PredictorTuning(
+            entry_dist=(ct.c_int16 * 5)(0, 60, 80, 150, 250),
+            clip_outside_margin=100, clip_inner_margin=0,
+            exit_margin=(ct.c_uint16 * 2)(200, 250),
+            exit_speed=(ct.c_uint16 * 2)(100, 10),
+            entry_scale=400, enabled=1,
+        )
+        tuning = ManagerTuning(
+            lifecycle=LifecycleTiming(4, 4, 4, 4, 2),
+            motion=MotionTuning(1000, 500, 0x41200000),
+            report=ReportGeometry(27388, 18258, True, False, False, False, False),
+            filter=flt, predictor=pred,
+            border_offset=(ct.c_int32 * 2)(100, 103),
+            bounds_margin=400,
+            outer_span=(ct.c_uint32 * 2)(27388, 18258),
+            resolution=(ct.c_uint32 * 2)(100, 100),
+        )
+        out = (PenReportEvent * 16)()
+
+        def step(role, cs, x, y, prs, scan, tilt=0xFFFF, az=0xFFFF, snr=0x3f400000, pen_type=0):
+            inp = ManagerInput(
+                x=x, y=y, coarse_x=x, coarse_y=y, polar=Tilt(tilt, az),
+                tool=1, invert=0, pressure=prs, scan_time=scan,
+                role=role, frame_kind=7 if role != 5 else 11, qualifier=0, contact_state=cs,
+                axis_state=(ct.c_uint8 * 2)(4 if role != 5 else 5, 4 if role != 5 else 5),
+                pos_state=1 if role != 5 else 0,
+                valid=(x >= 0), coarse_valid=(x >= 0), digital_only=False,
+                snr_bits=snr, pen_type=pen_type,
+            )
+            n = self.ccp.g6ts_pen_manager_step(ct.byref(mgr), ct.byref(tuning), ct.byref(inp), out, 16)
+            return [(out[i].flags, out[i].x, out[i].y, out[i].pressure, out[i].tilt_x, out[i].tilt_y)
+                    for i in range(n)]
+
+        # Jitter lock holds stationary hover coordinate steady after 10 frames within threshold.
+        locked_xy = []
+        for k in range(15):
+            reps = step(1, 2, 10000 + (k % 2) * 3, 8000 + (k % 2) * 2, 0, 10 + k * 5)
+            self.assertEqual(len(reps), 1)
+            locked_xy.append((reps[0][1], reps[0][2]))
+        self.assertEqual(locked_xy[-1], locked_xy[-2])
+        self.assertEqual(locked_xy[-2], locked_xy[-3])
+
+        # Ink transition smooths position via EMA->Kalman blend and holds pressure inside deadband.
+        ink_out = []
+        for k in range(8):
+            ink_out.extend(step(5, 1, -1, -1, 1500 + (k % 2) * 4, 200 + k * 10))
+            ink_out.extend(step(1, 2, 10200 + k * 180, 8100 + k * 100, 0, 205 + k * 10,
+                                tilt=2500, az=9000))
+        ink_only = [r for r in ink_out if r[0] == 3]
+        self.assertGreaterEqual(len(ink_only), 6)
+        self.assertTrue(all(r[3] == 1500 for r in ink_only))
+        self.assertGreater(ink_only[-1][1], ink_only[0][1])
+        self.assertLess(ink_only[-1][1], 10200 + 7 * 180 + 100)
+
+        # Edge-exit extrapolation inserts a boundary report (x == 27388) before lift.
+        for k in range(4):
+            step(5, 1, -1, -1, 1600, 400 + k * 10)
+            step(1, 2, 26700 + k * 210, 8500, 0, 405 + k * 10)
+        lift = step(7, 0, -1, -1, 0, 500)
+        self.assertTrue(any(r[1] == 27388 and r[0] == 3 for r in lift))
+        self.assertEqual(lift[-1][0], 0)

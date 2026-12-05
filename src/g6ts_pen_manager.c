@@ -49,6 +49,8 @@ void g6ts_pen_manager_reset(struct g6ts_pen_manager *mgr)
 {
 	memset(mgr, 0, sizeof(*mgr));
 	g6ts_pen_fusion_clear_tilt(&mgr->fusion);
+	g6ts_pen_filter_reset(&mgr->filter);
+	g6ts_pen_predictor_reset(&mgr->predictor);
 }
 
 static u16 g6ts_pen_tilt_filter_step(u16 buf[4], u16 in)
@@ -109,20 +111,20 @@ static void g6ts_pen_pressure_step_node(struct g6ts_pen_fusion_state *f,
 {
 	if (node->flags & G6TS_PEN_NODE_HAS_PRS) {
 		if (!bypass_drop && !f->pressure_first &&
-		    (s16)((s32)(s16)f->target_pressure - (s32)node->sample.pressure) >
+		    (s16)((s32)(s16)f->target_pressure - (s32)node->data.sample.pressure) >
 		    G6TS_PEN_PRESSURE_DROP_LIMIT) {
 			f->pressure_need_backfill = true;
 			node->flags &= ~G6TS_PEN_NODE_HAS_PRS;
-			f->prev_pressure = node->sample.pressure;
+			f->prev_pressure = node->data.sample.pressure;
 			f->pressure_first = false;
 			return;
 		}
 		f->prev_pressure = f->target_pressure;
-		f->target_pressure = node->sample.pressure;
+		f->target_pressure = node->data.sample.pressure;
 		f->pressure_first = false;
 		f->pressure_step = (s16)(((s32)(s16)f->target_pressure -
 					  (s32)(s16)f->prev_pressure) >> 2);
-		node->sample.pressure = f->prev_pressure;
+		node->data.sample.pressure = f->prev_pressure;
 		return;
 	}
 
@@ -130,7 +132,7 @@ static void g6ts_pen_pressure_step_node(struct g6ts_pen_fusion_state *f,
 	    (f->pressure_step > 0 && f->prev_pressure < f->target_pressure))
 		f->prev_pressure = (u16)(f->prev_pressure + f->pressure_step);
 	node->flags |= G6TS_PEN_NODE_HAS_PRS;
-	node->sample.pressure = f->prev_pressure;
+	node->data.sample.pressure = f->prev_pressure;
 }
 
 static void g6ts_pen_fusion_pressure(struct g6ts_pen_fusion_state *f,
@@ -146,8 +148,8 @@ static void g6ts_pen_fusion_pressure(struct g6ts_pen_fusion_state *f,
 		f->pressure_need_init = false;
 		f->pressure_step = 0;
 		f->pressure_first = true;
-		f->target_pressure = node->sample.pressure;
-		f->prev_pressure = node->sample.pressure;
+		f->target_pressure = node->data.sample.pressure;
+		f->prev_pressure = node->data.sample.pressure;
 		return;
 	}
 
@@ -156,7 +158,7 @@ static void g6ts_pen_fusion_pressure(struct g6ts_pen_fusion_state *f,
 
 		if (!(node->flags & G6TS_PEN_NODE_HAS_PRS))
 			return;
-		target = node->sample.pressure;
+		target = node->data.sample.pressure;
 		start = (u16)(((s32)target * 9) / 10);
 		f->target_pressure = target;
 		f->prev_pressure = start;
@@ -167,7 +169,7 @@ static void g6ts_pen_fusion_pressure(struct g6ts_pen_fusion_state *f,
 				if (f->queue[i].flags & G6TS_PEN_NODE_HAS_PRS)
 					break;
 				f->queue[i].flags |= G6TS_PEN_NODE_HAS_PRS;
-				f->queue[i].sample.pressure = f->prev_pressure;
+				f->queue[i].data.sample.pressure = f->prev_pressure;
 				f->prev_pressure = (u16)(f->prev_pressure + f->pressure_step);
 			}
 		}
@@ -187,11 +189,11 @@ static void g6ts_pen_fusion_pressure(struct g6ts_pen_fusion_state *f,
 			struct g6ts_pen_fusion_node *q = &f->queue[i];
 
 			if (!started) {
-				if (q->sample.kind == G6TS_PEN_HOVER ||
+				if (q->data.sample.kind == G6TS_PEN_HOVER ||
 				    (q->flags & G6TS_PEN_NODE_HAS_PRS))
 					continue;
 				q->flags |= G6TS_PEN_NODE_HAS_PRS;
-				q->sample.pressure = f->prev_pressure;
+				q->data.sample.pressure = f->prev_pressure;
 				started = true;
 			}
 			g6ts_pen_pressure_step_node(f, q, true);
@@ -258,7 +260,7 @@ static void g6ts_pen_fusion_push(struct g6ts_pen_fusion_state *f,
 }
 
 static unsigned int g6ts_pen_suspend_resolve(struct g6ts_pen_suspend_queue *sq,
-					     const struct g6ts_pen_sample *in,
+					     const struct g6ts_pen_filter_node *in,
 					     unsigned int in_count,
 					     struct g6ts_pen_sample *resolved,
 					     unsigned int cap)
@@ -272,7 +274,7 @@ static unsigned int g6ts_pen_suspend_resolve(struct g6ts_pen_suspend_queue *sq,
 				(sq->count - 1) * sizeof(sq->items[0]));
 			sq->count--;
 		}
-		sq->items[sq->count++] = in[i];
+		sq->items[sq->count++] = in[i].sample;
 	}
 	if (!sq->count)
 		return 0;
@@ -311,52 +313,52 @@ static unsigned int g6ts_pen_suspend_resolve(struct g6ts_pen_suspend_queue *sq,
 
 static unsigned int g6ts_pen_fusion_step(struct g6ts_pen_fusion_state *f,
 					 struct g6ts_pen_fusion_node *node,
-					 struct g6ts_pen_sample *emitted,
+					 struct g6ts_pen_filter_node *emitted,
 					 unsigned int cap)
 {
 	unsigned int i, count = 0;
-	u32 kind = node->sample.kind;
+	u32 kind = node->data.sample.kind;
 
 	if (kind == G6TS_PEN_WAIT) {
 		g6ts_pen_fusion_reset_session(f);
 		f->prev_kind = G6TS_PEN_WAIT;
 		if (count < cap)
-			emitted[count++] = node->sample;
+			emitted[count++] = node->data;
 		return count;
 	}
 
 	if (kind == G6TS_PEN_HOVER) {
 		if (f->prev_kind != G6TS_PEN_HOVER)
 			g6ts_pen_fusion_reset_session(f);
-		node->sample.polar.tilt = G6TS_PEN_TILT_INVALID;
-		node->sample.polar.azimuth = G6TS_PEN_TILT_INVALID;
+		node->data.sample.polar.tilt = G6TS_PEN_TILT_INVALID;
+		node->data.sample.polar.azimuth = G6TS_PEN_TILT_INVALID;
 	} else {
 		if (f->prev_kind == G6TS_PEN_HOVER)
 			f->anchor_valid = 0;
 		g6ts_pen_fusion_pressure(f, node);
-		if (node->sample.button == 3) {
+		if (node->data.sample.button == 3) {
 			f->tilt_state = 2;
 		} else if (f->tilt_state == 2 &&
-			   node->sample.polar.tilt != G6TS_PEN_TILT_INVALID &&
-			   node->sample.polar.azimuth != G6TS_PEN_TILT_INVALID) {
+			   node->data.sample.polar.tilt != G6TS_PEN_TILT_INVALID &&
+			   node->data.sample.polar.azimuth != G6TS_PEN_TILT_INVALID) {
 			f->tilt_state = 0;
 		}
 		if (f->tilt_state == 2) {
-			node->sample.polar.tilt = 0;
-			node->sample.polar.azimuth = 0;
+			node->data.sample.polar.tilt = 0;
+			node->data.sample.polar.azimuth = 0;
 		} else {
-			if (f->tilt_init && node->sample.polar.tilt != G6TS_PEN_TILT_INVALID &&
-			    node->sample.polar.azimuth != G6TS_PEN_TILT_INVALID) {
+			if (f->tilt_init && node->data.sample.polar.tilt != G6TS_PEN_TILT_INVALID &&
+			    node->data.sample.polar.azimuth != G6TS_PEN_TILT_INVALID) {
 				f->tilt_init = false;
 				for (i = 0; i < 4; i++) {
-					f->tilt_buf[i] = node->sample.polar.tilt;
-					f->az_buf[i] = node->sample.polar.azimuth;
+					f->tilt_buf[i] = node->data.sample.polar.tilt;
+					f->az_buf[i] = node->data.sample.polar.azimuth;
 				}
 			}
-			node->sample.polar.tilt =
-				g6ts_pen_tilt_filter_step(f->tilt_buf, node->sample.polar.tilt);
-			node->sample.polar.azimuth =
-				g6ts_pen_tilt_filter_step(f->az_buf, node->sample.polar.azimuth);
+			node->data.sample.polar.tilt =
+				g6ts_pen_tilt_filter_step(f->tilt_buf, node->data.sample.polar.tilt);
+			node->data.sample.polar.azimuth =
+				g6ts_pen_tilt_filter_step(f->az_buf, node->data.sample.polar.azimuth);
 		}
 	}
 
@@ -364,8 +366,8 @@ static unsigned int g6ts_pen_fusion_step(struct g6ts_pen_fusion_state *f,
 		for (i = 0; i < f->queue_count; i++) {
 			if (f->queue[i].flags & G6TS_PEN_NODE_HAS_TOOL)
 				break;
-			f->queue[i].sample.button = node->sample.button;
-			f->queue[i].sample.eraser_switch = node->sample.eraser_switch;
+			f->queue[i].data.sample.button = node->data.sample.button;
+			f->queue[i].data.sample.eraser_switch = node->data.sample.eraser_switch;
 			f->queue[i].flags |= G6TS_PEN_NODE_HAS_TOOL;
 		}
 	}
@@ -380,31 +382,41 @@ static unsigned int g6ts_pen_fusion_step(struct g6ts_pen_fusion_state *f,
 			if (q->flags & G6TS_PEN_NODE_HAS_POS)
 				continue;
 			if (f->anchor_stored) {
-				q->sample.x = g6ts_pen_interp_axis(
+				q->data.sample.x = g6ts_pen_interp_axis(
 					f->anchor_frame[1], f->anchor_x[1],
 					f->anchor_frame[0], f->anchor_x[0],
-					node->frame, node->sample.x,
-					q->frame, f->anchor_stored);
-				q->sample.y = g6ts_pen_interp_axis(
+					node->data.frame, node->data.sample.x,
+					q->data.frame, f->anchor_stored);
+				q->data.sample.y = g6ts_pen_interp_axis(
 					f->anchor_frame[1], f->anchor_y[1],
 					f->anchor_frame[0], f->anchor_y[0],
-					node->frame, node->sample.y,
-					q->frame, f->anchor_stored);
+					node->data.frame, node->data.sample.y,
+					q->data.frame, f->anchor_stored);
+				q->data.snr_bits = g6ts_pen_interp_snr(
+					f->anchor_frame[1], f->anchor_snr[1],
+					f->anchor_frame[0], f->anchor_snr[0],
+					node->data.frame, node->data.snr_bits,
+					q->data.frame, f->anchor_stored);
 			} else {
-				q->sample.x = node->sample.x;
-				q->sample.y = node->sample.y;
+				q->data.sample.x = node->data.sample.x;
+				q->data.sample.y = node->data.sample.y;
+				q->data.snr_bits = node->data.snr_bits;
 			}
+			q->data.fit_state[0] = node->data.fit_state[0];
+			q->data.fit_state[1] = node->data.fit_state[1];
 			q->flags |= G6TS_PEN_NODE_HAS_POS;
 		}
 		g6ts_pen_fusion_push(f, node);
 		if (f->anchor_valid) {
 			f->anchor_x[1] = f->anchor_x[0];
 			f->anchor_y[1] = f->anchor_y[0];
+			f->anchor_snr[1] = f->anchor_snr[0];
 			f->anchor_frame[1] = f->anchor_frame[0];
 		}
-		f->anchor_x[0] = node->sample.x;
-		f->anchor_y[0] = node->sample.y;
-		f->anchor_frame[0] = node->frame;
+		f->anchor_x[0] = node->data.sample.x;
+		f->anchor_y[0] = node->data.sample.y;
+		f->anchor_snr[0] = node->data.snr_bits;
+		f->anchor_frame[0] = node->data.frame;
 		if (f->anchor_valid < 2)
 			f->anchor_valid++;
 		if (f->anchor_stored < 2)
@@ -417,13 +429,13 @@ static unsigned int g6ts_pen_fusion_step(struct g6ts_pen_fusion_state *f,
 
 		if (!(head->flags & G6TS_PEN_NODE_HAS_POS))
 			break;
-		ready = head->sample.kind == G6TS_PEN_HOVER ||
+		ready = head->data.sample.kind == G6TS_PEN_HOVER ||
 			((head->flags & G6TS_PEN_NODE_HAS_TOOL) &&
 			 (head->flags & G6TS_PEN_NODE_HAS_PRS));
 		if (!ready)
 			break;
 		if (count < cap)
-			emitted[count++] = head->sample;
+			emitted[count++] = head->data;
 		g6ts_pen_fusion_pop_front(f, NULL);
 	}
 
@@ -552,13 +564,13 @@ unsigned int g6ts_pen_manager_step(struct g6ts_pen_manager *mgr,
 	enum g6ts_pen_phase phase;
 	struct g6ts_pen_lifecycle_sample ls = {};
 	struct g6ts_pen_fusion_node node = {};
-	struct g6ts_pen_sample fused[G6TS_PEN_FUSION_QUEUE_MAX];
-	struct g6ts_pen_sample resolved[G6TS_PEN_SUSPEND_QUEUE_MAX];
+	const struct g6ts_pen_filter_node *post_nodes;
 	bool use_standard, proximity = false, has_pos;
 	u8 qualifier = in->qualifier;
 	u8 pos_st = in->contact_state;
 	s32 x = -1, y = -1;
-	unsigned int fused_n, resolved_n, i, written = 0;
+	s32 bounds[4];
+	unsigned int fused_n, post_n, resolved_n, i, written = 0;
 
 	use_standard = in->contact_state == 1 || in->pos_state == 1 ||
 		       old_phase == G6TS_PEN_INK ||
@@ -604,28 +616,39 @@ unsigned int g6ts_pen_manager_step(struct g6ts_pen_manager *mgr,
 	if (old_phase == G6TS_PEN_WAIT && phase == G6TS_PEN_WAIT)
 		return 0;
 
-	node.sample.x = x;
-	node.sample.y = y;
-	node.sample.kind = phase;
-	node.sample.button = ls.receiver_mode;
-	node.sample.eraser_switch = ls.proximity_mode;
-	node.sample.polar = in->polar;
-	node.sample.pressure = in->pressure;
-	node.sample.scan_time = in->scan_time;
-	node.frame = mgr->tracking.frame;
+	node.data.sample.x = x;
+	node.data.sample.y = y;
+	node.data.sample.kind = phase;
+	node.data.sample.button = ls.receiver_mode;
+	node.data.sample.eraser_switch = ls.proximity_mode;
+	node.data.sample.polar = in->polar;
+	node.data.sample.pressure = in->pressure;
+	node.data.sample.scan_time = in->scan_time;
+	node.data.frame = mgr->tracking.frame;
+	node.data.raw_x = x;
+	node.data.raw_y = y;
+	node.data.fit_state[0] = in->fit_state[0];
+	node.data.fit_state[1] = in->fit_state[1];
+	node.data.snr_bits = in->snr_bits;
+	node.data.pos_state = in->pos_state;
+	node.data.hover_band = in->hover_band;
+	node.data.low_hover = in->low_hover;
+	node.data.noise_mode = in->noise_mode;
+	node.data.tilt_off_valid = in->tilt_off_valid;
+	node.data.edge_flag = in->edge_flag;
 
 	switch (phase) {
 	case G6TS_PEN_WAIT:
 	case G6TS_PEN_HOVER:
-		node.sample.contact_state = 0;
+		node.data.sample.contact_state = 0;
 		break;
 	case G6TS_PEN_INK_PENDING:
 	case G6TS_PEN_INK_TO_HOVER:
-		node.sample.contact_state = 2;
+		node.data.sample.contact_state = 2;
 		break;
 	case G6TS_PEN_INK:
 	case G6TS_PEN_INK_SUSPENDED:
-		node.sample.contact_state = ls.position_state;
+		node.data.sample.contact_state = ls.position_state;
 		break;
 	}
 
@@ -642,15 +665,45 @@ unsigned int g6ts_pen_manager_step(struct g6ts_pen_manager *mgr,
 	if (pos_st != 2)
 		node.flags |= G6TS_PEN_NODE_HAS_CS;
 
-	fused_n = g6ts_pen_fusion_step(&mgr->fusion, &node, fused,
+	fused_n = g6ts_pen_fusion_step(&mgr->fusion, &node, mgr->work_fused,
 				       G6TS_PEN_FUSION_QUEUE_MAX);
-	if (!fused_n)
-		return 0;
+	if (fused_n) {
+		if (tuning->filter.enabled)
+			g6ts_pen_filter_process(&mgr->filter, &tuning->filter,
+						tuning->border_offset,
+						in->tool_mode,
+						mgr->work_fused, fused_n);
 
-	resolved_n = g6ts_pen_suspend_resolve(&mgr->suspend, fused, fused_n,
-					      resolved, G6TS_PEN_SUSPEND_QUEUE_MAX);
-	for (i = 0; i < resolved_n && written < out_cap; i++)
-		g6ts_pen_emit_report_entry(mgr, tuning, &resolved[i],
-					   out, out_cap, &written);
+		if (tuning->predictor.enabled) {
+			bounds[0] = 0;
+			bounds[1] = (s32)tuning->report.x_max;
+			bounds[2] = 0;
+			bounds[3] = (s32)tuning->report.y_max;
+			post_n = g6ts_pen_predictor_process(
+				&mgr->predictor, &tuning->predictor, bounds,
+				in->pen_type, mgr->work_fused, fused_n,
+				mgr->work_pred, G6TS_PEN_PREDICT_QUEUE_MAX);
+			post_nodes = mgr->work_pred;
+		} else {
+			post_n = fused_n;
+			post_nodes = mgr->work_fused;
+		}
+
+		if (post_n) {
+			resolved_n = g6ts_pen_suspend_resolve(
+				&mgr->suspend, post_nodes, post_n,
+				mgr->work_resolved, G6TS_PEN_SUSPEND_QUEUE_MAX);
+			for (i = 0; i < resolved_n && written < out_cap; i++)
+				g6ts_pen_emit_report_entry(mgr, tuning,
+							   &mgr->work_resolved[i],
+							   out, out_cap, &written);
+		}
+	}
+
+	if (phase == G6TS_PEN_WAIT && old_phase != G6TS_PEN_WAIT) {
+		g6ts_pen_filter_reset(&mgr->filter);
+		g6ts_pen_predictor_reset(&mgr->predictor);
+	}
+
 	return written;
 }

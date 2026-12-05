@@ -700,7 +700,7 @@ class LinuxPenInputTests(unittest.TestCase):
                 "g6ts_pen_ccp.c", "g6ts_pen_position.c", "g6ts_pen_tilt.c",
                 "g6ts_pen_pressure.c", "g6ts_pen_controls.c", "g6ts_pen_physical.c",
                 "g6ts_pen_lifecycle.c", "g6ts_pen_motion.c", "g6ts_pen_report.c",
-                "g6ts_pen_manager.c", "g6ts_pen_stream.c", "g6ts_pen_input.c",
+                "g6ts_pen_filter.c", "g6ts_pen_manager.c", "g6ts_pen_stream.c", "g6ts_pen_input.c",
             )
             commands = (
                 [
