@@ -27,6 +27,8 @@ POSITION_EDGE_GAINS = 0x5D0
 POSITION_EDGE_THRESHOLDS = 0x5A0
 PEN_LIFECYCLE_TIMING = 0x708
 PEN_LIFECYCLE_MOTION = 0x710
+PEN_BORDER_OFFSET_ENABLE = 0x6D5
+PEN_BOUNDS_MARGIN = 0x71C
 PEN_CONTROL_TUNING = 0x6DC
 PEN_PRESSURE_THRESHOLD = 0x6E0
 PEN_PHYSICAL_MINIMUM_POWER = 0x570
@@ -112,6 +114,28 @@ def read_position_tail_threshold(dll: Path) -> int:
     return struct.unpack("<I", _read_project_fields(dll, POSITION_RECEIVER_CONFIG + 0x86C, 4))[0]
 
 
+def read_pen_bounds_margin(dll: Path) -> int:
+    """Read the out-of-bounds logical margin from the OLED project."""
+    return struct.unpack("<I", _read_project_fields(dll, PEN_BOUNDS_MARGIN, 4))[0]
+
+
+def position_outer_span(config: bytes) -> tuple[int, int]:
+    """Read the outer logical span (x_span, y_span) used by the report normalizer."""
+    panel = _position_panel_offset(config)
+    outer1, outer0 = struct.unpack_from("<2I", config, panel + 92)
+    return (outer0, outer1)
+
+
+def position_border_offset(config: bytes) -> tuple[int, int]:
+    """Resolve the native logical border offset added before bounds validation."""
+    panel = _position_panel_offset(config)
+    if not config[PEN_BORDER_OFFSET_ENABLE]:
+        return (0, 0)
+    extent1, extent0 = struct.unpack_from("<2I", config, panel + 84)
+    outer1, outer0 = struct.unpack_from("<2I", config, panel + 92)
+    return ((outer0 - extent0) // 2, (outer1 - extent1) // 2)
+
+
 def button_profile_header(dll: Path, tuning: bytes) -> str:
     pairs = carrier_pairs(tuning, 4)
     if len(pairs) != 8 or any(row is None or row >= 16 for pair in pairs for row in pair):
@@ -148,8 +172,15 @@ def button_profile_header(dll: Path, tuning: bytes) -> str:
     prefer_ring = "true" if position_prefers_ring(receiver) else "false"
     flip_x = "true" if report_geom.orientation[0] else "false"
     flip_y = "true" if report_geom.orientation[1] else "false"
+    swap_pos = "true" if report_geom.orientation[2] else "false"
+    swap_tilt = "true" if report_geom.swap_tilt_axes else "false"
     edge_coeffs, edge_min_amp = standard_edge_fit_tuning(receiver, 0)
     tail_threshold = read_position_tail_threshold(dll)
+    lifecycle = read_pen_lifecycle_timing(dll)
+    motion = read_pen_motion_tuning(dll)
+    border_offset = position_border_offset(panel)
+    outer_span = position_outer_span(panel)
+    bounds_margin = read_pen_bounds_margin(dll)
 
     rows = "\n".join(f"\t\t\t{{ {a}, {b} }}," for a, b in pairs)
     pressure_rows = "\n".join(
@@ -217,6 +248,33 @@ static const struct g6ts_pen_button_profile g6ts_pen_button_profile = {{
 			{{ 0x{exponents[1][0]:08x}U, 0x{exponents[1][1]:08x}U }},
 		}},
 		.scales = {{ 0x{scale_bits[0]:08x}U, 0x{scale_bits[1]:08x}U }},
+	}},
+	.manager = {{
+		.lifecycle = {{
+			.ink_loss = {lifecycle[0]},
+			.hover_loss = {lifecycle[1]},
+			.alternate_loss = {lifecycle[2]},
+			.suspension = {lifecycle[3]},
+			.alternate_suspension = {lifecycle[4]},
+		}},
+		.motion = {{
+			.initial_radius = {motion[0]},
+			.base_radius = {motion[1]},
+			.speed_gain = {motion[2]}U,
+		}},
+		.report = {{
+			.x_max = {report_geom.axis_maxima[0]}U,
+			.y_max = {report_geom.axis_maxima[1]}U,
+			.orient = true,
+			.flip_x = {flip_x},
+			.flip_y = {flip_y},
+			.swap_position = {swap_pos},
+			.swap_tilt = {swap_tilt},
+		}},
+		.border_offset = {{ {border_offset[0]}, {border_offset[1]} }},
+		.bounds_margin = {bounds_margin},
+		.outer_span = {{ {outer_span[0]}U, {outer_span[1]}U }},
+		.resolution = {{ 100U, 100U }},
 	}},
 }};
 #define G6TS_PEN_BUTTON_PROFILE (&g6ts_pen_button_profile)"""

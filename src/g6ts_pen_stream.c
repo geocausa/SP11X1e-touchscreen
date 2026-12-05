@@ -10,10 +10,11 @@
 #define G6TS_CAPIMG_HEADER_SIZE	7
 #define G6TS_CAPIMG_METADATA	0xff00
 
-void g6ts_pen_stream_reset(struct g6ts_pen_stream *stream)
+static void g6ts_pen_stream_reset_live(struct g6ts_pen_stream *stream)
 {
 	g6ts_pen_ccp_reset(&stream->tracker);
 	g6ts_pen_physical_reset(&stream->physical);
+	g6ts_pen_manager_reset(&stream->manager);
 	memset(stream->evidence, 0, sizeof(stream->evidence));
 	memset(stream->physical_reference, 0, sizeof(stream->physical_reference));
 	memset(stream->pressure_previous, 0, sizeof(stream->pressure_previous));
@@ -36,6 +37,29 @@ void g6ts_pen_stream_reset(struct g6ts_pen_stream *stream)
 	memset(stream->cached_rings, 0, sizeof(stream->cached_rings));
 	memset(stream->cached_secondary, 0, sizeof(stream->cached_secondary));
 	stream->physical_phase_gate = 0;
+}
+
+void g6ts_pen_stream_reset(struct g6ts_pen_stream *stream)
+{
+	g6ts_pen_stream_reset_live(stream);
+	stream->report_count = 0;
+}
+
+static void g6ts_pen_stream_emit(struct g6ts_pen_stream *stream,
+				 const struct g6ts_pen_button_profile *profile,
+				 const struct g6ts_pen_manager_input *in)
+{
+	unsigned int avail, emitted;
+
+	if (!profile || !profile->manager.report.x_max)
+		return;
+	if (stream->report_count >= G6TS_PEN_STREAM_MAX_REPORTS)
+		return;
+	avail = G6TS_PEN_STREAM_MAX_REPORTS - stream->report_count;
+	emitted = g6ts_pen_manager_step(&stream->manager, &profile->manager, in,
+					&stream->reports[stream->report_count], avail);
+	stream->report_count += emitted;
+	stream->reports_emitted += emitted;
 }
 
 static void g6ts_pen_stream_button(struct g6ts_pen_stream *stream,
@@ -119,20 +143,44 @@ static void g6ts_pen_stream_physical(struct g6ts_pen_stream *stream,
 
 static void g6ts_pen_stream_pressure(struct g6ts_pen_stream *stream,
 				     const struct g6ts_pen_button_profile *profile,
-				     const struct g6ts_pen_ccp_frame *frame)
+				     const struct g6ts_pen_ccp_frame *frame,
+				     u16 scan)
 {
+	struct g6ts_pen_manager_input input;
+
 	if (!profile ||
 	    g6ts_pen_process_pressure(frame, &profile->pressure,
 				      stream->pressure_previous, &stream->pressure_result))
 		return;
 
 	stream->pressure_decoded++;
+	input = (struct g6ts_pen_manager_input){
+		.x = -1,
+		.y = -1,
+		.polar = {
+			.tilt = G6TS_PEN_TILT_INVALID,
+			.azimuth = G6TS_PEN_TILT_INVALID,
+		},
+		.tool = stream->controls.tool,
+		.invert = stream->controls.invert,
+		.pressure = stream->pressure_result.pressure,
+		.scan_time = scan,
+		.role = frame->chip,
+		.qualifier = frame->qualifier,
+		.contact_state = stream->pressure_result.contact_state,
+		.axis_state = { G6TS_PEN_POSITION_LOST, G6TS_PEN_POSITION_LOST },
+		.digital_only = frame->digital_only != 0,
+	};
+	g6ts_pen_stream_emit(stream, profile, &input);
 }
 
 static void g6ts_pen_stream_position(struct g6ts_pen_stream *stream,
 				     const struct g6ts_pen_button_profile *profile,
-				     const struct g6ts_pen_ccp_frame *frame)
+				     const struct g6ts_pen_ccp_frame *frame,
+				     u16 scan)
 {
+	struct g6ts_pen_manager_input input;
+
 	if (!profile ||
 	    g6ts_pen_solve_position(frame, &profile->position, stream->ring,
 				    stream->evidence, stream->cached_rings,
@@ -141,6 +189,27 @@ static void g6ts_pen_stream_position(struct g6ts_pen_stream *stream,
 
 	if (stream->position_result.valid)
 		stream->position_decoded++;
+
+	input = (struct g6ts_pen_manager_input){
+		.x = stream->position_result.x,
+		.y = stream->position_result.y,
+		.coarse_x = stream->position_result.coarse_x,
+		.coarse_y = stream->position_result.coarse_y,
+		.polar = stream->position_result.polar,
+		.tool = stream->controls.tool,
+		.invert = stream->controls.invert,
+		.scan_time = scan,
+		.role = frame->chip,
+		.qualifier = frame->qualifier,
+		.contact_state = 2,
+		.axis_state = {
+			stream->position_result.state[0],
+			stream->position_result.state[1],
+		},
+		.valid = stream->position_result.valid,
+		.coarse_valid = stream->position_result.coarse_valid,
+	};
+	g6ts_pen_stream_emit(stream, profile, &input);
 }
 
 static int g6ts_pen_stream_section(struct g6ts_pen_stream *stream, const u8 *data, size_t len,
@@ -169,7 +238,7 @@ static int g6ts_pen_stream_section(struct g6ts_pen_stream *stream, const u8 *dat
 		if (frame.limits_present) {
 			stream->ring = g6ts_pen_ccp_track(&stream->tracker, &frame, stream->evidence);
 			stream->last_position_scan = scan;
-			g6ts_pen_stream_position(stream, profile, &frame);
+			g6ts_pen_stream_position(stream, profile, &frame, scan);
 		}
 		return G6TS_PEN_CCP_NONE;
 	case G6TS_PEN_CCP_POSITION:
@@ -178,12 +247,12 @@ static int g6ts_pen_stream_section(struct g6ts_pen_stream *stream, const u8 *dat
 			g6ts_pen_physical_reference(&frame, stream->physical_reference);
 		stream->last_position_scan = scan;
 		stream->position_windows++;
-		g6ts_pen_stream_position(stream, profile, &frame);
+		g6ts_pen_stream_position(stream, profile, &frame, scan);
 		break;
 	case G6TS_PEN_CCP_PRESSURE:
 		stream->last_pressure_scan = scan;
 		stream->pressure_windows++;
-		g6ts_pen_stream_pressure(stream, profile, &frame);
+		g6ts_pen_stream_pressure(stream, profile, &frame, scan);
 		break;
 	case G6TS_PEN_CCP_PHYSICAL:
 		stream->physical_windows++;
@@ -194,18 +263,60 @@ static int g6ts_pen_stream_section(struct g6ts_pen_stream *stream, const u8 *dat
 		stream->button_windows++;
 		g6ts_pen_stream_button(stream, profile, &frame);
 		break;
-	case G6TS_PEN_CCP_LIFT:
-		g6ts_pen_stream_reset(stream);
+	case G6TS_PEN_CCP_LIFT: {
+		struct g6ts_pen_manager_input lift = {
+			.x = -1,
+			.y = -1,
+			.polar = {
+				.tilt = G6TS_PEN_TILT_INVALID,
+				.azimuth = G6TS_PEN_TILT_INVALID,
+			},
+			.scan_time = scan,
+			.role = 7,
+			.axis_state = { G6TS_PEN_POSITION_LOST, G6TS_PEN_POSITION_LOST },
+		};
+
+		g6ts_pen_stream_emit(stream, profile, &lift);
+		g6ts_pen_stream_reset_live(stream);
 		stream->lift_windows++;
 		break;
 	}
+	}
 	return result;
+}
+
+static int g6ts_pen_stream_validate(const u8 *container, u32 container_len)
+{
+	u32 offset = G6TS_CAPIMG_HEADER_SIZE;
+
+	while (offset < container_len) {
+		const u8 *section = container + offset;
+		u32 section_len;
+
+		if (container_len - offset < G6TS_CAPIMG_HEADER_SIZE)
+			return -EPROTO;
+		section_len = get_unaligned_le32(section);
+		if (section_len < G6TS_CAPIMG_HEADER_SIZE ||
+		    section_len > container_len - offset)
+			return -EPROTO;
+		if (get_unaligned_le16(section + 4) == G6TS_CAPIMG_METADATA) {
+			struct g6ts_pen_ccp_frame frame;
+			int ret;
+
+			ret = g6ts_pen_ccp_parse(section + G6TS_CAPIMG_HEADER_SIZE,
+						 section_len - G6TS_CAPIMG_HEADER_SIZE,
+						 &frame);
+			if (ret < 0)
+				return ret;
+		}
+		offset += section_len;
+	}
+	return 0;
 }
 
 int g6ts_pen_stream_ingest(struct g6ts_pen_stream *stream, const u8 *data, size_t len,
 			   const struct g6ts_pen_button_profile *profile)
 {
-	struct g6ts_pen_stream staged = *stream;
 	const u8 *container;
 	u32 container_len, offset = G6TS_CAPIMG_HEADER_SIZE;
 	int count = 0, ret = -EPROTO;
@@ -222,33 +333,28 @@ int g6ts_pen_stream_ingest(struct g6ts_pen_stream *stream, const u8 *data, size_
 	    container_len > len - G6TS_STREAM_SCAN_BYTES ||
 	    get_unaligned_le16(container + 4) || container[6])
 		goto malformed;
+
+	ret = g6ts_pen_stream_validate(container, container_len);
+	if (ret < 0)
+		goto malformed;
+
 	scan = get_unaligned_le16(data);
+	stream->report_count = 0;
 	while (offset < container_len) {
 		const u8 *section = container + offset;
-		u32 section_len;
+		u32 section_len = get_unaligned_le32(section);
 
-		if (container_len - offset < G6TS_CAPIMG_HEADER_SIZE)
-			goto malformed;
-		section_len = get_unaligned_le32(section);
-		if (section_len < G6TS_CAPIMG_HEADER_SIZE || section_len > container_len - offset)
-			goto malformed;
 		if (get_unaligned_le16(section + 4) == G6TS_CAPIMG_METADATA) {
 			const u8 *payload = section + G6TS_CAPIMG_HEADER_SIZE;
 			u32 payload_len = section_len - G6TS_CAPIMG_HEADER_SIZE;
 			int result;
 
-			result = g6ts_pen_stream_section(&staged, payload, payload_len,
+			result = g6ts_pen_stream_section(stream, payload, payload_len,
 							 scan, profile);
-
-			if (result < 0) {
-				ret = result;
-				goto malformed;
-			}
 			count += result != G6TS_PEN_CCP_NONE;
 		}
 		offset += section_len;
 	}
-	*stream = staged;
 	return count;
 
 malformed:

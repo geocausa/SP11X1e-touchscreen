@@ -33,10 +33,13 @@ struct g6ts_pen_solve_tuning {
 struct g6ts_pen_position_result {
 	s32 x;
 	s32 y;
+	s32 coarse_x;
+	s32 coarse_y;
 	struct g6ts_pen_tilt polar;
 	u8 state[G6TS_PEN_BANKS];
 	u8 edge_mode;
 	bool valid;
+	bool coarse_valid;
 	bool ring_valid;
 };
 

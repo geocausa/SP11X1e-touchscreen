@@ -15,7 +15,10 @@ stage:
 	cp Kbuild ../production-v1/g6ts_classifier_profile.h ../src/g6ts_pen_ccp.[ch] \
 		../src/g6ts_pen_stream.[ch] ../src/g6ts_pen_controls.[ch] \
 		../src/g6ts_pen_physical.[ch] ../src/g6ts_pen_pressure.[ch] \
-		../src/g6ts_pen_position.[ch] ../src/g6ts_pen_tilt.[ch] "$(BUILD_DIR)/"
+		../src/g6ts_pen_position.[ch] ../src/g6ts_pen_tilt.[ch] \
+		../src/g6ts_pen_lifecycle.[ch] ../src/g6ts_pen_motion.[ch] \
+		../src/g6ts_pen_report.[ch] ../src/g6ts_pen_manager.[ch] \
+		../src/g6ts_pen_input.h "$(BUILD_DIR)/"
 	@if [ -n "$$PEN_DLL" ]; then \
 		$(PYTHON) ../tools/read_pen_tuning.py --button-header "$$PEN_DLL"; \
 	else \

@@ -4,9 +4,12 @@
 
 #include "g6ts_pen_ccp.h"
 #include "g6ts_pen_controls.h"
+#include "g6ts_pen_manager.h"
 #include "g6ts_pen_physical.h"
 #include "g6ts_pen_pressure.h"
 #include "g6ts_pen_tilt.h"
+
+#define G6TS_PEN_STREAM_MAX_REPORTS	16
 
 struct g6ts_pen_button_profile {
 	struct g6ts_pen_button_fsk_tuning fsk;
@@ -15,6 +18,7 @@ struct g6ts_pen_button_profile {
 	struct g6ts_pen_physical_tuning physical;
 	struct g6ts_pen_pressure_tuning pressure;
 	struct g6ts_pen_solve_tuning position;
+	struct g6ts_pen_manager_tuning manager;
 };
 
 struct g6ts_pen_button_receiver {
@@ -56,6 +60,10 @@ struct g6ts_pen_stream {
 	u16 pressure_previous[G6TS_PEN_BANKS];
 	s16 physical_reference[2];
 	u8 physical_phase_gate;
+	struct g6ts_pen_manager manager;
+	struct g6ts_pen_report reports[G6TS_PEN_STREAM_MAX_REPORTS];
+	u8 report_count;
+	u64 reports_emitted;
 };
 
 /* Clear live state across lift, suspend and receive faults, retaining counts. */

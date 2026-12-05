@@ -598,6 +598,10 @@ def replay(dll: Path, kernel) -> None:
                     (case, mode_sel, wtype, tip_peak))
             compare("edge mode", res.edge_mode, win["edge_mode"],
                     (case, mode_sel, wtype, tip_peak))
+        if detection_active == 1 and qualifier not in (2, 3, 4):
+            k_coarse = (res.coarse_x, res.coarse_y) if res.coarse_valid else (-1, -1)
+            compare("coarse hover x, y", k_coarse, win["coarse"],
+                    (case, mode_sel, wtype, tip_peak, tip_pos))
 
         if case % 64 == 63:
             lift = record(0x63, b"\x01\0\0\0")

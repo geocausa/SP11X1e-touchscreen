@@ -296,6 +296,54 @@ void g6ts_pen_cartesian_tilt(const struct g6ts_pen_tilt *polar, bool swap, s16 *
 	*y = g6ts_report_project_axis(swap ? az_sine : az_cosine, sine, cosine, tilt);
 }
 
+static void g6ts_pen_coarse_position(const struct g6ts_pen_position_row primary[G6TS_PEN_BANKS],
+				     const u32 scales[G6TS_PEN_BANKS],
+				     struct g6ts_pen_position_result *out)
+{
+	s64 num[G6TS_PEN_BANKS];
+	u64 den[G6TS_PEN_BANKS];
+	s32 coords[G6TS_PEN_BANKS];
+	unsigned int bank, i;
+
+	for (bank = 0; bank < G6TS_PEN_BANKS; bank++) {
+		u32 amp[5], min_amp = ~0U;
+		s64 sum_xw = 0;
+		u64 sum_w = 0;
+		s32 first = (s32)primary[bank].first + 2;
+
+		for (i = 0; i < 5; i++) {
+			amp[i] = (u32)int_sqrt64(primary[bank].corrected[2 + i]);
+			if (amp[i] < min_amp)
+				min_amp = amp[i];
+		}
+		for (i = 0; i < 5; i++) {
+			u32 w = amp[i] - min_amp;
+
+			sum_xw += (s64)(first + (s32)i) * w;
+			sum_w += w;
+		}
+		if (!sum_w)
+			return;
+		num[bank] = sum_xw;
+		den[bank] = sum_w;
+	}
+	for (bank = 0; bank < G6TS_PEN_BANKS; bank++) {
+		bool neg = num[bank] < 0;
+		u64 abs_num = neg ? (u64)(-num[bank]) : (u64)num[bank];
+		u64 rem = 0, q = div64_u64_rem(abs_num << G6TS_TILT_POS_BITS, den[bank], &rem);
+		unsigned __int128 raw = ((unsigned __int128)q << 1) | (rem ? 1 : 0);
+		s64 centroid = (s64)(g6ts_tilt_round_f32(raw) >> 1);
+
+		if (neg)
+			centroid = -centroid;
+		if (!g6ts_pen_scale_position_signed(centroid, scales[bank], &coords[bank]))
+			return;
+	}
+	out->coarse_x = coords[0];
+	out->coarse_y = coords[1];
+	out->coarse_valid = true;
+}
+
 int g6ts_pen_solve_position(const struct g6ts_pen_ccp_frame *frame,
 			    const struct g6ts_pen_solve_tuning *tuning,
 			    enum g6ts_pen_ring_status ring,
@@ -336,6 +384,7 @@ int g6ts_pen_solve_position(const struct g6ts_pen_ccp_frame *frame,
 		out->state[1] = G6TS_PEN_POSITION_LOST;
 		return 0;
 	}
+	g6ts_pen_coarse_position(pos.primary, tuning->scales, out);
 
 	if (prep_ring == G6TS_PEN_RING_AVAILABLE)
 		memcpy(cached_secondary, pos.secondary, sizeof(pos.secondary));
@@ -430,6 +479,9 @@ int g6ts_pen_solve_position(const struct g6ts_pen_ccp_frame *frame,
 	if (out->state[0] >= G6TS_PEN_POSITION_LOST) {
 		out->x = -1;
 		out->y = -1;
+		out->coarse_x = -1;
+		out->coarse_y = -1;
+		out->coarse_valid = false;
 		return 0;
 	}
 

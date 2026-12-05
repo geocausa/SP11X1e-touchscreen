@@ -100,6 +100,10 @@ static inline uint64_t div64_u64(uint64_t numerator, uint64_t divisor)
 {
     return numerator / divisor;
 }
+static inline int64_t div64_s64(int64_t numerator, int64_t divisor)
+{
+    return numerator / divisor;
+}
 static inline uint64_t div_u64(uint64_t numerator, uint32_t divisor)
 {
     return numerator / divisor;
@@ -361,46 +365,15 @@ class PositionResult(ct.Structure):
     _fields_ = [
         ("x", ct.c_int32),
         ("y", ct.c_int32),
+        ("coarse_x", ct.c_int32),
+        ("coarse_y", ct.c_int32),
         ("polar", Tilt),
         ("state", ct.c_uint8 * 2),
         ("edge_mode", ct.c_uint8),
         ("valid", ct.c_bool),
+        ("coarse_valid", ct.c_bool),
         ("ring_valid", ct.c_bool),
     ]
-
-
-class ButtonProfile(ct.Structure):
-    _fields_ = [("fsk", ButtonFskConfig), ("one_power", ct.c_uint16), ("zero_power", ct.c_uint16),
-                ("physical", PhysicalTuning), ("pressure", PressureTuning), ("position", SolveTuning)]
-
-
-class ButtonReceiver(ct.Structure):
-    _fields_ = [("first", ButtonHalf), ("state", ButtonState), ("cycle", ct.c_uint32),
-                ("mode", ct.c_uint8), ("mode_known", ct.c_bool),
-                ("expect_second", ct.c_bool), ("first_ready", ct.c_bool)]
-
-
-class Stream(ct.Structure):
-    _fields_ = [
-        ("tracker", Tracker), ("position_windows", ct.c_uint64), ("pressure_windows", ct.c_uint64), ("button_windows", ct.c_uint64),
-        ("lift_windows", ct.c_uint64), ("malformed_reports", ct.c_uint64),
-        ("last_position_scan", ct.c_uint16), ("last_pressure_scan", ct.c_uint16), ("last_button_scan", ct.c_uint16),
-        ("evidence", ct.c_uint8 * 2), ("ring", ct.c_int), ("button", ButtonReceiver),
-        ("button_pairs", ct.c_uint64), ("button_messages", ct.c_uint64), ("physical_windows", ct.c_uint64),
-        ("physical_decoded", ct.c_uint64), ("pressure_decoded", ct.c_uint64), ("position_decoded", ct.c_uint64),
-        ("physical", PhysicalState), ("physical_result", PhysicalResult),
-        ("controls", Controls), ("pressure_result", PressureResult),
-        ("position_result", PositionResult), ("cached_rings", RingFit * 2),
-        ("cached_secondary", PositionRow * 2),
-        ("pressure_previous", ct.c_uint16 * 2), ("physical_reference", ct.c_int16 * 2),
-        ("physical_phase_gate", ct.c_uint8),
-    ]
-
-
-class ControlSample(ct.Structure):
-    _fields_ = [("invert", ct.c_uint32), ("session", ct.c_uint32), ("role", ct.c_uint8),
-                ("qualifier", ct.c_uint8), ("primary", ct.c_uint8), ("secondary", ct.c_uint8),
-                ("physical_override", ct.c_bool), ("legacy_tool_valid", ct.c_bool)]
 
 
 class ReportSample(ct.Structure):
@@ -435,6 +408,94 @@ class PenReportEvent(ct.Structure):
         ("x", ct.c_uint32), ("y", ct.c_uint32), ("pressure", ct.c_uint16),
         ("tilt_x", ct.c_int16), ("tilt_y", ct.c_int16), ("flags", ct.c_uint8), ("scan_time", ct.c_uint16),
     ]
+
+
+class ManagerTuning(ct.Structure):
+    _fields_ = [
+        ("lifecycle", LifecycleTiming), ("motion", MotionTuning), ("report", ReportGeometry),
+        ("border_offset", ct.c_int32 * 2), ("bounds_margin", ct.c_int32),
+        ("outer_span", ct.c_uint32 * 2), ("resolution", ct.c_uint32 * 2),
+    ]
+
+
+class ManagerInput(ct.Structure):
+    _fields_ = [
+        ("x", ct.c_int32), ("y", ct.c_int32), ("coarse_x", ct.c_int32), ("coarse_y", ct.c_int32),
+        ("polar", Tilt), ("tool", ct.c_uint32), ("invert", ct.c_uint32),
+        ("pressure", ct.c_uint16), ("scan_time", ct.c_uint16),
+        ("role", ct.c_uint8), ("frame_kind", ct.c_uint8), ("qualifier", ct.c_uint8),
+        ("contact_state", ct.c_uint8), ("axis_state", ct.c_uint8 * 2), ("pos_state", ct.c_uint8),
+        ("valid", ct.c_bool), ("coarse_valid", ct.c_bool), ("digital_only", ct.c_bool),
+    ]
+
+
+class FusionNode(ct.Structure):
+    _fields_ = [("sample", ReportSample), ("frame", ct.c_uint8), ("flags", ct.c_uint8)]
+
+
+class FusionState(ct.Structure):
+    _fields_ = [
+        ("queue", FusionNode * 8), ("queue_count", ct.c_uint8),
+        ("anchor_x", ct.c_int32 * 2), ("anchor_y", ct.c_int32 * 2),
+        ("anchor_frame", ct.c_uint8 * 2), ("anchor_valid", ct.c_uint8),
+        ("anchor_stored", ct.c_uint8),
+        ("prev_kind", ct.c_uint32),
+        ("prev_pressure", ct.c_uint16), ("target_pressure", ct.c_uint16),
+        ("pressure_step", ct.c_int16),
+        ("pressure_need_init", ct.c_bool), ("pressure_need_backfill", ct.c_bool),
+        ("pressure_first", ct.c_bool),
+        ("tilt_buf", ct.c_uint16 * 4), ("az_buf", ct.c_uint16 * 4),
+        ("tilt_init", ct.c_bool),
+    ]
+
+
+class SuspendQueue(ct.Structure):
+    _fields_ = [("items", ReportSample * 8), ("count", ct.c_uint8)]
+
+
+class PenManager(ct.Structure):
+    _fields_ = [
+        ("tracking", PenTracking), ("fusion", FusionState),
+        ("suspend", SuspendQueue), ("report", ReportState),
+        ("last_report", PenReportEvent),
+    ]
+
+
+class ButtonProfile(ct.Structure):
+    _fields_ = [("fsk", ButtonFskConfig), ("one_power", ct.c_uint16), ("zero_power", ct.c_uint16),
+                ("physical", PhysicalTuning), ("pressure", PressureTuning), ("position", SolveTuning),
+                ("manager", ManagerTuning)]
+
+
+class ButtonReceiver(ct.Structure):
+    _fields_ = [("first", ButtonHalf), ("state", ButtonState), ("cycle", ct.c_uint32),
+                ("mode", ct.c_uint8), ("mode_known", ct.c_bool),
+                ("expect_second", ct.c_bool), ("first_ready", ct.c_bool)]
+
+
+class Stream(ct.Structure):
+    _fields_ = [
+        ("tracker", Tracker), ("position_windows", ct.c_uint64), ("pressure_windows", ct.c_uint64), ("button_windows", ct.c_uint64),
+        ("lift_windows", ct.c_uint64), ("malformed_reports", ct.c_uint64),
+        ("last_position_scan", ct.c_uint16), ("last_pressure_scan", ct.c_uint16), ("last_button_scan", ct.c_uint16),
+        ("evidence", ct.c_uint8 * 2), ("ring", ct.c_int), ("button", ButtonReceiver),
+        ("button_pairs", ct.c_uint64), ("button_messages", ct.c_uint64), ("physical_windows", ct.c_uint64),
+        ("physical_decoded", ct.c_uint64), ("pressure_decoded", ct.c_uint64), ("position_decoded", ct.c_uint64),
+        ("physical", PhysicalState), ("physical_result", PhysicalResult),
+        ("controls", Controls), ("pressure_result", PressureResult),
+        ("position_result", PositionResult), ("cached_rings", RingFit * 2),
+        ("cached_secondary", PositionRow * 2),
+        ("pressure_previous", ct.c_uint16 * 2), ("physical_reference", ct.c_int16 * 2),
+        ("physical_phase_gate", ct.c_uint8),
+        ("manager", PenManager), ("reports", PenReportEvent * 16),
+        ("report_count", ct.c_uint8), ("reports_emitted", ct.c_uint64),
+    ]
+
+
+class ControlSample(ct.Structure):
+    _fields_ = [("invert", ct.c_uint32), ("session", ct.c_uint32), ("role", ct.c_uint8),
+                ("qualifier", ct.c_uint8), ("primary", ct.c_uint8), ("secondary", ct.c_uint8),
+                ("physical_override", ct.c_bool), ("legacy_tool_valid", ct.c_bool)]
 
 
 class PressureBank(ct.Structure):
@@ -528,7 +589,8 @@ class KernelPenCcpTests(unittest.TestCase):
             *CC, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
             "-I", str(scratch), str(SRC / "g6ts_pen_ccp.c"), str(SRC / "g6ts_pen_position.c"),
             str(SRC / "g6ts_pen_pressure.c"), str(SRC / "g6ts_pen_tilt.c"),
-            str(SRC / "g6ts_pen_report.c"), str(SRC / "g6ts_pen_stream.c"),
+            str(SRC / "g6ts_pen_report.c"), str(SRC / "g6ts_pen_manager.c"),
+            str(SRC / "g6ts_pen_stream.c"),
             str(SRC / "g6ts_pen_lifecycle.c"), str(SRC / "g6ts_pen_motion.c"),
             str(SRC / "g6ts_pen_controls.c"), str(SRC / "g6ts_pen_physical.c"), "-o", str(library),
         ], check=True)
@@ -620,6 +682,13 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.POINTER(PenReportEvent),
         ]
         cls.ccp.g6ts_pen_build_report.restype = None
+        cls.ccp.g6ts_pen_manager_reset.argtypes = [ct.POINTER(PenManager)]
+        cls.ccp.g6ts_pen_manager_reset.restype = None
+        cls.ccp.g6ts_pen_manager_step.argtypes = [
+            ct.POINTER(PenManager), ct.POINTER(ManagerTuning), ct.POINTER(ManagerInput),
+            ct.POINTER(PenReportEvent), ct.c_uint,
+        ]
+        cls.ccp.g6ts_pen_manager_step.restype = ct.c_uint
         cls.ccp.g6ts_pen_stream_ingest.argtypes = [
             ct.POINTER(Stream), ct.c_void_p, ct.c_size_t, ct.POINTER(ButtonProfile),
         ]
@@ -1746,3 +1815,66 @@ class KernelPenCcpTests(unittest.TestCase):
         self.assertFalse(stream.position_result.valid)
         self.assertEqual(stream.position_result.polar.tilt, 0xFFFF)
         self.assertFalse(stream.cached_rings[0].valid)
+
+    def test_pen_manager_fusion_transitions_and_stream_reports(self):
+        tuning = ManagerTuning(
+            lifecycle=LifecycleTiming(5, 5, 5, 5, 5),
+            motion=MotionTuning(800, 1200, 2),
+            report=ReportGeometry(27388, 18258, True, False, False, False, False),
+            border_offset=(ct.c_int32 * 2)(100, 103),
+            bounds_margin=400,
+            outer_span=(ct.c_uint32 * 2)(27389, 18259),
+            resolution=(ct.c_uint32 * 2)(100, 100),
+        )
+        mgr = PenManager()
+        self.ccp.g6ts_pen_manager_reset(ct.byref(mgr))
+        out = (PenReportEvent * 16)()
+
+        def step(role, qual, cs, x, y, cx, cy, prs, tilt, az, scan, tool=1, inv=0, axis0=4):
+            inp = ManagerInput(
+                x=x, y=y, coarse_x=cx, coarse_y=cy, polar=Tilt(tilt, az),
+                tool=tool, invert=inv, pressure=prs, scan_time=scan,
+                role=role, frame_kind=0, qualifier=qual, contact_state=cs,
+                axis_state=(ct.c_uint8 * 2)(axis0, axis0), pos_state=0,
+                valid=(x >= 0 and axis0 < 5), coarse_valid=(cx >= 0 and axis0 != 6),
+                digital_only=False,
+            )
+            n = self.ccp.g6ts_pen_manager_step(ct.byref(mgr), ct.byref(tuning), ct.byref(inp), out, 16)
+            return [(out[i].flags, out[i].x, out[i].y, out[i].pressure, out[i].tilt_x, out[i].tilt_y)
+                    for i in range(n)]
+
+        # Hover uses coarse coordinates + border offset + normalization.
+        reps = step(0, 0, 2, 8050, 6030, 8000, 6000, 0, 0xFFFF, 0xFFFF, 10)
+        self.assertEqual(reps, [(1, 8100, 6103, 0, 0, 0)])
+        reps = step(1, 0, 2, 8150, 6080, 8100, 6050, 0, 2000, 30000, 20)
+        self.assertEqual(reps, [(1, 8200, 6153, 0, 0, 0)])
+
+        # Out-of-bounds margin rejection holds without emitting a bogus coordinate.
+        self.assertEqual(step(2, 0, 2, 29000, 6100, 29000, 6100, 0, 0xFFFF, 0xFFFF, 25), [])
+
+        # Interleaved ink stroke emits synthetic pre-touch hover + ink with pressure & tilt.
+        self.assertEqual(step(5, 0, 1, -1, -1, -1, -1, 1000, 0xFFFF, 0xFFFF, 30, axis0=5), [])
+        _ = step(1, 0, 2, 8250, 6130, 8200, 6100, 0, 2500, 31000, 35)
+        self.assertEqual(step(5, 0, 1, -1, -1, -1, -1, 1800, 0xFFFF, 0xFFFF, 40, axis0=5), [])
+        self.assertEqual(step(2, 0, 2, 8450, 6230, 8400, 6200, 0, 2800, 31500, 45), [])
+        self.assertEqual(step(5, 0, 1, -1, -1, -1, -1, 2600, 0xFFFF, 0xFFFF, 50, axis0=5), [])
+        ink_reps = step(1, 0, 2, 8750, 6380, 8700, 6350, 0, 3000, 32000, 55)
+        self.assertEqual(len(ink_reps), 4)
+        self.assertEqual(ink_reps[0][:4], (1, 8350, 6233, 0))
+        self.assertEqual(ink_reps[1][:4], (3, 8350, 6233, 1000))
+        self.assertEqual(ink_reps[2][:4], (3, 8550, 6333, 1200))
+        self.assertEqual(ink_reps[3][:4], (3, 8690, 6403, 1800))
+        self.assertTrue(any(r[4] != 0 or r[5] != 0 for r in ink_reps[1:]))
+
+        # Sudden pressure drop > 300 triggers backfill; next pressure+position flushes tool flip.
+        self.assertEqual(step(5, 0, 1, -1, -1, -1, -1, 1400, 0xFFFF, 0xFFFF, 60, tool=3, inv=1, axis0=5), [])
+        self.assertEqual(step(2, 0, 2, 8950, 6480, 8900, 6450, 0, 3100, 32500, 65, tool=3, inv=1), [])
+        flip_reps = step(5, 0, 1, -1, -1, -1, -1, 1450, 0xFFFF, 0xFFFF, 70, tool=3, inv=1, axis0=5)
+        flip_reps += step(1, 0, 2, 9150, 6580, 9100, 6550, 0, 3200, 33000, 75, tool=3, inv=1)
+        flags_seq = [r[0] for r in flip_reps]
+        self.assertIn(0x00, flags_seq)
+        self.assertIn(0x19, flags_seq)
+
+        # Lift emits clean release report (flags == 0).
+        lift_reps = step(7, 0, 0, -1, -1, -1, -1, 0, 0xFFFF, 0xFFFF, 80, tool=3, inv=1, axis0=5)
+        self.assertTrue(lift_reps and lift_reps[-1][0] == 0)
