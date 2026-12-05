@@ -370,6 +370,7 @@ class PositionResult(ct.Structure):
         ("polar", Tilt),
         ("state", ct.c_uint8 * 2),
         ("edge_mode", ct.c_uint8),
+        ("pos_state", ct.c_uint8),
         ("valid", ct.c_bool),
         ("coarse_valid", ct.c_bool),
         ("ring_valid", ct.c_bool),
@@ -445,6 +446,7 @@ class FusionState(ct.Structure):
         ("pressure_need_init", ct.c_bool), ("pressure_need_backfill", ct.c_bool),
         ("pressure_first", ct.c_bool),
         ("tilt_buf", ct.c_uint16 * 4), ("az_buf", ct.c_uint16 * 4),
+        ("tilt_state", ct.c_uint8),
         ("tilt_init", ct.c_bool),
     ]
 

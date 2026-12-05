@@ -28,6 +28,7 @@ static void g6ts_pen_fusion_clear_tilt(struct g6ts_pen_fusion_state *f)
 		f->tilt_buf[i] = G6TS_PEN_TILT_INVALID;
 		f->az_buf[i] = G6TS_PEN_TILT_INVALID;
 	}
+	f->tilt_state = 0;
 	f->tilt_init = true;
 }
 
@@ -333,18 +334,30 @@ static unsigned int g6ts_pen_fusion_step(struct g6ts_pen_fusion_state *f,
 		if (f->prev_kind == G6TS_PEN_HOVER)
 			f->anchor_valid = 0;
 		g6ts_pen_fusion_pressure(f, node);
-		if (f->tilt_init && node->sample.polar.tilt != G6TS_PEN_TILT_INVALID &&
-		    node->sample.polar.azimuth != G6TS_PEN_TILT_INVALID) {
-			f->tilt_init = false;
-			for (i = 0; i < 4; i++) {
-				f->tilt_buf[i] = node->sample.polar.tilt;
-				f->az_buf[i] = node->sample.polar.azimuth;
-			}
+		if (node->sample.button == 3) {
+			f->tilt_state = 2;
+		} else if (f->tilt_state == 2 &&
+			   node->sample.polar.tilt != G6TS_PEN_TILT_INVALID &&
+			   node->sample.polar.azimuth != G6TS_PEN_TILT_INVALID) {
+			f->tilt_state = 0;
 		}
-		node->sample.polar.tilt =
-			g6ts_pen_tilt_filter_step(f->tilt_buf, node->sample.polar.tilt);
-		node->sample.polar.azimuth =
-			g6ts_pen_tilt_filter_step(f->az_buf, node->sample.polar.azimuth);
+		if (f->tilt_state == 2) {
+			node->sample.polar.tilt = 0;
+			node->sample.polar.azimuth = 0;
+		} else {
+			if (f->tilt_init && node->sample.polar.tilt != G6TS_PEN_TILT_INVALID &&
+			    node->sample.polar.azimuth != G6TS_PEN_TILT_INVALID) {
+				f->tilt_init = false;
+				for (i = 0; i < 4; i++) {
+					f->tilt_buf[i] = node->sample.polar.tilt;
+					f->az_buf[i] = node->sample.polar.azimuth;
+				}
+			}
+			node->sample.polar.tilt =
+				g6ts_pen_tilt_filter_step(f->tilt_buf, node->sample.polar.tilt);
+			node->sample.polar.azimuth =
+				g6ts_pen_tilt_filter_step(f->az_buf, node->sample.polar.azimuth);
+		}
 	}
 
 	if (node->flags & G6TS_PEN_NODE_HAS_TOOL) {

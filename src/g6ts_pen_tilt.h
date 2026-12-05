@@ -38,6 +38,7 @@ struct g6ts_pen_position_result {
 	struct g6ts_pen_tilt polar;
 	u8 state[G6TS_PEN_BANKS];
 	u8 edge_mode;
+	u8 pos_state;
 	bool valid;
 	bool coarse_valid;
 	bool ring_valid;

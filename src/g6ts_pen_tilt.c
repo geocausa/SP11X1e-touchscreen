@@ -367,8 +367,15 @@ int g6ts_pen_solve_position(const struct g6ts_pen_ccp_frame *frame,
 
 	if (frame->chip > 2)
 		return -EINVAL;
-	if ((u8)(frame->qualifier - 2) <= 2 || frame->detection_active != 1)
+	if ((u8)(frame->qualifier - 2) <= 2 || frame->detection_active != 1) {
+		out->x = -1;
+		out->y = -1;
+		out->coarse_x = -1;
+		out->coarse_y = -1;
+		out->state[0] = 6;
+		out->state[1] = 6;
 		return 0;
+	}
 
 	role_zero = frame->receiver_state == 0;
 	mode = role_zero ? 0 : 1;
@@ -380,8 +387,12 @@ int g6ts_pen_solve_position(const struct g6ts_pen_ccp_frame *frame,
 	out->edge_mode = pos.edge_mode;
 
 	if (!pos.peaks_match) {
-		out->state[0] = G6TS_PEN_POSITION_LOST;
-		out->state[1] = G6TS_PEN_POSITION_LOST;
+		out->x = -1;
+		out->y = -1;
+		out->coarse_x = -1;
+		out->coarse_y = -1;
+		out->state[0] = 6;
+		out->state[1] = 6;
 		return 0;
 	}
 	g6ts_pen_coarse_position(pos.primary, tuning->scales, out);
@@ -479,14 +490,17 @@ int g6ts_pen_solve_position(const struct g6ts_pen_ccp_frame *frame,
 	if (out->state[0] >= G6TS_PEN_POSITION_LOST) {
 		out->x = -1;
 		out->y = -1;
-		out->coarse_x = -1;
-		out->coarse_y = -1;
-		out->coarse_valid = false;
+		if (out->state[0] == 6) {
+			out->coarse_x = -1;
+			out->coarse_y = -1;
+			out->coarse_valid = false;
+		}
 		return 0;
 	}
 
 	out->x = coords[0];
 	out->y = coords[1];
+	out->pos_state = !role_zero && !used_edge[0] && !used_edge[1];
 	out->valid = true;
 	out->ring_valid = ring_ok;
 

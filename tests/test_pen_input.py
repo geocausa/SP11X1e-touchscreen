@@ -563,9 +563,92 @@ int main(void)
     }
     assert(saw_release);
 
-    /* Re-enter hover then inject malformed packet -> immediate safe release */
-    mlen = build_pos_block(meta, 6, 110, 20, 15, 0, 0);
-    plen = wrap_capimg(pkt, 110, meta, mlen);
+    /* Finger-only 0xFF00 metadata (NSR 0x04 + context 0x94 + zero pad) must be ignored cleanly */
+    {
+        u8 nsr[12] = { 2, 0, 0, 0, 10, 0, 0, 0, 20, 0, 0, 0 };
+        u8 ctx[4] = { 1, 0, 7, 0 };
+
+        mlen = 0;
+        mlen += append_rec(meta + mlen, 0x04, nsr, sizeof(nsr));
+        mlen += append_rec(meta + mlen, 0x94, ctx, sizeof(ctx));
+        mlen += append_rec(meta + mlen, 0x00, NULL, 0);
+        plen = wrap_capimg(pkt, 105, meta, mlen);
+        assert(g6ts_pen_stream_ingest(&stream, pkt, plen, &profile) == 0);
+        assert(stream.malformed_reports == 0 && stream.report_count == 0);
+    }
+
+    /* Eraser stroke: tilt is suppressed to (0, 0) and wtype-6 loss releases BTN_TOOL_RUBBER */
+    g6ts_pen_stream_reset(&stream);
+    stream.controls.tool = 3;
+    stream.controls.invert = 1;
+    dev.count = 0;
+    mlen = build_pos_block(meta, 7, 120, 25, 18, 1, 0);
+    plen = wrap_capimg(pkt, 120, meta, mlen);
+    dispatch_stream(&stream, &pen, pkt, plen, &profile);
+    assert(pen.active_tool == BTN_TOOL_RUBBER);
+
+    for (i = 0; i < 4; i++) {
+        mlen = build_prs_block(meta, (u8)(130 + i * 10), 3, 20 + i);
+        plen = wrap_capimg(pkt, (u16)(130 + i * 10), meta, mlen);
+        dispatch_stream(&stream, &pen, pkt, plen, &profile);
+
+        mlen = build_pos_block(meta, 7, (u8)(135 + i * 10),
+                               (u8)(25 + i), (u8)(18 + i), 1, 0);
+        plen = wrap_capimg(pkt, (u16)(135 + i * 10), meta, mlen);
+        dispatch_stream(&stream, &pen, pkt, plen, &profile);
+    }
+    for (i = 0; i < dev.count; i++) {
+        if (dev.events[i].type == EV_ABS &&
+            (dev.events[i].code == ABS_TILT_X || dev.events[i].code == ABS_TILT_Y))
+            assert(dev.events[i].value == 0);
+    }
+
+    /* Four lost wtype-6 frames (qualifier=3) must time out eraser cleanly via frame_kind==6 */
+    for (i = 0; i < 5; i++) {
+        u8 det[16] = { 0 };
+        u8 jnr[100] = { 0 };
+        u8 sel[148] = { 0 };
+        u8 dft[12 + 4 * 48] = { 0 };
+        u8 lim[12] = { 0 };
+        u8 win[16] = { 0 };
+        u8 gen[64] = { 0 };
+        u8 noise[28] = { 0 };
+        u8 mags[(46 + 68 + 2) * 4] = { 0 };
+
+        sel[145] = 6;
+        sel[146] = (u8)(200 + i);
+        dft[4] = 2;
+        dft[5] = (u8)(200 + i);
+        dft[9] = 6;
+        lim[5] = 67;
+        lim[7] = 45;
+        win[4] = (u8)(200 + i);
+        win[5] = 6;
+        det[8] = 0;
+        det[9] = 3;
+        det[12] = 0;
+        det[13] = (u8)(200 + i);
+        det[14] = 6;
+        mlen = 0;
+        mlen += append_rec(meta + mlen, 0x57, gen, sizeof(gen));
+        mlen += append_rec(meta + mlen, 0x5e, noise, sizeof(noise));
+        mlen += append_rec(meta + mlen, 0x5b, mags, sizeof(mags));
+        mlen += append_rec(meta + mlen, 0x80, jnr, sizeof(jnr));
+        mlen += append_rec(meta + mlen, 0x5a, sel, sizeof(sel));
+        mlen += append_rec(meta + mlen, 0x5c, dft, sizeof(dft));
+        mlen += append_rec(meta + mlen, 0x5d, lim, sizeof(lim));
+        mlen += append_rec(meta + mlen, 0x5f, win, sizeof(win));
+        mlen += append_rec(meta + mlen, 0x62, det, sizeof(det));
+        plen = wrap_capimg(pkt, (u16)(200 + i * 5), meta, mlen);
+        dispatch_stream(&stream, &pen, pkt, plen, &profile);
+    }
+    assert(pen.active_tool == 0);
+
+    /* Re-enter tip hover then inject malformed packet -> immediate safe release */
+    stream.controls.tool = 1;
+    stream.controls.invert = 0;
+    mlen = build_pos_block(meta, 6, 250, 20, 15, 0, 0);
+    plen = wrap_capimg(pkt, 250, meta, mlen);
     dispatch_stream(&stream, &pen, pkt, plen, &profile);
     assert(pen.active_tool == BTN_TOOL_PEN);
 

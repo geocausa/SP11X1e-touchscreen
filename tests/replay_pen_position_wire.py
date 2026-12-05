@@ -596,7 +596,12 @@ def replay(dll: Path, kernel) -> None:
                     (case, mode_sel, wtype, tip_peak, ring_offset, ring_code, win["axis_state"], res.ring_valid))
             compare("axis state", tuple(res.state), win["axis_state"],
                     (case, mode_sel, wtype, tip_peak))
+            compare("pos state", res.pos_state, win["pos_state"],
+                    (case, mode_sel, wtype, tip_peak))
             compare("edge mode", res.edge_mode, win["edge_mode"],
+                    (case, mode_sel, wtype, tip_peak))
+        else:
+            compare("invalid pos state", res.pos_state, win["pos_state"],
                     (case, mode_sel, wtype, tip_peak))
         if detection_active == 1 and qualifier not in (2, 3, 4):
             k_coarse = (res.coarse_x, res.coarse_y) if res.coarse_valid else (-1, -1)

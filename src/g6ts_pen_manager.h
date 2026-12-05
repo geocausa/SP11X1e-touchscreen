@@ -62,6 +62,7 @@ struct g6ts_pen_fusion_state {
 	bool pressure_first;
 	u16 tilt_buf[4];
 	u16 az_buf[4];
+	u8 tilt_state;
 	bool tilt_init;
 };
 

@@ -66,8 +66,9 @@ class WindowsPenManagerOracle(WindowsReceiverPositionOracle):
     def process_manager_frame(
         self, *, role: int, qual: int, cs: int, x: int, y: int, cx: int, cy: int,
         prs: int, tilt: int, az: int, scan: int, tool: int, invert: int,
-        pos_state: int = 0, axis0: int = 4, axis1: int = 4,
-    ) -> list[tuple[int, int, int, int]]:
+        pos_state: int = 0, axis0: int = 4, axis1: int = 4, frame_kind: int = 0,
+        ring_enabled: bool = False,
+    ) -> list[tuple[int, int, int, int, int, int]]:
         cpu = self.cpu
         cpu.mem_write(self.pm + 5504, struct.pack("<2I", tool, invert))
         ro = bytearray(368)
@@ -78,12 +79,16 @@ class WindowsPenManagerOracle(WindowsReceiverPositionOracle):
         struct.pack_into("<2H", ro, 160, tilt, az)
         struct.pack_into("<I", ro, 164, scan * 2400)
         ro[176] = role
-        ro[177] = 0
+        ro[177] = frame_kind
         ro[192] = axis0
         ro[193] = axis1
         struct.pack_into("<I", ro, 196, pos_state)
         ro[200] = qual
         ro[202] = cs
+        if ring_enabled:
+            ro[209] = 1
+            ro[210] = 1
+            ro[221] = 1 if tilt != 0xFFFF else 0
         struct.pack_into("<I", ro, 356, invert)
         cpu.mem_write(self.receiver_out, bytes(ro))
         cpu.mem_write(self.pm_out, bytes(512))
@@ -92,8 +97,8 @@ class WindowsPenManagerOracle(WindowsReceiverPositionOracle):
         cnt = raw[290]
         reports = []
         for i in range(cnt):
-            _st, flg, rx, ry, rprs, _tx, _ty = struct.unpack_from("<HBx2IH2h", raw, i * 20)
-            reports.append((flg, rx, ry, rprs))
+            _st, flg, rx, ry, rprs, ptilt, paz = struct.unpack_from("<HBx2I3H", raw, i * 20)
+            reports.append((flg, rx, ry, rprs, ptilt, paz))
         return reports
 
 
@@ -130,7 +135,8 @@ def replay_manager_strokes(dll: Path, kernel) -> tuple[int, int]:
 
     def step(tag: str, *, role: int, qual: int, cs: int, x: int, y: int, cx: int, cy: int,
              prs: int, tilt: int, az: int, tool: int, invert: int,
-             pos_state: int = 0, axis0: int = 4, axis1: int = 4) -> None:
+             pos_state: int = 0, axis0: int = 4, axis1: int = 4,
+             frame_kind: int = 0, check_tilt: bool = False) -> None:
         nonlocal total_frames, total_reports, scan
         scan = (scan + 5) & 0xFFFF
         if scan == 0:
@@ -138,20 +144,33 @@ def replay_manager_strokes(dll: Path, kernel) -> tuple[int, int]:
         w_reps = oracle.process_manager_frame(
             role=role, qual=qual, cs=cs, x=x, y=y, cx=cx, cy=cy,
             prs=prs, tilt=tilt, az=az, scan=scan, tool=tool, invert=invert,
-            pos_state=pos_state, axis0=axis0, axis1=axis1,
+            pos_state=pos_state, axis0=axis0, axis1=axis1, frame_kind=frame_kind,
+            ring_enabled=check_tilt,
         )
         inp = ManagerInput(
             x=x, y=y, coarse_x=cx, coarse_y=cy, polar=Tilt(tilt, az),
             tool=tool, invert=invert, pressure=prs, scan_time=scan,
-            role=role, frame_kind=0, qualifier=qual, contact_state=cs,
+            role=role, frame_kind=frame_kind, qualifier=qual, contact_state=cs,
             axis_state=(ct.c_uint8 * 2)(axis0, axis1), pos_state=pos_state,
             valid=(x >= 0 and axis0 < 5), coarse_valid=(cx >= 0 and axis0 != 6),
             digital_only=False,
         )
         k_cnt = kernel.g6ts_pen_manager_step(ct.byref(mgr), ct.byref(tuning), ct.byref(inp), out_buf, 16)
-        k_reps = [(out_buf[i].flags, out_buf[i].x, out_buf[i].y, out_buf[i].pressure)
-                  for i in range(k_cnt)]
-        compare("PenManager report list", k_reps, w_reps,
+        if check_tilt:
+            w_cmp = []
+            for flg, rx, ry, rprs, ptilt, paz in w_reps:
+                tx, ty = ct.c_int16(0), ct.c_int16(0)
+                polar = Tilt(ptilt, paz)
+                kernel.g6ts_pen_cartesian_tilt(ct.byref(polar), tuning.report.swap_tilt,
+                                               ct.byref(tx), ct.byref(ty))
+                w_cmp.append((flg, rx, ry, rprs, tx.value, ty.value))
+            k_reps = [(out_buf[i].flags, out_buf[i].x, out_buf[i].y, out_buf[i].pressure,
+                       out_buf[i].tilt_x, out_buf[i].tilt_y) for i in range(k_cnt)]
+        else:
+            w_cmp = [(flg, rx, ry, rprs) for flg, rx, ry, rprs, _, _ in w_reps]
+            k_reps = [(out_buf[i].flags, out_buf[i].x, out_buf[i].y, out_buf[i].pressure)
+                      for i in range(k_cnt)]
+        compare("PenManager report list", k_reps, w_cmp,
                 (total_frames, tag, role, qual, cs, (x, y), (cx, cy), prs, tool, invert))
         total_frames += 1
         total_reports += len(k_reps)
@@ -223,6 +242,52 @@ def replay_manager_strokes(dll: Path, kernel) -> tuple[int, int]:
         # Lift (role 7)
         step(f"s{stroke}_lift", role=7, qual=0, cs=0, x=-1, y=-1, cx=-1, cy=-1,
              prs=0, tilt=0xFFFF, az=0xFFFF, tool=tool, invert=invert, axis0=5, axis1=5)
+
+    # Dedicated tilt + azimuth wraparound + eraser tilt suppression + eraser loss timeout stroke.
+    tilt_steps = [
+        ("t_hov0", dict(role=1, frame_kind=7, qual=0, cs=2, x=10000, y=8000, cx=10000, cy=8000,
+                        prs=0, tilt=2500, az=35000, tool=1, invert=0, pos_state=1)),
+        ("t_hov1", dict(role=1, frame_kind=7, qual=0, cs=2, x=10100, y=8050, cx=10100, cy=8050,
+                        prs=0, tilt=2600, az=35200, tool=1, invert=0, pos_state=1)),
+        ("t_p0",   dict(role=5, frame_kind=11, qual=0, cs=1, x=-1, y=-1, cx=-1, cy=-1,
+                        prs=1200, tilt=0xFFFF, az=0xFFFF, tool=1, invert=0, axis0=5, axis1=5)),
+        ("t_pos0", dict(role=1, frame_kind=7, qual=0, cs=2, x=10200, y=8100, cx=10200, cy=8100,
+                        prs=0, tilt=2000, az=35000, tool=1, invert=0, pos_state=1)),
+        ("t_p1",   dict(role=5, frame_kind=11, qual=0, cs=1, x=-1, y=-1, cx=-1, cy=-1,
+                        prs=1400, tilt=0xFFFF, az=0xFFFF, tool=1, invert=0, axis0=5, axis1=5)),
+        ("t_pos1", dict(role=1, frame_kind=7, qual=0, cs=2, x=10300, y=8150, cx=10300, cy=8150,
+                        prs=0, tilt=2500, az=35500, tool=1, invert=0, pos_state=1)),
+        ("t_p2",   dict(role=5, frame_kind=11, qual=0, cs=1, x=-1, y=-1, cx=-1, cy=-1,
+                        prs=1500, tilt=0xFFFF, az=0xFFFF, tool=1, invert=0, axis0=5, axis1=5)),
+        ("t_pos2", dict(role=1, frame_kind=7, qual=0, cs=2, x=10400, y=8200, cx=10400, cy=8200,
+                        prs=0, tilt=3000, az=500, tool=1, invert=0, pos_state=1)),
+        ("t_p3",   dict(role=5, frame_kind=11, qual=0, cs=1, x=-1, y=-1, cx=-1, cy=-1,
+                        prs=1600, tilt=0xFFFF, az=0xFFFF, tool=1, invert=0, axis0=5, axis1=5)),
+        ("t_pos3", dict(role=1, frame_kind=7, qual=0, cs=2, x=10500, y=8250, cx=10500, cy=8250,
+                        prs=0, tilt=3500, az=1000, tool=1, invert=0, pos_state=1)),
+        ("t_p4",   dict(role=5, frame_kind=11, qual=0, cs=1, x=-1, y=-1, cx=-1, cy=-1,
+                        prs=1700, tilt=0xFFFF, az=0xFFFF, tool=2, invert=0, axis0=5, axis1=5)),
+        ("t_bar",  dict(role=1, frame_kind=7, qual=0, cs=2, x=10600, y=8300, cx=10600, cy=8300,
+                        prs=0, tilt=4000, az=18000, tool=2, invert=0, pos_state=1)),
+        ("t_lift", dict(role=7, frame_kind=0, qual=0, cs=0, x=-1, y=-1, cx=-1, cy=-1,
+                        prs=0, tilt=0xFFFF, az=0xFFFF, tool=2, invert=0, axis0=5, axis1=5)),
+        # Eraser hover + ink (tilt must stay suppressed at 0, 0) + loss timeout via frame_kind=6.
+        ("e_hov0", dict(role=1, frame_kind=7, qual=0, cs=2, x=12000, y=9000, cx=12000, cy=9000,
+                        prs=0, tilt=3000, az=9000, tool=3, invert=1, pos_state=1)),
+        ("e_p0",   dict(role=5, frame_kind=11, qual=0, cs=1, x=-1, y=-1, cx=-1, cy=-1,
+                        prs=1500, tilt=0xFFFF, az=0xFFFF, tool=3, invert=1, axis0=5, axis1=5)),
+        ("e_pos0", dict(role=1, frame_kind=7, qual=0, cs=2, x=12100, y=9050, cx=12100, cy=9050,
+                        prs=0, tilt=3500, az=12000, tool=3, invert=1, pos_state=1)),
+        ("e_p1",   dict(role=5, frame_kind=11, qual=0, cs=1, x=-1, y=-1, cx=-1, cy=-1,
+                        prs=1600, tilt=0xFFFF, az=0xFFFF, tool=3, invert=1, axis0=5, axis1=5)),
+        ("e_pos1", dict(role=1, frame_kind=7, qual=0, cs=2, x=12200, y=9100, cx=12200, cy=9100,
+                        prs=0, tilt=4000, az=15000, tool=3, invert=1, pos_state=1)),
+    ]
+    for tag, kw in tilt_steps:
+        step(tag, check_tilt=True, **kw)
+    for k in range(5):
+        step(f"e_loss{k}", role=0, frame_kind=6, qual=3, cs=2, x=-1, y=-1, cx=-1, cy=-1,
+             prs=0, tilt=0xFFFF, az=0xFFFF, tool=3, invert=1, axis0=6, axis1=6, check_tilt=True)
 
     return total_frames, total_reports
 
