@@ -5,6 +5,7 @@
 #include "g6ts_pen_ccp.h"
 #include "g6ts_pen_controls.h"
 #include "g6ts_pen_manager.h"
+#include "g6ts_pen_palm.h"
 #include "g6ts_pen_physical.h"
 #include "g6ts_pen_pressure.h"
 #include "g6ts_pen_tilt.h"
@@ -19,6 +20,7 @@ struct g6ts_pen_button_profile {
 	struct g6ts_pen_pressure_tuning pressure;
 	struct g6ts_pen_solve_tuning position;
 	struct g6ts_pen_manager_tuning manager;
+	struct g6ts_pen_palm_tuning palm;
 };
 
 struct g6ts_pen_button_receiver {

@@ -18,7 +18,7 @@ stage:
 		../src/g6ts_pen_position.[ch] ../src/g6ts_pen_tilt.[ch] \
 		../src/g6ts_pen_lifecycle.[ch] ../src/g6ts_pen_motion.[ch] \
 		../src/g6ts_pen_report.[ch] ../src/g6ts_pen_filter.[ch] \
-		../src/g6ts_pen_manager.[ch] \
+		../src/g6ts_pen_manager.[ch] ../src/g6ts_pen_palm.[ch] \
 		../src/g6ts_pen_input.[ch] "$(BUILD_DIR)/"
 	@if [ -n "$$PEN_DLL" ]; then \
 		$(PYTHON) ../tools/read_pen_tuning.py --button-header "$$PEN_DLL"; \

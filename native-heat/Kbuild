@@ -4,4 +4,4 @@ mshw0485_touch-y := mshw0485_touch_core.o g6ts_pen_ccp.o g6ts_pen_stream.o \
 		     g6ts_pen_pressure.o g6ts_pen_controls.o g6ts_pen_physical.o \
 		     g6ts_pen_position.o g6ts_pen_tilt.o g6ts_pen_lifecycle.o \
 		     g6ts_pen_motion.o g6ts_pen_report.o g6ts_pen_filter.o \
-		     g6ts_pen_manager.o g6ts_pen_input.o
+		     g6ts_pen_manager.o g6ts_pen_palm.o g6ts_pen_input.o

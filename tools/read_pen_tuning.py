@@ -15,7 +15,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.check_pen_pressure_oracle import DLL_SHA256
-from tools.extract_windows_classifier import find_project_blob
+from tools.extract_windows_classifier import PROJECT_CONFIG_OFFSET, find_project_blob
 from tools.pen_hasta_prototype import PEN_MODEL_GEOMETRY, single_panel_position_scales
 
 PROJECT = 0x0C83
@@ -173,6 +173,26 @@ def read_pen_predictor_tuning(dll: Path) -> dict[str, object]:
     }
 
 
+def read_pen_palm_tuning(dll: Path) -> dict[str, int]:
+    """Read native pen-driven palm rejection fields from the OLED project."""
+    raw = _read_project_fields(dll, PROJECT_CONFIG_OFFSET + 3678, 60)
+    near_tip_dist_sq = raw[0]
+    spans = struct.unpack_from("<6H", raw, 3718 - 3678)
+    radial_en, border_en, adaptive_en = raw[3733 - 3678 : 3736 - 3678]
+    return {
+        "left_span_left": spans[0],
+        "left_span_right": spans[1],
+        "right_span_left": spans[2],
+        "right_span_right": spans[3],
+        "fallback_start": spans[4],
+        "fallback_end": spans[5],
+        "near_tip_dist_sq": near_tip_dist_sq,
+        "radial_enable": radial_en,
+        "border_enable": border_en,
+        "adaptive_enable": adaptive_en,
+    }
+
+
 def position_outer_span(config: bytes) -> tuple[int, int]:
     """Read the outer logical span (x_span, y_span) used by the report normalizer."""
     panel = _position_panel_offset(config)
@@ -243,6 +263,7 @@ def button_profile_header(dll: Path, tuning: bytes) -> str:
     bounds_margin = read_pen_bounds_margin(dll)
     flt = read_pen_filter_tuning(dll)
     pred = read_pen_predictor_tuning(dll)
+    palm = read_pen_palm_tuning(dll)
 
     rows = "\n".join(f"\t\t\t{{ {a}, {b} }}," for a, b in pairs)
     pressure_rows = "\n".join(
@@ -383,6 +404,24 @@ static const struct g6ts_pen_button_profile g6ts_pen_button_profile = {{
 		.bounds_margin = {bounds_margin},
 		.outer_span = {{ {outer_span[0]}U, {outer_span[1]}U }},
 		.resolution = {{ 100U, 100U }},
+	}},
+	.palm = {{
+		.left_span_left = {palm["left_span_left"]}U,
+		.left_span_right = {palm["left_span_right"]}U,
+		.right_span_left = {palm["right_span_left"]}U,
+		.right_span_right = {palm["right_span_right"]}U,
+		.fallback_start = {palm["fallback_start"]}U,
+		.fallback_end = {palm["fallback_end"]}U,
+		.cols = {geometry.antenna_counts[0]}U,
+		.rows = {geometry.antenna_counts[1]}U,
+		.pitch_mm_bits = {{ 0x{pitch_bits[0]:08x}U, 0x{pitch_bits[1]:08x}U }},
+		.near_tip_dist_sq = {palm["near_tip_dist_sq"]}U,
+		.radial_enable = {palm["radial_enable"]}U,
+		.border_enable = {palm["border_enable"]}U,
+		.adaptive_enable = {palm["adaptive_enable"]}U,
+		.flip_x = {flip_x},
+		.flip_y = {flip_y},
+		.swap_axes = {swap_pos},
 	}},
 }};
 #define G6TS_PEN_BUTTON_PROFILE (&g6ts_pen_button_profile)"""

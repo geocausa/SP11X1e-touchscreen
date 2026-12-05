@@ -590,10 +590,40 @@ class PenManager(ct.Structure):
     ]
 
 
+class PalmTuning(ct.Structure):
+    _fields_ = [
+        ("left_span_left", ct.c_uint16), ("left_span_right", ct.c_uint16),
+        ("right_span_left", ct.c_uint16), ("right_span_right", ct.c_uint16),
+        ("fallback_start", ct.c_uint16), ("fallback_end", ct.c_uint16),
+        ("cols", ct.c_uint16), ("rows", ct.c_uint16),
+        ("pitch_mm_bits", ct.c_uint32 * 2),
+        ("near_tip_dist_sq", ct.c_uint16),
+        ("radial_enable", ct.c_uint8), ("border_enable", ct.c_uint8),
+        ("adaptive_enable", ct.c_uint8),
+        ("flip_x", ct.c_bool), ("flip_y", ct.c_bool), ("swap_axes", ct.c_bool),
+    ]
+
+
+class PalmState(ct.Structure):
+    _fields_ = [
+        ("last_pen_ns", ct.c_uint64),
+        ("radial_suppressed", ct.c_uint64),
+        ("border_suppressed", ct.c_uint64),
+        ("near_tip_suppressed", ct.c_uint64),
+        ("pen_x_bits", ct.c_uint32), ("pen_y_bits", ct.c_uint32),
+        ("azimuth_cdeg", ct.c_uint16), ("tilt_cdeg", ct.c_uint16),
+        ("screen_angle", ct.c_uint16),
+        ("delta_accum", ct.c_int32), ("delta_count", ct.c_int32),
+        ("adaptive_delta", ct.c_int16),
+        ("handedness", ct.c_uint8),
+        ("pen_active", ct.c_bool), ("seen_tilt_az", ct.c_bool),
+    ]
+
+
 class ButtonProfile(ct.Structure):
     _fields_ = [("fsk", ButtonFskConfig), ("one_power", ct.c_uint16), ("zero_power", ct.c_uint16),
                 ("physical", PhysicalTuning), ("pressure", PressureTuning), ("position", SolveTuning),
-                ("manager", ManagerTuning)]
+                ("manager", ManagerTuning), ("palm", PalmTuning)]
 
 
 class ButtonReceiver(ct.Structure):
@@ -719,7 +749,7 @@ class KernelPenCcpTests(unittest.TestCase):
             "-I", str(scratch), str(SRC / "g6ts_pen_ccp.c"), str(SRC / "g6ts_pen_position.c"),
             str(SRC / "g6ts_pen_pressure.c"), str(SRC / "g6ts_pen_tilt.c"),
             str(SRC / "g6ts_pen_report.c"), str(SRC / "g6ts_pen_filter.c"),
-            str(SRC / "g6ts_pen_manager.c"),
+            str(SRC / "g6ts_pen_manager.c"), str(SRC / "g6ts_pen_palm.c"),
             str(SRC / "g6ts_pen_stream.c"),
             str(SRC / "g6ts_pen_lifecycle.c"), str(SRC / "g6ts_pen_motion.c"),
             str(SRC / "g6ts_pen_controls.c"), str(SRC / "g6ts_pen_physical.c"), "-o", str(library),
@@ -823,6 +853,37 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.POINTER(Stream), ct.c_void_p, ct.c_size_t, ct.POINTER(ButtonProfile),
         ]
         cls.ccp.g6ts_pen_stream_ingest.restype = ct.c_int
+        cls.ccp.g6ts_pen_palm_reset.argtypes = [ct.POINTER(PalmState)]
+        cls.ccp.g6ts_pen_palm_reset.restype = None
+        cls.ccp.g6ts_pen_palm_angle.argtypes = [
+            ct.c_uint32, ct.c_uint32, ct.c_uint32, ct.c_uint32,
+            ct.c_bool, ct.c_bool, ct.c_bool,
+        ]
+        cls.ccp.g6ts_pen_palm_angle.restype = ct.c_int16
+        cls.ccp.g6ts_pen_palm_radial.argtypes = [
+            ct.POINTER(PalmState), ct.POINTER(PalmTuning), ct.c_uint32, ct.c_uint32,
+        ]
+        cls.ccp.g6ts_pen_palm_radial.restype = ct.c_bool
+        cls.ccp.g6ts_pen_palm_border.argtypes = [
+            ct.POINTER(PalmState), ct.POINTER(PalmTuning), ct.c_uint32, ct.c_uint32,
+        ]
+        cls.ccp.g6ts_pen_palm_border.restype = ct.c_bool
+        cls.ccp.g6ts_pen_palm_update_adaptive.argtypes = [
+            ct.POINTER(PalmState), ct.POINTER(PalmTuning),
+            ct.c_uint32, ct.c_uint32, ct.c_uint16, ct.c_uint32,
+        ]
+        cls.ccp.g6ts_pen_palm_update_adaptive.restype = ct.c_int16
+        cls.ccp.g6ts_pen_palm_update_pen.argtypes = [
+            ct.POINTER(PalmState), ct.POINTER(PalmTuning),
+            ct.c_uint32, ct.c_uint32, ct.c_bool,
+            ct.c_int32, ct.c_int32, ct.c_uint16, ct.c_uint16, ct.c_uint64,
+        ]
+        cls.ccp.g6ts_pen_palm_update_pen.restype = None
+        cls.ccp.g6ts_pen_palm_should_suppress.argtypes = [
+            ct.POINTER(PalmState), ct.POINTER(PalmTuning),
+            ct.c_uint32, ct.c_uint32, ct.c_uint64, ct.c_uint64, ct.c_int,
+        ]
+        cls.ccp.g6ts_pen_palm_should_suppress.restype = ct.c_bool
         cls.ccp.g6ts_pen_stream_reset.argtypes = [ct.POINTER(Stream)]
         cls.ccp.g6ts_pen_stream_reset.restype = None
         cls.ccp.g6ts_pen_lifecycle_update.argtypes = [
@@ -2192,3 +2253,75 @@ class KernelPenCcpTests(unittest.TestCase):
         sym_q = PressureSymbols()
         self.assertEqual(self.ccp.g6ts_pen_decode_pressure(ct.byref(frame), ct.byref(prs_cfg), ct.byref(sym_q)), 0)
         self.assertEqual(sym_q.word, 0b000101)
+
+    def test_kernel_pen_palm_rejection(self):
+        def f32(v):
+            return struct.unpack("<I", struct.pack("<f", v))[0]
+
+        cfg = PalmTuning(
+            left_span_left=80, left_span_right=80,
+            right_span_left=80, right_span_right=80,
+            fallback_start=270, fallback_end=180,
+            cols=68, rows=46,
+            pitch_mm_bits=(ct.c_uint32 * 2)(f32(4.05806), f32(4.01178)),
+            near_tip_dist_sq=25,
+            radial_enable=0, border_enable=0, adaptive_enable=0,
+            flip_x=False, flip_y=False, swap_axes=False,
+        )
+        st = PalmState()
+        self.ccp.g6ts_pen_palm_reset(ct.byref(st))
+        timeout = 500_000_000  # 500 ms
+
+        # No pen active -> touch is never suppressed.
+        self.assertFalse(self.ccp.g6ts_pen_palm_should_suppress(
+            ct.byref(st), ct.byref(cfg), 34 << 24, 23 << 24, 1_000_000, timeout, 1
+        ))
+
+        # Pen in range at center (34, 23) with tilt=30 deg, azimuth=315 deg (trailing hand down-right).
+        self.ccp.g6ts_pen_palm_update_pen(
+            ct.byref(st), ct.byref(cfg), 27388, 18258, True,
+            13898, 9332, 3000, 31500, 10_000_000,
+        )
+        self.assertTrue(st.pen_active)
+
+        # Bearing from pen (34, 23) to blob at (48, 35) (down-right) is ~319 deg -> inside [235, 35] wedge.
+        self.assertTrue(self.ccp.g6ts_pen_palm_should_suppress(
+            ct.byref(st), ct.byref(cfg), 48 << 24, 35 << 24, 20_000_000, timeout, 1
+        ))
+        self.assertEqual(st.radial_suppressed, 1)
+
+        # Opposite-side finger at (10, 10) (up-left, bearing ~147 deg) coexists freely with active pen!
+        self.assertFalse(self.ccp.g6ts_pen_palm_should_suppress(
+            ct.byref(st), ct.byref(cfg), 10 << 24, 10 << 24, 30_000_000, timeout, 1
+        ))
+
+        # Touch within near-tip proximity (2 antennas from pen) is suppressed even outside wedge.
+        self.assertTrue(self.ccp.g6ts_pen_palm_should_suppress(
+            ct.byref(st), ct.byref(cfg), 32 << 24, 21 << 24, 40_000_000, timeout, 1
+        ))
+        self.assertEqual(st.near_tip_suppressed, 1)
+
+        # Border mode (mode=2) suppresses left-edge (x=1.0) contact for right-handed angle=0 even outside wedge.
+        self.assertTrue(self.ccp.g6ts_pen_palm_should_suppress(
+            ct.byref(st), ct.byref(cfg), 1 << 24, 10 << 24, 50_000_000, timeout, 2
+        ))
+        self.assertEqual(st.border_suppressed, 1)
+
+        # Stale-pen timeout (>500 ms) clears pen_active and restores finger touch.
+        self.assertFalse(self.ccp.g6ts_pen_palm_should_suppress(
+            ct.byref(st), ct.byref(cfg), 48 << 24, 35 << 24, 600_000_000, timeout, 1
+        ))
+        self.assertFalse(st.pen_active)
+
+        # Pen lift immediately clears pen_active and seen_tilt_az.
+        self.ccp.g6ts_pen_palm_update_pen(
+            ct.byref(st), ct.byref(cfg), 27388, 18258, True,
+            13898, 9332, 3000, 31500, 700_000_000,
+        )
+        self.assertTrue(st.pen_active)
+        self.ccp.g6ts_pen_palm_update_pen(
+            ct.byref(st), ct.byref(cfg), 27388, 18258, False,
+            0, 0, 0, 0xFFFF, 710_000_000,
+        )
+        self.assertFalse(st.pen_active)
+        self.assertFalse(st.seen_tilt_az)
