@@ -1,0 +1,170 @@
+--- a/mshw0485_touch_core.c
++++ b/mshw0485_touch_core.c
+@@ -27,0 +28,3 @@
++#include "g6ts_pen_palm.h"
++#include "g6ts_pen_stream.h"
++#include "g6ts_pen_button_profile.h"
+@@ -249,0 +253,3 @@
++	struct g6ts_pen_stream pen_stream;
++	struct g6ts_pen_palm_state pen_palm;
++	struct g6ts_pen_input pen_input;
+@@ -372 +378 @@
+-			    "profile=production-v1\n"
++			    "profile=native-heat-ingress\n"
+@@ -458,0 +465,50 @@
++static ssize_t pen_stream_stats_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct g6ts *ts = dev_get_drvdata(dev);
++	const struct g6ts_pen_stream *pen = &ts->pen_stream;
++	ssize_t count;
++
++	mutex_lock(&ts->io_lock);
++	count = sysfs_emit(buf,
++			   "position_windows=%llu\npressure_windows=%llu\n"
++			   "button_windows=%llu\nlift_windows=%llu\nmalformed_reports=%llu\n"
++			   "last_position_scan=%u\nlast_pressure_scan=%u\n"
++			   "last_button_scan=%u\n"
++			   "button_pairs=%llu\nbutton_messages=%llu\n"
++			   "button_code=%u\nphysical_windows=%llu\n"
++			   "physical_decoded=%llu\ncontrol_tool=%u\n"
++			   "control_invert=%u\nphase_gate=%u\n"
++			   "pressure_decoded=%llu\npressure_value=%u\ncontact_state=%u\n"
++			   "position_decoded=%llu\nposition_x=%d\nposition_y=%d\n"
++			   "tilt=%u\nazimuth=%u\n"
++			   "reports_emitted=%llu\nreport_flags=%u\n"
++			   "palm_pen_active=%u\npalm_radial_suppressed=%llu\n"
++			   "palm_border_suppressed=%llu\npalm_near_tip_suppressed=%llu\n"
++			   "pen_id=0x%08x\npen_id_valid=%u\n"
++			   "battery_percent=%u\nbattery_charging=%u\nbattery_valid=%u\n"
++			   "local_id=%u\nlocal_id_valid=%u\n",
++			   pen->position_windows, pen->pressure_windows,
++			   pen->button_windows, pen->lift_windows, pen->malformed_reports,
++			   pen->last_position_scan, pen->last_pressure_scan,
++			   pen->last_button_scan, pen->button_pairs, pen->button_messages,
++			   pen->button.state.code, pen->physical_windows,
++			   pen->physical_decoded, pen->controls.tool,
++			   pen->controls.invert, pen->physical_phase_gate,
++			   pen->pressure_decoded, pen->pressure_result.pressure,
++			   pen->pressure_result.contact_state,
++			   pen->position_decoded, pen->position_result.x,
++			   pen->position_result.y, pen->position_result.polar.tilt,
++			   pen->position_result.polar.azimuth,
++			   pen->reports_emitted, pen->manager.last_report.flags,
++			   ts->pen_palm.pen_active, ts->pen_palm.radial_suppressed,
++			   ts->pen_palm.border_suppressed, ts->pen_palm.near_tip_suppressed,
++			   pen->downlink.pen_id, pen->downlink.pen_id_valid,
++			   pen->downlink.battery_percent, pen->downlink.battery_charging,
++			   pen->downlink.battery_valid,
++			   pen->downlink.local_id, pen->downlink.local_id_valid);
++	mutex_unlock(&ts->io_lock);
++	return count;
++}
++static DEVICE_ATTR_RO(pen_stream_stats);
++
+@@ -460,0 +517 @@
++	&dev_attr_pen_stream_stats.attr,
+@@ -2091,0 +2149,26 @@
++	{
++		const struct g6ts_pen_button_profile *pen_profile =
++			G6TS_PEN_BUTTON_PROFILE;
++
++		if (pen_profile) {
++			u64 now_ns = ktime_get_ns();
++
++			for (i = 0; i < G6TS_MAX_CONTACTS; i++) {
++				const struct g6ts_track *track = &ts->tracks[i];
++
++				if (!track->active || !track->confirmed ||
++				    !(current_slots & BIT(i)) ||
++				    (suppressed_slots & BIT(i)))
++					continue;
++				if (g6ts_pen_palm_should_suppress(&ts->pen_palm,
++								  &pen_profile->palm,
++								  track->sensor_x_q24,
++								  track->sensor_y_q24,
++								  now_ns,
++								  G6TS_PEN_PALM_DEFAULT_TIMEOUT_NS,
++								  G6TS_PEN_PALM_RADIAL))
++					suppressed_slots |= BIT(i);
++			}
++		}
++	}
++
+@@ -2163,0 +2247,4 @@
++	g6ts_pen_stream_reset(&ts->pen_stream);
++	g6ts_pen_palm_reset(&ts->pen_palm);
++	if (ts->pen_input.dev)
++		g6ts_pen_input_release(&ts->pen_input);
+@@ -2203,0 +2291,36 @@
++		if (!ret || ret == -ENOENT) {
++			int pen_ret;
++
++			pen_ret = g6ts_pen_stream_ingest(&ts->pen_stream,
++							 payload,
++							 ts->last_content_len,
++							 G6TS_PEN_BUTTON_PROFILE);
++			if (pen_ret < 0) {
++				g6ts_pen_palm_reset(&ts->pen_palm);
++				if (ts->pen_input.dev)
++					g6ts_pen_input_release(&ts->pen_input);
++			} else if (ts->pen_stream.report_count) {
++				const struct g6ts_pen_button_profile *pen_profile =
++					G6TS_PEN_BUTTON_PROFILE;
++				u64 now_ns = ktime_get_ns();
++				u8 i;
++
++				for (i = 0; i < ts->pen_stream.report_count; i++) {
++					const struct g6ts_pen_report *ev =
++						&ts->pen_stream.reports[i];
++
++					if (ts->pen_input.dev)
++						g6ts_pen_input_report(&ts->pen_input, ev);
++					if (pen_profile)
++						g6ts_pen_palm_update_pen(
++							&ts->pen_palm, &pen_profile->palm,
++							pen_profile->manager.report.x_max,
++							pen_profile->manager.report.y_max,
++							!!(ev->flags & G6TS_PEN_IN_RANGE),
++							ev->x, ev->y,
++							ts->pen_stream.position_result.polar.tilt,
++							ts->pen_stream.position_result.polar.azimuth,
++							now_ns);
++				}
++			}
++		}
+@@ -2897,0 +3021,31 @@
++	{
++		const struct g6ts_pen_button_profile *pen_profile =
++			G6TS_PEN_BUTTON_PROFILE;
++
++		g6ts_pen_stream_reset(&ts->pen_stream);
++		g6ts_pen_palm_reset(&ts->pen_palm);
++		if (pen_profile && pen_profile->manager.report.x_max) {
++			const struct g6ts_pen_manager_tuning *pm =
++				&pen_profile->manager;
++			struct input_dev *pen_dev;
++
++			pen_dev = devm_input_allocate_device(&spi->dev);
++			if (!pen_dev)
++				return -ENOMEM;
++			pen_dev->name = "Microsoft Surface G6 Pen";
++			pen_dev->id.bustype = BUS_SPI;
++			pen_dev->dev.parent = &spi->dev;
++			ret = g6ts_pen_input_configure(&ts->pen_input, pen_dev,
++						       pm->report.x_max,
++						       pm->report.y_max,
++						       pm->resolution[0],
++						       pm->resolution[1]);
++			if (ret)
++				return dev_err_probe(&spi->dev, ret,
++						     "failed to configure pen input\n");
++			ret = input_register_device(pen_dev);
++			if (ret)
++				return dev_err_probe(&spi->dev, ret,
++						     "failed to register pen input\n");
++		}
++	}
+@@ -2907 +3061 @@
+-		 "touch controller initialization scheduled profile=production-v1\n");
++		 "touch controller initialization scheduled profile=native-heat-ingress\n");
