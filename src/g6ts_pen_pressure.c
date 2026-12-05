@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/bitops.h>
 #include <linux/errno.h>
+#include <linux/limits.h>
 #include <linux/math.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
@@ -299,8 +300,17 @@ static u32 g6ts_fsk_score(u32 power, u32 divisor)
 	return ((exponent + 126) << 23) + significand;
 }
 
+static u16 g6ts_fsk_threshold(const struct g6ts_pen_ccp_frame *frame,
+			      unsigned int bank, unsigned int carrier, bool alt)
+{
+	return get_unaligned_le16(frame->reference_threshold +
+				  (alt ? 8 : 0) + (2 * bank + carrier) * 2);
+}
+
 static int g6ts_fsk_select_reference(const struct g6ts_pen_ccp_frame *frame,
 				     const u8 carriers[2], u8 gain,
+				     bool alt_thresholds, int skip_bank,
+				     bool check_ratio,
 				     struct g6ts_fsk_reference *best)
 {
 	struct g6ts_pen_dft_row row;
@@ -311,11 +321,14 @@ static int g6ts_fsk_select_reference(const struct g6ts_pen_ccp_frame *frame,
 		struct g6ts_fsk_reference candidate = { .bank = bank };
 		s8 first_peak = 0;
 
+		if ((int)bank == skip_bank)
+			continue;
+
 		for (carrier = 0; carrier < 2; carrier++) {
 			unsigned int bin = carriers[carrier];
 			unsigned int index = bank * G6TS_FSK_CARRIER_ROWS + bin;
-			u16 threshold = get_unaligned_le16(frame->reference_threshold +
-							   (2 * bank + carrier) * 2);
+			u16 threshold = g6ts_fsk_threshold(frame, bank, carrier,
+							   alt_thresholds);
 			u32 amplitude, power, center, score;
 
 			if (!threshold || threshold == 0xffff)
@@ -346,7 +359,7 @@ static int g6ts_fsk_select_reference(const struct g6ts_pen_ccp_frame *frame,
 		if (candidate.score > best->score)
 			*best = candidate;
 	}
-	if (4ULL * minimum < maximum || !best->score)
+	if ((check_ratio && 4ULL * minimum < maximum) || !best->score)
 		return -ENODATA;
 	return 0;
 }
@@ -388,6 +401,374 @@ static s32 g6ts_fsk_symbol(const struct g6ts_pen_ccp_frame *frame,
 	return (s32)(one_power / reference->divisor[1] - zero_power / reference->divisor[0]);
 }
 
+struct g6ts_fsk_corr_tuning {
+	u8 gain;
+	u8 single_carrier_scale;
+	u8 quiet_amplitude_scale;
+	u8 coherent_sum_gain;
+	u8 normalised_score_scale;
+	u8 correlation_power_gain;
+	u8 coherent_radius;
+	u8 coherent_radius_alt;
+};
+
+struct g6ts_fsk_corr_reference {
+	s8 antenna;
+	u8 bank;		/* Wire bank index (0 or 1). */
+	u8 carrier;		/* Winning reference tone (0 or 1). */
+	u8 kind;		/* 0 = coherent, 1 = normalised, 2 = FSK fallback. */
+};
+
+static bool g6ts_fsk_corr_enabled(const struct g6ts_fsk_corr_tuning *ct)
+{
+	return ct->coherent_sum_gain || ct->normalised_score_scale ||
+	       ct->correlation_power_gain;
+}
+
+static u8 g6ts_fsk_override_mode3(const struct g6ts_pen_ccp_frame *frame,
+				  const u8 carriers[2], bool alt_thresholds,
+				  const struct g6ts_fsk_corr_tuning *ct)
+{
+	bool quiet[G6TS_PEN_BANKS] = {};
+	bool clean[G6TS_PEN_BANKS] = {};
+	struct g6ts_pen_dft_row row;
+	u32 p[G6TS_PEN_BANKS][2];
+	u32 floor[G6TS_PEN_BANKS][2];
+	unsigned int bank, c;
+
+	for (bank = 0; bank < G6TS_PEN_BANKS; bank++) {
+		u16 thresh[2];
+
+		for (c = 0; c < 2; c++) {
+			thresh[c] = g6ts_fsk_threshold(frame, bank, c, alt_thresholds);
+			if (!thresh[c] || thresh[c] == 0xffff)
+				return G6TS_FSK_MODE;
+			floor[bank][c] = 2U * ct->gain * thresh[c];
+			g6ts_pen_ccp_read_row(frame, bank, carriers[c], &row);
+			p[bank][c] = g6ts_fsk_power_at(&row, 4);
+		}
+		if (ct->quiet_amplitude_scale) {
+			u32 s = ct->quiet_amplitude_scale;
+			u32 lim0 = int_sqrt64((u64)s * s * thresh[0]);
+			u32 lim1 = int_sqrt64((u64)s * s * thresh[1]);
+			u16 amp0 = get_unaligned_le16(frame->reference_amplitude +
+						      (bank * G6TS_FSK_CARRIER_ROWS +
+						       carriers[0]) * 2);
+			u16 amp1 = get_unaligned_le16(frame->reference_amplitude +
+						      (bank * G6TS_FSK_CARRIER_ROWS +
+						       carriers[1]) * 2);
+
+			quiet[bank] = amp0 < lim0 && amp1 < lim1;
+		}
+	}
+
+	if (quiet[0] && quiet[1])
+		return 2;
+	if (quiet[0])
+		return 0;
+	if (quiet[1])
+		return 1;
+
+	/*
+	 * Clean single-tone dominance check at the center antenna (offset 4).
+	 * On bank 1 tone 0, compare against bank 0 tone 1 to mirror Windows.
+	 */
+	clean[0] = (p[0][0] > floor[0][0] && p[0][1] < (p[0][0] >> 2)) ||
+		   (p[0][1] > floor[0][1] && p[0][0] < (p[0][1] >> 2));
+	clean[1] = (p[1][0] > floor[1][0] && p[0][1] < (p[1][0] >> 2)) ||
+		   (p[1][1] > floor[1][1] && p[1][0] < (p[1][1] >> 2));
+
+	if (clean[0] && clean[1])
+		return 2;
+	if (clean[0])
+		return 0;
+	if (clean[1])
+		return 1;
+	return G6TS_FSK_MODE;
+}
+
+static s32 g6ts_fsk_norm_div(s32 diff, u32 opp_power, u32 opp_scaled_thresh)
+{
+	u64 diff_mag;
+	u32 ratio_sig, quot_sig;
+	int ratio_exp, quot_exp, total_exp, shift;
+	u64 val;
+
+	if (!opp_scaled_thresh)
+		return 0;
+	if (!opp_power) {
+		if (!diff)
+			return 0;
+		return diff > 0 ? S32_MAX : S32_MIN;
+	}
+	if (!diff)
+		return 0;
+
+	/* Exact binary32 ratio = f32(opp_power) / f32(opp_scaled_thresh). */
+	ratio_sig = g6ts_pressure_divide(g6ts_pressure_round(opp_power),
+					 g6ts_pressure_round(opp_scaled_thresh),
+					 &ratio_exp);
+	if (ratio_sig == BIT(24)) {
+		ratio_sig >>= 1;
+		ratio_exp++;
+	}
+
+	/* Exact binary32 quotient = f32(|diff|) / ratio. */
+	diff_mag = diff < 0 ? (u64)(-(s64)diff) : (u64)diff;
+	quot_sig = g6ts_pressure_divide(g6ts_pressure_round(diff_mag),
+					ratio_sig, &quot_exp);
+	if (quot_sig == BIT(24)) {
+		quot_sig >>= 1;
+		quot_exp++;
+	}
+	/* ratio = ratio_sig * 2^(ratio_exp - 23), quot_sig = round(diff_mag / ratio_sig) * 2^(23 - quot_exp) */
+	total_exp = quot_exp - (ratio_exp - 23);
+	shift = total_exp - 23;
+	if (shift >= 31)
+		return diff > 0 ? S32_MAX : S32_MIN;
+	if (shift < -24)
+		return 0;
+	val = shift >= 0 ? ((u64)quot_sig << shift) : ((u64)quot_sig >> -shift);
+	if (diff < 0)
+		return val >= (u64)S32_MAX + 1 ? S32_MIN : -(s32)val;
+	return val >= (u64)S32_MAX ? S32_MAX : (s32)val;
+}
+
+static bool g6ts_fsk_select_corr_reference(const struct g6ts_pen_ccp_frame *frame,
+					   const u8 carriers[2], u8 mode,
+					   bool alt_thresholds,
+					   const struct g6ts_fsk_corr_tuning *ct,
+					   struct g6ts_fsk_corr_reference *out)
+{
+	/*
+	 * Mode 0 evaluates bank 0; mode 1 evaluates bank 1; mode 2 starts at
+	 * bank 0 and retries bank 1 if the opposing tone exceeds the
+	 * normalised threshold.
+	 */
+	unsigned int bank = mode == 1 ? 1 : 0;
+	bool saved = false;
+	struct g6ts_fsk_corr_reference first_cand = {};
+
+	if (carriers[0] == G6TS_PEN_CARRIER_ABSENT ||
+	    carriers[1] == G6TS_PEN_CARRIER_ABSENT)
+		return false;
+
+	for (; bank < G6TS_PEN_BANKS; bank++) {
+		struct g6ts_pen_dft_row rows[2];
+		u32 powers[2][G6TS_PEN_ANTENNAS_PER_ROW];
+		u16 thresh[2];
+		u32 best_sum_sq[2] = { 0, 0 };
+		u32 best_pow[2] = { 0, 0 };
+		u8 best_cnt[2] = { 1, 1 };
+		u8 best_ant[2] = { 0, 0 };
+		bool any_sample = false;
+		u8 low = frame->low[bank];
+		u8 high = frame->high[bank];
+		unsigned int c, center, j, win_tone, opp_tone;
+		s8 off;
+		u32 opp_pow;
+
+		for (c = 0; c < 2; c++) {
+			thresh[c] = g6ts_fsk_threshold(frame, bank, c, alt_thresholds);
+			if (!thresh[c] || thresh[c] == 0xffff)
+				return false;
+			g6ts_pen_ccp_read_row(frame, bank, carriers[c], &rows[c]);
+			for (j = 0; j < G6TS_PEN_ANTENNAS_PER_ROW; j++)
+				powers[c][j] = g6ts_fsk_power_at(&rows[c], j);
+		}
+
+		for (c = 0; c < 2; c++) {
+			s8 first_ant = rows[c].first;
+
+			for (center = 0; center < G6TS_PEN_ANTENNAS_PER_ROW; center++) {
+				u8 ant = (u8)(first_ant + (s8)center);
+				unsigned int lo, hi;
+				s32 re = 0, im = 0;
+				u32 sum_sq, peak_p = 0;
+				u8 cnt = 0, peak_ant = 0;
+
+				if (ant < low || ant > high)
+					continue;
+				lo = (center == 0 || ant == low) ? center : center - 1;
+				hi = (center == 8 || ant == high) ? center : center + 1;
+				for (j = lo; j <= hi; j++) {
+					re += rows[c].real[j];
+					im += rows[c].imaginary[j];
+					if (powers[c][j] > peak_p) {
+						peak_p = powers[c][j];
+						peak_ant = (u8)(first_ant + (s8)j);
+					}
+					cnt++;
+					any_sample = true;
+				}
+				if (!cnt)
+					continue;
+				sum_sq = (u32)(re * re + im * im);
+				if (sum_sq / ((u32)cnt * cnt) >
+				    best_sum_sq[c] / ((u32)best_cnt[c] * best_cnt[c])) {
+					best_sum_sq[c] = sum_sq;
+					best_pow[c] = peak_p;
+					best_cnt[c] = cnt;
+					best_ant[c] = peak_ant;
+				}
+			}
+		}
+
+		if (!any_sample)
+			return false;
+
+		win_tone = best_sum_sq[0] <= best_sum_sq[1] ? 1 : 0;
+		opp_tone = win_tone ^ 1;
+
+		if (best_pow[win_tone] <= 2U * ct->gain * thresh[win_tone] ||
+		    best_sum_sq[win_tone] <=
+		    2U * best_cnt[win_tone] * ct->coherent_sum_gain * thresh[win_tone]) {
+			if (saved) {
+				first_cand.kind = 1;
+				*out = first_cand;
+				return true;
+			}
+			return false;
+		}
+
+		off = (s8)(best_ant[win_tone] - (u8)rows[win_tone].first);
+		opp_pow = (u8)off < G6TS_PEN_ANTENNAS_PER_ROW ? powers[opp_tone][(u8)off] : 0;
+
+		if (opp_pow < (u32)ct->normalised_score_scale * thresh[opp_tone]) {
+			*out = (struct g6ts_fsk_corr_reference){
+				.antenna = (s8)best_ant[win_tone],
+				.bank = bank,
+				.carrier = win_tone,
+				.kind = 0,
+			};
+			return true;
+		}
+
+		if (mode != 2) {
+			*out = (struct g6ts_fsk_corr_reference){
+				.antenna = (s8)best_ant[win_tone],
+				.bank = bank,
+				.carrier = win_tone,
+				.kind = 2,
+			};
+			return false;
+		}
+
+		if (bank == 1) {
+			first_cand.kind = 1;
+			*out = first_cand;
+			return true;
+		}
+
+		first_cand = (struct g6ts_fsk_corr_reference){
+			.antenna = (s8)best_ant[win_tone],
+			.bank = bank,
+			.carrier = win_tone,
+			.kind = 0,
+		};
+		saved = true;
+	}
+
+	return false;
+}
+
+static s32 g6ts_fsk_corr_symbol(const struct g6ts_pen_ccp_frame *frame,
+				const struct g6ts_fsk_corr_reference *ref,
+				const u8 carriers[2], bool alt_thresholds,
+				const struct g6ts_fsk_corr_tuning *ct,
+				bool prefer_origin)
+{
+	struct g6ts_pen_dft_row rows[2];
+	u32 powers[2][G6TS_PEN_ANTENNAS_PER_ROW];
+	u16 thresh[2];
+	bool have_zero = carriers[0] != G6TS_PEN_CARRIER_ABSENT;
+	bool have_one = carriers[1] != G6TS_PEN_CARRIER_ABSENT;
+	unsigned int j, ref_tone, lo, hi, cnt = 0;
+	s8 offset;
+
+	if (!have_zero && !have_one)
+		return 0;
+
+	thresh[0] = g6ts_fsk_threshold(frame, ref->bank, 0, alt_thresholds);
+	thresh[1] = g6ts_fsk_threshold(frame, ref->bank, 1, alt_thresholds);
+
+	if (have_zero) {
+		g6ts_pen_ccp_read_row(frame, ref->bank, carriers[0], &rows[0]);
+		for (j = 0; j < G6TS_PEN_ANTENNAS_PER_ROW; j++)
+			powers[0][j] = g6ts_fsk_power_at(&rows[0], j);
+	}
+	if (have_one) {
+		g6ts_pen_ccp_read_row(frame, ref->bank, carriers[1], &rows[1]);
+		for (j = 0; j < G6TS_PEN_ANTENNAS_PER_ROW; j++)
+			powers[1][j] = g6ts_fsk_power_at(&rows[1], j);
+	}
+
+	if (!have_zero || !have_one) {
+		unsigned int idx = have_one ? 1 : 0;
+
+		offset = ref->antenna - rows[idx].first;
+		if ((u8)offset >= G6TS_PEN_ANTENNAS_PER_ROW)
+			return 0;
+		if (powers[idx][(u8)offset] > 2U * ct->single_carrier_scale * thresh[idx])
+			return have_one ? G6TS_PRESSURE_SINGLE_STRENGTH :
+					  -G6TS_PRESSURE_SINGLE_STRENGTH;
+		return have_one ? -G6TS_PRESSURE_SINGLE_STRENGTH :
+				  G6TS_PRESSURE_SINGLE_STRENGTH;
+	}
+
+	offset = ref->antenna - rows[ref->carrier].first;
+	if ((u8)offset >= G6TS_PEN_ANTENNAS_PER_ROW)
+		return 0;
+
+	if (ref->kind == 0) {
+		u32 p0 = powers[0][(u8)offset];
+		u32 p1 = powers[1][(u8)offset];
+		u32 qtr;
+		s32 re0 = 0, im0 = 0, re1 = 0, im1 = 0;
+		s32 sq0, sq1, e0, e1;
+		u8 radius = alt_thresholds ? ct->coherent_radius_alt : ct->coherent_radius;
+
+		if (p0 < 2U * ct->correlation_power_gain * thresh[0] &&
+		    p1 < 2U * ct->correlation_power_gain * thresh[1])
+			return 0;
+
+		ref_tone = prefer_origin ? ref->carrier : (p0 <= p1 ? 1 : 0);
+		lo = (u8)offset >= radius ? (u8)offset - radius : 0;
+		hi = (u8)offset + radius < G6TS_PEN_ANTENNAS_PER_ROW ?
+		     (u8)offset + radius : (G6TS_PEN_ANTENNAS_PER_ROW - 1);
+		qtr = powers[ref_tone][(u8)offset] >> 2;
+
+		for (j = lo; j <= hi; j++) {
+			if (j != (u8)offset && powers[ref_tone][j] <= qtr)
+				continue;
+			cnt++;
+			re0 += rows[0].real[j];
+			im0 += rows[0].imaginary[j];
+			re1 += rows[1].real[j];
+			im1 += rows[1].imaginary[j];
+		}
+		sq0 = (s32)((u32)(re0 * re0) + (u32)(im0 * im0));
+		sq1 = (s32)((u32)(re1 * re1) + (u32)(im1 * im1));
+		e0 = sq0 / (s32)(2U * cnt * thresh[0] + 1U);
+		e1 = sq1 / (s32)(2U * cnt * thresh[1] + 1U);
+		return (s32)((u32)e1 - (u32)e0);
+	}
+
+	/* ref->kind == 1: normalised carrier strength. */
+	if (!thresh[0] || !thresh[1])
+		return 0;
+	{
+		u32 p0 = powers[0][(u8)offset];
+		u32 p1 = powers[1][(u8)offset];
+		s32 diff = (s32)(p1 / (2U * thresh[1]) - p0 / (2U * thresh[0]));
+		u32 opp_p = diff > 0 ? p0 : p1;
+		u16 opp_t = diff > 0 ? thresh[0] : thresh[1];
+
+		return g6ts_fsk_norm_div(diff, opp_p,
+					 (u32)opp_t * ct->normalised_score_scale);
+	}
+}
+
 static bool g6ts_fsk_complete(const struct g6ts_pen_ccp_frame *frame)
 {
 	return frame->bins == G6TS_FSK_CARRIER_ROWS && frame->reference_threshold &&
@@ -400,12 +781,27 @@ int g6ts_pen_decode_pressure(const struct g6ts_pen_ccp_frame *frame,
 			     struct g6ts_pen_pressure_symbols *symbols)
 {
 	struct g6ts_fsk_reference reference = {};
+	struct g6ts_fsk_corr_reference corr = {};
+	struct g6ts_fsk_corr_tuning ct = {
+		.gain = tuning->gain,
+		.single_carrier_scale = tuning->single_carrier_scale,
+		.quiet_amplitude_scale = tuning->quiet_amplitude_scale,
+		.coherent_sum_gain = tuning->coherent_sum_gain,
+		.normalised_score_scale = tuning->normalised_score_scale,
+		.correlation_power_gain = tuning->correlation_power_gain,
+		.coherent_radius = tuning->coherent_radius,
+		.coherent_radius_alt = tuning->coherent_radius_alt,
+	};
+	bool corr_enabled = g6ts_fsk_corr_enabled(&ct);
 	unsigned int symbol, tone;
+	bool use_corr = false;
+	u8 mode = frame->digital_receiver_mode;
+	int skip_bank = -1;
 	int ret;
 
 	memset(symbols, 0, sizeof(*symbols));
 	if (frame->window_type != G6TS_PEN_PRESSURE_WINDOW ||
-	    frame->digital_receiver_mode != G6TS_FSK_MODE || !g6ts_fsk_complete(frame))
+	    mode > G6TS_FSK_MODE || !g6ts_fsk_complete(frame))
 		return -ENODATA;
 	for (symbol = 0; symbol < G6TS_PEN_PRESSURE_SYMBOLS; symbol++) {
 		for (tone = 0; tone < 2; tone++) {
@@ -417,12 +813,33 @@ int g6ts_pen_decode_pressure(const struct g6ts_pen_ccp_frame *frame,
 				return -EINVAL;
 		}
 	}
-	ret = g6ts_fsk_select_reference(frame, tuning->carriers[0], tuning->gain, &reference);
-	if (ret)
-		return ret;
+	if (mode == G6TS_FSK_MODE && corr_enabled)
+		mode = g6ts_fsk_override_mode3(frame, tuning->carriers[0], false, &ct);
+	if (mode != G6TS_FSK_MODE) {
+		if (!corr_enabled)
+			return -ENODATA;
+		if (g6ts_fsk_select_corr_reference(frame, tuning->carriers[0], mode,
+						   false, &ct, &corr)) {
+			use_corr = true;
+		} else if (corr.kind == 2) {
+			skip_bank = mode <= 1 ? (int)mode : -1;
+		} else {
+			return -ENODATA;
+		}
+	}
+	if (!use_corr) {
+		ret = g6ts_fsk_select_reference(frame, tuning->carriers[0], tuning->gain,
+						false, skip_bank, !corr_enabled,
+						&reference);
+		if (ret)
+			return ret;
+	}
 	for (symbol = 0; symbol < G6TS_PEN_PRESSURE_SYMBOLS; symbol++) {
-		s32 strength = g6ts_fsk_symbol(frame, &reference, tuning->carriers[symbol],
-						  tuning->single_carrier_scale);
+		s32 strength = use_corr ?
+			g6ts_fsk_corr_symbol(frame, &corr, tuning->carriers[symbol],
+					     false, &ct, symbol == 0) :
+			g6ts_fsk_symbol(frame, &reference, tuning->carriers[symbol],
+					tuning->single_carrier_scale);
 
 		symbols->strength[symbol] = strength;
 		symbols->word = (symbols->word << 1) | (strength > 0);
@@ -436,11 +853,24 @@ int g6ts_pen_decode_button_half(const struct g6ts_pen_ccp_frame *frame,
 {
 	struct g6ts_pen_button_half result = {};
 	struct g6ts_fsk_reference reference;
+	struct g6ts_fsk_corr_reference corr = {};
+	struct g6ts_fsk_corr_tuning ct = {
+		.gain = tuning->gain,
+		.single_carrier_scale = 0,
+		.quiet_amplitude_scale = tuning->quiet_amplitude_scale,
+		.coherent_sum_gain = tuning->coherent_sum_gain,
+		.normalised_score_scale = tuning->normalised_score_scale,
+		.correlation_power_gain = tuning->correlation_power_gain,
+		.coherent_radius = tuning->coherent_radius,
+		.coherent_radius_alt = tuning->coherent_radius_alt,
+	};
+	bool corr_enabled = g6ts_fsk_corr_enabled(&ct);
 	unsigned int symbol;
+	bool use_corr = false;
 	int ret;
 
 	*half = result;
-	if (frame->window_type != G6TS_PEN_BUTTON_WINDOW || active_mode != G6TS_FSK_MODE ||
+	if (frame->window_type != G6TS_PEN_BUTTON_WINDOW || active_mode > G6TS_FSK_MODE ||
 	    !g6ts_fsk_complete(frame))
 		return -ENODATA;
 	for (symbol = 0; symbol < G6TS_PEN_BUTTON_SYMBOLS; symbol++) {
@@ -451,15 +881,44 @@ int g6ts_pen_decode_button_half(const struct g6ts_pen_ccp_frame *frame,
 
 	/* Each four-symbol group picks its reference from the first pair. */
 	for (symbol = 0; symbol < G6TS_PEN_BUTTON_SYMBOLS; symbol++) {
+		bool alt_thresholds = symbol < 4;
+
 		if (symbol % 4 == 0) {
-			reference = (struct g6ts_fsk_reference){};
-			ret = g6ts_fsk_select_reference(frame, tuning->carriers[symbol],
-							tuning->gain, &reference);
-			if (ret)
-				return ret;
+			u8 mode = active_mode;
+			int skip_bank = -1;
+
+			use_corr = false;
+			if (mode == G6TS_FSK_MODE && corr_enabled)
+				mode = g6ts_fsk_override_mode3(frame, tuning->carriers[symbol],
+							       alt_thresholds, &ct);
+			if (mode != G6TS_FSK_MODE) {
+				if (!corr_enabled)
+					return -ENODATA;
+				if (g6ts_fsk_select_corr_reference(frame, tuning->carriers[symbol],
+								   mode, alt_thresholds, &ct,
+								   &corr)) {
+					use_corr = true;
+				} else if (corr.kind == 2) {
+					skip_bank = mode <= 1 ? (int)mode : -1;
+				} else {
+					return -ENODATA;
+				}
+			}
+			if (!use_corr) {
+				reference = (struct g6ts_fsk_reference){};
+				ret = g6ts_fsk_select_reference(frame, tuning->carriers[symbol],
+								tuning->gain, alt_thresholds,
+								skip_bank, !corr_enabled,
+								&reference);
+				if (ret)
+					return ret;
+				corr.kind = 2;
+			}
 		}
-		result.strength[symbol] = g6ts_fsk_symbol(frame, &reference,
-							  tuning->carriers[symbol], 0);
+		result.strength[symbol] = use_corr ?
+			g6ts_fsk_corr_symbol(frame, &corr, tuning->carriers[symbol],
+					     alt_thresholds, &ct, (symbol % 4) == 0) :
+			g6ts_fsk_symbol(frame, &reference, tuning->carriers[symbol], 0);
 		result.bits |= (result.strength[symbol] > 0) << symbol;
 	}
 	*half = result;

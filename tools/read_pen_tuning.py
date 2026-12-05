@@ -204,7 +204,13 @@ def button_profile_header(dll: Path, tuning: bytes) -> str:
     primary, secondary = read_pen_control_tuning(dll)
     pressure_threshold = read_pen_pressure_threshold(dll)
     gain = tuning[TUNING_FIELDS["fsk_power_gain"]]
+    quiet_scale = tuning[249]
     single_scale = tuning[TUNING_FIELDS["single_carrier_floor_scale"]]
+    coherent_sum_gain = tuning[250]
+    norm_scale = tuning[TUNING_FIELDS["normalised_score_scale"]]
+    corr_gain = tuning[TUNING_FIELDS["correlation_power_gain"]]
+    coh_radius = tuning[TUNING_FIELDS["coherent_radius_default"]]
+    coh_radius_alt = tuning[TUNING_FIELDS["coherent_radius_alternate"]]
 
     receiver = read_position_receiver_config(dll)
     panel = read_position_panel_config(dll)
@@ -259,6 +265,12 @@ static const struct g6ts_pen_button_profile g6ts_pen_button_profile = {{
 {rows}
 		}},
 		.gain = {gain},
+		.quiet_amplitude_scale = {quiet_scale},
+		.coherent_sum_gain = {coherent_sum_gain},
+		.normalised_score_scale = {norm_scale},
+		.correlation_power_gain = {corr_gain},
+		.coherent_radius = {coh_radius},
+		.coherent_radius_alt = {coh_radius_alt},
 	}},
 	.one_power = {one},
 	.zero_power = {zero},
@@ -276,6 +288,12 @@ static const struct g6ts_pen_button_profile g6ts_pen_button_profile = {{
 			}},
 			.gain = {gain},
 			.single_carrier_scale = {single_scale},
+			.quiet_amplitude_scale = {quiet_scale},
+			.coherent_sum_gain = {coherent_sum_gain},
+			.normalised_score_scale = {norm_scale},
+			.correlation_power_gain = {corr_gain},
+			.coherent_radius = {coh_radius},
+			.coherent_radius_alt = {coh_radius_alt},
 		}},
 		.threshold_bits = 0x{pressure_threshold:08x}U,
 	}},

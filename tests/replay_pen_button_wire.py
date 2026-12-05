@@ -193,7 +193,15 @@ def replay(dll: Path, kernel) -> None:
     pairs = carrier_pairs(tuning, 4)
     if len(pairs) != 8 or any(None in pair for pair in pairs):
         raise ValueError("expected the OLED project's eight paired button carriers")
-    config = ButtonFskConfig(gain=tuning[TUNING_FIELDS["fsk_power_gain"]])
+    config = ButtonFskConfig(
+        gain=tuning[TUNING_FIELDS["fsk_power_gain"]],
+        quiet_amplitude_scale=tuning[249],
+        coherent_sum_gain=tuning[250],
+        normalised_score_scale=tuning[TUNING_FIELDS["normalised_score_scale"]],
+        correlation_power_gain=tuning[TUNING_FIELDS["correlation_power_gain"]],
+        coherent_radius=tuning[TUNING_FIELDS["coherent_radius_default"]],
+        coherent_radius_alt=tuning[TUNING_FIELDS["coherent_radius_alternate"]],
+    )
     for index, pair in enumerate(pairs):
         config.carriers[index][:] = pair
     rng = random.Random(0x26910)
@@ -254,7 +262,83 @@ def replay(dll: Path, kernel) -> None:
             compare("native button pairing", (pairs_seen, messages_seen, code, half == 0),
                     (stream.button_pairs, stream.button_messages, stream.button.state.code, stream.button.expect_second),
                     (case, half))
-    print(f"Button ingress: {windows_seen:,} raw type-10 windows and {pairs_seen} native pair decisions matched")
+    # Replay all four digital receiver modes (0, 1, 2, 3) on type-10 button windows.
+    alt_rng = random.Random(0x27f60)
+    alt_matched = 0
+    for case in range(512):
+        mode = case % 4
+        regime = (case // 4) % 5
+        starts = (alt_rng.randrange(5, 22), alt_rng.randrange(22, 42))
+        peak_off = alt_rng.randrange(2, 7)
+        rows = ([], [])
+        powers = [0] * 32
+        amps = [0] * 32
+        for bank in range(2):
+            for r in range(16):
+                if regime == 0:
+                    amp = alt_rng.randrange(150, 350) if (r % 2 == (case & 1)) else alt_rng.randrange(5, 25)
+                elif regime == 1:
+                    amp = alt_rng.randrange(150, 350) if (r % 2 == (case & 1)) else alt_rng.randrange(70, 140)
+                elif regime == 2:
+                    if bank == 0:
+                        amp = alt_rng.randrange(150, 350) if (r % 2 == (case & 1)) else alt_rng.randrange(70, 140)
+                    else:
+                        amp = alt_rng.randrange(150, 350) if (r % 2 == (case & 1)) else alt_rng.randrange(5, 25)
+                elif regime == 3:
+                    amp = alt_rng.randrange(20, 120)
+                else:
+                    amp = alt_rng.randrange(140, 180) if (r % 2 == (case & 1)) else alt_rng.randrange(100, 130)
+                sign = alt_rng.choice((-1, 1))
+                re = tuple(
+                    int(sign * max(0, amp * (1.0, 0.85, 0.55, 0.25, 0.1)[min(abs(j - peak_off), 4)] +
+                                   alt_rng.randrange(-8, 9)))
+                    for j in range(9)
+                )
+                im = tuple(
+                    int(alt_rng.randrange(-25, 26) * (1.0, 0.85, 0.55, 0.25, 0.1)[min(abs(j - peak_off), 4)])
+                    for j in range(9)
+                )
+                tone = FskTone(starts[bank], re, im)
+                rows[bank].append(tone)
+                powers[bank * 16 + r] = tone.power_at(4)
+                amps[bank * 16 + r] = alt_rng.randrange(10, 60) if regime == 3 else alt_rng.randrange(40, 180)
+        thresholds = [alt_rng.randrange(50, 400) for _ in range(8)]
+        limits = record(0x5D, struct.pack("<4x4B4x", starts[0], starts[0] + 6, starts[1], starts[1] + 6))
+        cycle = 5000 + case
+        marker = general_record(10000 + case * 2) + record(0x5B, bytes(464)) + b"".join(fsk_pressure_records(
+            rows, powers, amps, thresholds, 0x80, 0, masks=(0xffff, 0xffff),
+            digital_mode=mode, window_type=6, cycle=cycle, chip=0,
+        ))
+        read_ccp_block(oracle, marker)
+        oracle.call(0x67730, REPLAY_STATE)
+        oracle.cpu.mem_write(FSK_FRAME, bytes(96))
+        oracle.cpu.mem_write(FSK_DESCRIPTOR, bytes(104))
+        oracle.call(0x26830, SCRATCH, FRAME_INPUT, FSK_FRAME, FSK_DESCRIPTOR)
+        oracle.call(0x25FC0, SCRATCH, FSK_DESCRIPTOR, PRESSURE_SIGNAL)
+        block = general_record(10000 + case * 2 + 1) + b"".join(fsk_pressure_records(
+            rows, powers, amps, thresholds, 0x80, 6 + (case % 8), masks=(0xffff, 0xffff),
+            digital_mode=mode, window_type=10, cycle=cycle, chip=4, qualifier=0,
+        )) + limits
+        read_ccp_block(oracle, block)
+        oracle.call(0x67730, REPLAY_STATE)
+        oracle.cpu.mem_write(FSK_FRAME, bytes(96))
+        oracle.cpu.mem_write(FSK_DESCRIPTOR, bytes(104))
+        oracle.call(0x26830, SCRATCH, FRAME_INPUT, FSK_FRAME, FSK_DESCRIPTOR)
+        oracle.call(0x26910, SCRATCH, PRESSURE_SIGNAL, FSK_DESCRIPTOR, instruction_limit=80000)
+        raw_out = bytes(oracle.cpu.mem_read(PRESSURE_SIGNAL, 52))
+        w_valid = raw_out[48]
+        w_str = tuple(struct.unpack_from("<8i", raw_out, 0))
+        w_bits = sum(bit << i for i, bit in enumerate(raw_out[32:40]))
+        buf = ct.create_string_buffer(block)
+        frame = Frame()
+        compare("alt-mode button parse", kernel.g6ts_pen_ccp_parse(buf, len(block), ct.byref(frame)), 4, (case, mode))
+        symbols = ButtonHalf()
+        krc = kernel.g6ts_pen_decode_button_half(ct.byref(frame), ct.byref(config), mode, ct.byref(symbols))
+        compare("alt-mode button valid", bool(w_valid), krc == 0, (case, mode, regime))
+        if w_valid:
+            compare("alt-mode button symbols", (w_bits, w_str), (symbols.bits, tuple(symbols.strength)), (case, mode, regime))
+        alt_matched += 1
+    print(f"Button ingress: {windows_seen:,} mode-3 + {alt_matched} multi-mode (0..3) type-10 windows and {pairs_seen} native pair decisions matched")
 
 
 def main() -> int:

@@ -32,6 +32,12 @@ struct g6ts_pen_pressure_fsk_tuning {
 	u8 carriers[G6TS_PEN_PRESSURE_SYMBOLS][2];
 	u8 gain;
 	u8 single_carrier_scale;
+	u8 quiet_amplitude_scale;
+	u8 coherent_sum_gain;
+	u8 normalised_score_scale;
+	u8 correlation_power_gain;
+	u8 coherent_radius;
+	u8 coherent_radius_alt;
 };
 
 struct g6ts_pen_pressure_tuning {

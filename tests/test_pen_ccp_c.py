@@ -215,7 +215,13 @@ class LifecycleSample(ct.Structure):
 
 
 class ButtonFskConfig(ct.Structure):
-    _fields_ = [("carriers", (ct.c_uint8 * 2) * 8), ("gain", ct.c_uint8)]
+    _fields_ = [
+        ("carriers", (ct.c_uint8 * 2) * 8), ("gain", ct.c_uint8),
+        ("quiet_amplitude_scale", ct.c_uint8),
+        ("coherent_sum_gain", ct.c_uint8), ("normalised_score_scale", ct.c_uint8),
+        ("correlation_power_gain", ct.c_uint8), ("coherent_radius", ct.c_uint8),
+        ("coherent_radius_alt", ct.c_uint8),
+    ]
 
 
 class ButtonHalf(ct.Structure):
@@ -269,6 +275,12 @@ class PressureFskConfig(ct.Structure):
         ("carriers", (ct.c_uint8 * 2) * 6),
         ("gain", ct.c_uint8),
         ("single_carrier_scale", ct.c_uint8),
+        ("quiet_amplitude_scale", ct.c_uint8),
+        ("coherent_sum_gain", ct.c_uint8),
+        ("normalised_score_scale", ct.c_uint8),
+        ("correlation_power_gain", ct.c_uint8),
+        ("coherent_radius", ct.c_uint8),
+        ("coherent_radius_alt", ct.c_uint8),
     ]
 
 
@@ -2076,3 +2088,107 @@ class KernelPenCcpTests(unittest.TestCase):
         lift = step(7, 0, -1, -1, 0, 500)
         self.assertTrue(any(r[1] == 27388 and r[0] == 3 for r in lift))
         self.assertEqual(lift[-1][0], 0)
+
+    def test_kernel_digital_receiver_alternate_modes(self):
+        btn_cfg = ButtonFskConfig(
+            gain=10, quiet_amplitude_scale=4, coherent_sum_gain=10,
+            normalised_score_scale=10, correlation_power_gain=10,
+            coherent_radius=2, coherent_radius_alt=1,
+        )
+        for idx, pair in enumerate(((0, 1), (4, 5), (8, 9), (12, 13), (2, 3), (6, 7), (10, 11), (14, 15))):
+            btn_cfg.carriers[idx][:] = pair
+        prs_cfg = PressureFskConfig(
+            gain=10, single_carrier_scale=10, quiet_amplitude_scale=4,
+            coherent_sum_gain=10, normalised_score_scale=10, correlation_power_gain=10,
+            coherent_radius=2, coherent_radius_alt=1,
+        )
+        for idx, pair in enumerate(((7, 8), (9, 10), (11, 12), (255, 13), (255, 14), (255, 15))):
+            prs_cfg.carriers[idx][:] = pair
+
+        def make_rows(strong_even, weak_amp, starts=(10, 30)):
+            rows = ([], [])
+            powers = [0] * 32
+            for bank in range(2):
+                for r in range(16):
+                    amp = 240 if ((r % 2 == 0) == strong_even[bank]) else weak_amp[bank]
+                    re = tuple(int(amp * (1.0, 0.85, 0.55, 0.25, 0.1)[abs(j - 4)]) for j in range(9))
+                    tone = FskTone(starts[bank], re, (0,) * 9)
+                    rows[bank].append(tone)
+                    powers[bank * 16 + r] = tone.power_at(4)
+            return rows, powers
+
+        limits = record(0x5D, struct.pack("<4x4B4x", 10, 18, 30, 38))
+        thresholds = [100] * 8
+        amps = [80] * 32
+
+        # Mode 0 coherent on bank 0 (weak opposing tone -> coherent kind=0).
+        rows, powers = make_rows((False, True), (10, 10))
+        block = b"".join(fsk_pressure_records(
+            rows, powers, amps, thresholds, 0x80, 9, masks=(0xffff, 0xffff),
+            digital_mode=0, window_type=11, cycle=1, chip=5,
+        )) + limits
+        rc, frame, _ = self.parse(block)
+        self.assertEqual(rc, 3)
+        sym = PressureSymbols()
+        self.assertEqual(self.ccp.g6ts_pen_decode_pressure(ct.byref(frame), ct.byref(prs_cfg), ct.byref(sym)), 0)
+        self.assertEqual(sym.word, 0b000101)
+        self.assertTrue(all(sym.strength[i] < 0 for i in range(3)))
+        self.assertEqual(tuple(sym.strength[3:]), (48879, -48879, 48879))
+
+        # Mode 1 coherent on bank 1 (flipped polarity vs bank 0 proves bank 1 was chosen).
+        block = b"".join(fsk_pressure_records(
+            rows, powers, amps, thresholds, 0x80, 10, masks=(0xffff, 0xffff),
+            digital_mode=1, window_type=11, cycle=1, chip=5,
+        )) + limits
+        rc, frame, _ = self.parse(block)
+        self.assertEqual(rc, 3)
+        self.assertEqual(self.ccp.g6ts_pen_decode_pressure(ct.byref(frame), ct.byref(prs_cfg), ct.byref(sym)), 0)
+        self.assertEqual(sym.word, 0b111010)
+        self.assertTrue(all(sym.strength[i] > 0 for i in range(3)))
+
+        # Mode 2 with interfered bank 0 and interfered bank 1 -> normalised kind=1 on bank 0.
+        rows_int, powers_int = make_rows((False, True), (90, 90))
+        block = b"".join(fsk_pressure_records(
+            rows_int, powers_int, amps, thresholds, 0x80, 11, masks=(0xffff, 0xffff),
+            digital_mode=2, window_type=11, cycle=1, chip=5,
+        )) + limits
+        rc, frame, _ = self.parse(block)
+        self.assertEqual(rc, 3)
+        self.assertEqual(self.ccp.g6ts_pen_decode_pressure(ct.byref(frame), ct.byref(prs_cfg), ct.byref(sym)), 0)
+        self.assertTrue(all(sym.strength[i] < 0 for i in range(3)))
+
+        # Mode 0 with interfered bank 0 -> FSK fallback on bank 1 (flipped polarity proves bank 1 fallback).
+        block = b"".join(fsk_pressure_records(
+            rows_int, powers_int, amps, thresholds, 0x80, 12, masks=(0xffff, 0xffff),
+            digital_mode=0, window_type=11, cycle=1, chip=5,
+        )) + limits
+        rc, frame, _ = self.parse(block)
+        self.assertEqual(rc, 3)
+        self.assertEqual(self.ccp.g6ts_pen_decode_pressure(ct.byref(frame), ct.byref(prs_cfg), ct.byref(sym)), 0)
+        self.assertTrue(all(sym.strength[i] > 0 for i in range(3)))
+
+        # Button half in mode 0 vs mode 1 exercises alt-threshold & coherent_radius_alt vs coherent_radius.
+        block_btn = b"".join(fsk_pressure_records(
+            rows, powers, amps, [100, 100, 100, 100, 150, 150, 150, 150], 0x80, 13,
+            masks=(0xffff, 0xffff), digital_mode=0, window_type=10, cycle=2, chip=4,
+        )) + limits
+        rc, frame, _ = self.parse(block_btn)
+        self.assertEqual(rc, 4)
+        half0, half1 = ButtonHalf(), ButtonHalf()
+        self.assertEqual(self.ccp.g6ts_pen_decode_button_half(ct.byref(frame), ct.byref(btn_cfg), 0, ct.byref(half0)), 0)
+        self.assertEqual(self.ccp.g6ts_pen_decode_button_half(ct.byref(frame), ct.byref(btn_cfg), 1, ct.byref(half1)), 0)
+        self.assertEqual(half0.bits, 0xff)
+        self.assertEqual(half1.bits, 0x00)
+        # Group 0 (radius_alt=1, thresh=150) produces smaller magnitude than group 1 (radius=2, thresh=100).
+        self.assertLess(abs(half0.strength[0]), abs(half0.strength[4]))
+
+        # Mode 3 quiet-amplitude auto-switch (amp=20 < isqrt(16*100)=40) promotes to coherent mode 2.
+        block_q = b"".join(fsk_pressure_records(
+            rows, powers, [20] * 32, thresholds, 0x80, 14, masks=(0xffff, 0xffff),
+            digital_mode=3, window_type=11, cycle=3, chip=5,
+        )) + limits
+        rc, frame, _ = self.parse(block_q)
+        self.assertEqual(rc, 3)
+        sym_q = PressureSymbols()
+        self.assertEqual(self.ccp.g6ts_pen_decode_pressure(ct.byref(frame), ct.byref(prs_cfg), ct.byref(sym_q)), 0)
+        self.assertEqual(sym_q.word, 0b000101)

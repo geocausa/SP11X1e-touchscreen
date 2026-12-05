@@ -75,6 +75,12 @@ def replay(dll: Path, kernel) -> None:
     fsk = PressureFskConfig(
         gain=tuning[TUNING_FIELDS["fsk_power_gain"]],
         single_carrier_scale=tuning[TUNING_FIELDS["single_carrier_floor_scale"]],
+        quiet_amplitude_scale=tuning[249],
+        coherent_sum_gain=tuning[250],
+        normalised_score_scale=tuning[TUNING_FIELDS["normalised_score_scale"]],
+        correlation_power_gain=tuning[TUNING_FIELDS["correlation_power_gain"]],
+        coherent_radius=tuning[TUNING_FIELDS["coherent_radius_default"]],
+        coherent_radius_alt=tuning[TUNING_FIELDS["coherent_radius_alternate"]],
     )
     for idx, (a, b) in enumerate(pairs):
         fsk.carriers[idx][:] = (0xff if a is None else a, 0xff if b is None else b)
@@ -179,7 +185,82 @@ def replay(dll: Path, kernel) -> None:
             oracle.call(0x35c88, receiver_state + 0x1320)
 
     compare("pressure contact states covered", contacts_seen, {0, 1, 2}, ())
-    print("Native HEAT pressure wire handoff: 1,024 type-11 windows (pressure + contact state) matched")
+
+    # Replay modes 0, 1, 2, and 3 (coherent, normalised, FSK fallback, and
+    # mode-3 auto-switch) through the same native type-11 wire pipeline.
+    alt_rng = random.Random(0x27998)
+    modes_seen = set()
+    for case in range(512):
+        mode = case % 4
+        regime = (case // 4) % 5
+        starts = (alt_rng.randrange(5, 22), alt_rng.randrange(22, 42))
+        peak_off = alt_rng.randrange(2, 7)
+        rows = ([], [])
+        powers = [0] * 32
+        amps = [0] * 32
+        for bank in range(2):
+            for r in range(16):
+                if regime == 0:
+                    amp = alt_rng.randrange(150, 350) if (r % 2 == (case & 1)) else alt_rng.randrange(5, 25)
+                elif regime == 1:
+                    amp = alt_rng.randrange(150, 350) if (r % 2 == (case & 1)) else alt_rng.randrange(70, 140)
+                elif regime == 2:
+                    if bank == 0:
+                        amp = alt_rng.randrange(150, 350) if (r % 2 == (case & 1)) else alt_rng.randrange(70, 140)
+                    else:
+                        amp = alt_rng.randrange(150, 350) if (r % 2 == (case & 1)) else alt_rng.randrange(5, 25)
+                elif regime == 3:
+                    amp = alt_rng.randrange(20, 120)
+                else:
+                    amp = alt_rng.randrange(140, 180) if (r % 2 == (case & 1)) else alt_rng.randrange(100, 130)
+                sign = alt_rng.choice((-1, 1))
+                re = tuple(
+                    int(sign * max(0, amp * (1.0, 0.85, 0.55, 0.25, 0.1)[min(abs(j - peak_off), 4)] +
+                                   alt_rng.randrange(-8, 9)))
+                    for j in range(9)
+                )
+                im = tuple(
+                    int(alt_rng.randrange(-25, 26) * (1.0, 0.85, 0.55, 0.25, 0.1)[min(abs(j - peak_off), 4)])
+                    for j in range(9)
+                )
+                tone = FskTone(starts[bank], re, im)
+                rows[bank].append(tone)
+                powers[bank * 16 + r] = tone.power_at(4)
+                amps[bank * 16 + r] = alt_rng.randrange(10, 60) if regime == 3 else alt_rng.randrange(40, 180)
+        thresholds = [alt_rng.randrange(50, 400) for _ in range(8)]
+        limits = record(0x5D, struct.pack("<4x4B4x", starts[0], starts[0] + 6, starts[1], starts[1] + 6))
+        block = general_record(2000 + case) + b"".join(fsk_pressure_records(
+            rows, powers, amps, thresholds, 0x80, (case + 1) & 255,
+            masks=(0xffff, 0xffff), digital_mode=mode, window_type=11,
+            cycle=1000 + case, chip=5, qualifier=0, ring_code=0, digital_only=case % 2,
+        )) + limits
+        read_ccp_block(oracle, block)
+        oracle.call(0x67730, REPLAY_STATE)
+        cpu.mem_write(receiver_out, bytes(368))
+        cpu.reg_write(reg.UC_ARM64_REG_X19, receiver_out)
+        cpu.reg_write(reg.UC_ARM64_REG_X20, receiver_state)
+        cpu.reg_write(reg.UC_ARM64_REG_X21, FRAME_INPUT)
+        execute(0x36f68, 0x3702c, (case, "alt-meta"))
+        cpu.mem_write(receiver_state + 0x15b8, b"\x01")
+        cpu.mem_write(PRESSURE_SIGNAL, bytes(64))
+        cpu.mem_write(FSK_FRAME, bytes(96))
+        cpu.mem_write(FSK_DESCRIPTOR, bytes(104))
+        oracle.call(0x26830, SCRATCH, FRAME_INPUT, FSK_FRAME, FSK_DESCRIPTOR)
+        oracle.call(0x26910, SCRATCH, PRESSURE_SIGNAL, FSK_DESCRIPTOR, instruction_limit=80000)
+        modes_seen.add((mode, struct.unpack("<I", cpu.mem_read(PRESSURE_SIGNAL + 44, 4))[0]))
+        oracle.call(0x36cb8, receiver_state, FRAME_INPUT, receiver_out, PRESSURE_SIGNAL)
+        native_pressure, = struct.unpack("<H", cpu.mem_read(receiver_out + 116, 2))
+        native_contact = cpu.mem_read(receiver_out + 202, 1)[0]
+        report = capimg(2000 + case, [(0xff00, block)])
+        compare("stream alt-mode pressure ingest",
+                kernel.g6ts_pen_stream_ingest(ct.byref(stream), report, len(report), ct.byref(profile)),
+                1, (case, mode, regime))
+        compare("native HEAT alt-mode pressure and contact state",
+                (native_pressure, native_contact),
+                (stream.pressure_result.pressure, stream.pressure_result.contact_state),
+                (case, mode, regime))
+    compare("all four digital pressure modes exercised", {m for m, _ in modes_seen}, {0, 1, 2, 3}, ())
+    print("Native HEAT pressure wire handoff: 1,024 mode-3 + 512 multi-mode (0..3) type-11 windows matched")
 
 
 def main() -> int:

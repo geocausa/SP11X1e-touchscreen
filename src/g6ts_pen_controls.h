@@ -12,6 +12,12 @@ struct g6ts_pen_ccp_frame;
 struct g6ts_pen_button_fsk_tuning {
 	u8 carriers[G6TS_PEN_BUTTON_SYMBOLS][2];
 	u8 gain;
+	u8 quiet_amplitude_scale;
+	u8 coherent_sum_gain;
+	u8 normalised_score_scale;
+	u8 correlation_power_gain;
+	u8 coherent_radius;
+	u8 coherent_radius_alt;
 };
 
 struct g6ts_pen_button_half {
