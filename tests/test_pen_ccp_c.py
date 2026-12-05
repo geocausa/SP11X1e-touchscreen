@@ -632,6 +632,29 @@ class ButtonReceiver(ct.Structure):
                 ("expect_second", ct.c_bool), ("first_ready", ct.c_bool)]
 
 
+class DownlinkState(ct.Structure):
+    _fields_ = [
+        ("pen_id_bits", ct.c_uint64),
+        ("pen_id_count", ct.c_uint8),
+        ("pen_id_marker", ct.c_int8),
+        ("pen_id_last_cycle", ct.c_uint32),
+        ("last_button_cycle", ct.c_uint32),
+        ("pen_id", ct.c_uint32),
+        ("pen_id_valid", ct.c_bool),
+        ("battery_bits", ct.c_uint8),
+        ("battery_accum", ct.c_uint8),
+        ("battery_percent", ct.c_uint8),
+        ("battery_charging", ct.c_bool),
+        ("battery_valid", ct.c_bool),
+        ("last_local_id_cycle", ct.c_uint32),
+        ("local_id", ct.c_uint8),
+        ("local_id_valid", ct.c_bool),
+        ("local_id_reset", ct.c_bool),
+        ("app_ack", ct.c_uint8),
+        ("app_ack_valid", ct.c_bool),
+    ]
+
+
 class Stream(ct.Structure):
     _fields_ = [
         ("tracker", Tracker), ("position_windows", ct.c_uint64), ("pressure_windows", ct.c_uint64), ("button_windows", ct.c_uint64),
@@ -648,6 +671,7 @@ class Stream(ct.Structure):
         ("physical_phase_gate", ct.c_uint8),
         ("manager", PenManager), ("reports", PenReportEvent * 16),
         ("report_count", ct.c_uint8), ("reports_emitted", ct.c_uint64),
+        ("downlink", DownlinkState),
     ]
 
 
@@ -914,6 +938,14 @@ class KernelPenCcpTests(unittest.TestCase):
             ct.c_uint16, ct.c_uint16, ct.POINTER(ButtonMessage),
         ]
         cls.ccp.g6ts_pen_decode_button.restype = None
+        cls.ccp.g6ts_pen_downlink_reset.argtypes = [ct.POINTER(DownlinkState)]
+        cls.ccp.g6ts_pen_downlink_reset.restype = None
+        cls.ccp.g6ts_pen_decode_downlink.argtypes = [
+            ct.POINTER(ButtonState), ct.POINTER(DownlinkState),
+            ct.POINTER(ButtonHalf), ct.POINTER(ButtonHalf),
+            ct.c_uint16, ct.c_uint16, ct.c_uint32, ct.POINTER(ButtonMessage),
+        ]
+        cls.ccp.g6ts_pen_decode_downlink.restype = None
         cls.ccp.g6ts_pen_button_update.argtypes = [ct.POINTER(ButtonState), ct.c_int, ct.c_int]
         cls.ccp.g6ts_pen_button_update.restype = None
         cls.ccp.g6ts_pen_controls_update.argtypes = [
@@ -2325,3 +2357,86 @@ class KernelPenCcpTests(unittest.TestCase):
         )
         self.assertFalse(st.pen_active)
         self.assertFalse(st.seen_tilt_az)
+
+    def test_kernel_downlink_pen_id_battery_local_id(self):
+        from tools.pen_hasta_prototype import compute_crc4_itut
+
+        orders = ((15, 14, 13, 12, 7, 6, 5, 4), (11, 10, 9, 8, 3, 2, 1, 0))
+
+        def make_halves(msg_type, payload_bits):
+            word = encode_hamming16_11_odd(msg_type, payload_bits)
+            halves = []
+            for order in orders:
+                bits_byte = sum(word[i] << idx for idx, i in enumerate(order))
+                strengths = (ct.c_int32 * 8)(*(200 if word[i] else -200 for i in order))
+                halves.append(ButtonHalf(strengths, bits_byte))
+            return halves
+
+        btn = ButtonState()
+        dl = DownlinkState()
+        self.ccp.g6ts_pen_downlink_reset(ct.byref(dl))
+        msg = ButtonMessage()
+
+        # Pen ID with sync marker (0x17), interleaved button (0x06), and rotated chunks (0x16).
+        pen_id = 0x1234ABCD
+        id_bits = [(pen_id >> (31 - i)) & 1 for i in range(32)]
+        packet = compute_crc4_itut(id_bits) + id_bits
+        chunks = [packet[i:i + 6] for i in range(0, 36, 6)]
+        # Send chunks[4..5], sync marker, chunks[0..1], button, chunks[2..3].
+        seq = [
+            (10, 0x16, chunks[4]),
+            (11, 0x16, chunks[5]),
+            (12, 0x17, [1] * 6),
+            (13, 0x16, chunks[0]),
+            (14, 0x16, chunks[1]),
+            (15, 0x06, [0, 0, 0, 0, 0, 0]),
+            (16, 0x16, chunks[2]),
+            (17, 0x16, chunks[3]),
+        ]
+        for cyc, kind, pl in seq:
+            h0, h1 = make_halves(kind, pl)
+            self.ccp.g6ts_pen_decode_downlink(
+                ct.byref(btn), ct.byref(dl), ct.byref(h0), ct.byref(h1),
+                100, 100, cyc, ct.byref(msg),
+            )
+        self.assertTrue(dl.pen_id_valid)
+        self.assertEqual(dl.pen_id, pen_id)
+
+        # Bad CRC-4 rejects Pen ID update.
+        dl.pen_id_valid = False
+        bad = [packet[0] ^ 1, *packet[1:6]]
+        bad_seq = [(20, 0x17, [1] * 6), (21, 0x16, bad)] + [(22 + i, 0x16, chunks[i + 1]) for i in range(5)]
+        for cyc, kind, pl in bad_seq:
+            h0, h1 = make_halves(kind, pl)
+            self.ccp.g6ts_pen_decode_downlink(
+                ct.byref(btn), ct.byref(dl), ct.byref(h0), ct.byref(h1),
+                100, 100, cyc, ct.byref(msg),
+            )
+        self.assertFalse(dl.pen_id_valid)
+
+        # Battery percentage 83% + charging=1 across 4 status chunks (msg_type=0x02, sub=2).
+        pct, chg = 83, 1
+        bat_chunks = [
+            [0, 1, 0, 0, (pct >> 6) & 1, (pct >> 5) & 1],
+            [0, 1, 0, 1, (pct >> 4) & 1, (pct >> 3) & 1],
+            [0, 1, 0, 1, (pct >> 2) & 1, (pct >> 1) & 1],
+            [0, 1, 0, 1, pct & 1, chg],
+        ]
+        for idx, pl in enumerate(bat_chunks):
+            h0, h1 = make_halves(0x02, pl)
+            self.ccp.g6ts_pen_decode_downlink(
+                ct.byref(btn), ct.byref(dl), ct.byref(h0), ct.byref(h1),
+                100, 100, 40 + idx, ct.byref(msg),
+            )
+        self.assertTrue(dl.battery_valid)
+        self.assertEqual((dl.battery_percent, dl.battery_charging), (83, True))
+
+        # Local ID 0x05 + payload[0..1] = 1, 0 -> local_id = 6; cycle jump >= 6 triggers reset.
+        h0, h1 = make_halves(0x05, [1, 0, 0, 0, 0, 0])
+        self.ccp.g6ts_pen_decode_downlink(
+            ct.byref(btn), ct.byref(dl), ct.byref(h0), ct.byref(h1),
+            100, 100, 50, ct.byref(msg),
+        )
+        self.assertTrue(dl.local_id_valid)
+        self.assertEqual(dl.local_id, 6)
+        self.assertTrue(dl.local_id_reset)

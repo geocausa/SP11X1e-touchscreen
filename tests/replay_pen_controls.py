@@ -10,11 +10,12 @@ import random
 import struct
 
 from tests.test_pen_ccp_c import (
-    ButtonHalf, ButtonMessage, ButtonState, Controls, ControlSample, ControlTuning, KernelPenCcpTests,
+    ButtonHalf, ButtonMessage, ButtonState, Controls, ControlSample, ControlTuning,
+    DownlinkState, KernelPenCcpTests,
 )
 from tools.check_pen_pressure_oracle import BANK, SCRATCH, STATE, WINDOW, WindowsPenOracle, compare
 from tools.check_pen_signal_oracle import WindowsSignalOracle, bits
-from tools.pen_hasta_prototype import encode_hamming16_11_odd
+from tools.pen_hasta_prototype import compute_crc4_itut, encode_hamming16_11_odd
 from tools.read_pen_tuning import read_pen_control_tuning, read_position_panel_config
 
 
@@ -167,6 +168,108 @@ def check_controls(dll: Path, kernel, messages: list[tuple[ButtonMessage, bytes]
     print("Native tool selection: 16,384 sequential manager updates matched")
 
 
+def check_downlink_messages(dll: Path, kernel) -> None:
+    oracle = WindowsSignalOracle(dll)
+    rng = random.Random(0x222F8)
+    orders = ((15, 14, 13, 12, 7, 6, 5, 4), (11, 10, 9, 8, 3, 2, 1, 0))
+
+    def send_pair(msg_type: int, payload_bits, cycle: int, btn: ButtonState, dl: DownlinkState):
+        word = encode_hamming16_11_odd(msg_type, payload_bits)
+        strengths = [200 if b else -200 for b in word]
+        windows = [([word[i] for i in order], [strengths[i] for i in order]) for order in orders]
+        for half_kind, (sym_bits, sym_str) in zip((6, 7), windows):
+            oracle.cpu.mem_write(WINDOW, struct.pack("<8i8B", *sym_str, *sym_bits))
+            oracle.cpu.mem_write(WINDOW + 0x100, struct.pack(
+                "<QQBBBxIB7x", WINDOW, WINDOW + 32, 8, half_kind, 1, cycle, 0,
+            ))
+            oracle.cpu.mem_write(BANK, bytes(64))
+            oracle.call(0x23E08, STATE, BANK, WINDOW + 0x100)
+        halves = [ButtonHalf((ct.c_int32 * 8)(*values), sum(bit << i for i, bit in enumerate(symbols)))
+                  for symbols, values in windows]
+        msg = ButtonMessage()
+        kernel.g6ts_pen_decode_downlink(
+            ct.byref(btn), ct.byref(dl), ct.byref(halves[0]), ct.byref(halves[1]),
+            100, 100, cycle, ct.byref(msg),
+        )
+        return bytes(oracle.cpu.mem_read(BANK, 36)), bytes(oracle.cpu.mem_read(STATE, 280))
+
+    def reset_both(btn: ButtonState, dl: DownlinkState):
+        oracle.cpu.mem_write(STATE, bytes(512))
+        oracle.cpu.mem_write(STATE + 208, struct.pack("<Q", SCRATCH + 0x1400))
+        oracle.cpu.mem_write(SCRATCH + 0x1400, struct.pack("<HH", 100, 100))
+        btn.code = 0
+        btn.passive_seen = False
+        btn.misses = 0
+        kernel.g6ts_pen_downlink_reset(ct.byref(dl))
+
+    btn, dl = ButtonState(), DownlinkState()
+    # 1. Pen ID (0x16/0x17 + CRC-4) across 32 IDs x 10 edge sequences.
+    pen_id_seqs = 0
+    for val in (0, 0xFFFFFFFF, *(rng.getrandbits(32) for _ in range(30))):
+        data = bits(val, 32)
+        packet = bytes(compute_crc4_itut(data)) + data
+        chunks = [(0x16, packet[i:i + 6]) for i in range(0, 36, 6)]
+        marker = (0x17, bytes([1] * 6))
+        button = (0x06, bytes(6))
+        bad_crc = [(0x16, bytes([packet[0] ^ 1]) + packet[1:6]), *chunks[1:]]
+        cases = [
+            chunks, [marker, *bad_crc], [marker, marker, *chunks],
+            [marker, *chunks[:2], None, *chunks[2:]],
+            [marker, *chunks[:2], button, *chunks[2:]],
+            *[chunks[6 - p:] + [marker] + chunks[:6 - p] for p in range(5)],
+        ]
+        for seq in cases:
+            reset_both(btn, dl)
+            for idx, ev in enumerate(seq):
+                if ev is None:
+                    continue
+                cycle = (0xFFFFFFFC + idx) & 0xFFFFFFFF
+                out, _ = send_pair(ev[0], ev[1], cycle, btn, dl)
+                w_id, w_valid = struct.unpack_from("<IB", out, 28)
+                compare("native downlink Pen ID",
+                        (bool(w_valid), w_id if w_valid else 0),
+                        (bool(dl.pen_id_valid), dl.pen_id if dl.pen_id_valid else 0),
+                        (val, pen_id_seqs, idx))
+            pen_id_seqs += 1
+
+    # 2. Battery percentage (0..100% + invalid >100% + charging flag) via 0x02 sub=2.
+    bat_cases = 0
+    for pct in list(range(0, 105, 5)) + [1, 50, 99, 100, 101, 127]:
+        for chg in (0, 1):
+            reset_both(btn, dl)
+            bat_chunks = [
+                [0, 1, 0, 0, (pct >> 6) & 1, (pct >> 5) & 1],
+                [0, 1, 0, 1, (pct >> 4) & 1, (pct >> 3) & 1],
+                [0, 1, 0, 1, (pct >> 2) & 1, (pct >> 1) & 1],
+                [0, 1, 0, 1, pct & 1, chg],
+            ]
+            for idx, pl in enumerate(bat_chunks):
+                _, st_bytes = send_pair(0x02, pl, 10 + idx, btn, dl)
+                w_pct, w_chg, w_val = st_bytes[174], bool(st_bytes[175]), bool(st_bytes[176])
+                compare("native downlink battery",
+                        (w_val, w_pct, w_chg),
+                        (bool(dl.battery_valid), dl.battery_percent, bool(dl.battery_charging)),
+                        (pct, chg, idx))
+            bat_cases += 1
+
+    # 3. ApplicationACK (0x02 sub=1) and Local ID (0x04/0x05).
+    reset_both(btn, dl)
+    for ack_raw in range(8):
+        out, _ = send_pair(0x02, [0, 0, 1, (ack_raw >> 2) & 1, (ack_raw >> 1) & 1, ack_raw & 1],
+                           200 + ack_raw, btn, dl)
+        w_ack, = struct.unpack_from("<I", out, 20)
+        compare("native downlink app ACK", w_ack, dl.app_ack, (ack_raw,))
+
+    reset_both(btn, dl)
+    cycle = 0
+    for lid in range(8):
+        cycle += 1 if lid % 2 else 7
+        out, _ = send_pair(0x04 + (lid >> 2), [(lid >> 1) & 1, lid & 1, 0, 0, 0, 0], cycle, btn, dl)
+        compare("native downlink local ID", (out[8], bool(out[27])), (dl.local_id, bool(dl.local_id_reset)), (lid, cycle))
+
+    print(f"Native downlink metadata: {pen_id_seqs} Pen ID sequences, {bat_cases} battery cases, 8 app ACKs, and 8 Local IDs matched")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
@@ -177,6 +280,7 @@ def main() -> int:
         messages = check_downlink(args.dll, kernel)
         check_hold(args.dll, kernel)
         check_controls(args.dll, kernel, messages)
+        check_downlink_messages(args.dll, kernel)
     finally:
         KernelPenCcpTests.tearDownClass()
     return 0

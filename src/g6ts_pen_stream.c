@@ -25,6 +25,7 @@ static void g6ts_pen_stream_reset_live(struct g6ts_pen_stream *stream)
 	stream->button = (struct g6ts_pen_button_receiver) {
 		.state.code = G6TS_PEN_BUTTON_USE_PHYSICAL,
 	};
+	g6ts_pen_downlink_reset(&stream->downlink);
 	stream->physical_result = (struct g6ts_pen_physical_result){};
 	stream->controls = (struct g6ts_pen_controls){};
 	stream->pressure_result = (struct g6ts_pen_pressure_result){};
@@ -102,8 +103,10 @@ static void g6ts_pen_stream_button(struct g6ts_pen_stream *stream,
 	}
 	receiver->expect_second = false;
 	if (!ret && receiver->first_ready) {
-		g6ts_pen_decode_button(&receiver->state, &receiver->first, &next,
-				       profile->one_power, profile->zero_power, &message);
+		g6ts_pen_decode_downlink(&receiver->state, &stream->downlink,
+					 &receiver->first, &next,
+					 profile->one_power, profile->zero_power,
+					 frame->cycle, &message);
 		stream->button_pairs++;
 		stream->button_messages += message.decoded;
 		g6ts_pen_controls_update(&stream->controls, &profile->physical.map,

@@ -52,6 +52,30 @@ struct g6ts_pen_button_message {
 	bool decoded;
 };
 
+struct g6ts_pen_downlink_state {
+	/* Pen ID 36-bit (4-bit CRC-4 + 32-bit ID) reassembly buffer. */
+	u64 pen_id_bits;
+	u8 pen_id_count;
+	s8 pen_id_marker;	/* -1 when no sync marker (0x17) received yet. */
+	u32 pen_id_last_cycle;
+	u32 last_button_cycle;
+	u32 pen_id;
+	bool pen_id_valid;
+	/* Battery percentage (7-bit 0..100 + charging flag) reassembly buffer. */
+	u8 battery_bits;
+	u8 battery_accum;
+	u8 battery_percent;
+	bool battery_charging;
+	bool battery_valid;
+	/* Local ID (0..7) and application ACK status. */
+	u32 last_local_id_cycle;
+	u8 local_id;
+	bool local_id_valid;
+	bool local_id_reset;
+	u8 app_ack;
+	bool app_ack_valid;
+};
+
 enum g6ts_pen_tool_mode {
 	G6TS_PEN_TOOL_IDLE,
 	G6TS_PEN_TOOL_TIP,
@@ -106,6 +130,23 @@ void g6ts_pen_decode_button(struct g6ts_pen_button_state *state,
 			    const struct g6ts_pen_button_half *second,
 			    u16 one_power, u16 zero_power,
 			    struct g6ts_pen_button_message *message);
+
+/*
+ * Reset transient Pen ID / battery / local-ID downlink state.
+ */
+void g6ts_pen_downlink_reset(struct g6ts_pen_downlink_state *downlink);
+
+/*
+ * Decode all native Windows downlink message types (buttons 0x06, Pen ID
+ * 0x16/0x17 with ITU-T CRC-4, battery/status 0x02, and local ID 0x04/0x05)
+ * from a paired set of demodulated halves and their cycle counter.
+ */
+void g6ts_pen_decode_downlink(struct g6ts_pen_button_state *state,
+			      struct g6ts_pen_downlink_state *downlink,
+			      const struct g6ts_pen_button_half *first,
+			      const struct g6ts_pen_button_half *second,
+			      u16 one_power, u16 zero_power, u32 cycle,
+			      struct g6ts_pen_button_message *message);
 
 /*
  * Update the values used as receiver_mode and proximity_mode at the

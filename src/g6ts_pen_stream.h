@@ -66,6 +66,7 @@ struct g6ts_pen_stream {
 	struct g6ts_pen_report reports[G6TS_PEN_STREAM_MAX_REPORTS];
 	u8 report_count;
 	u64 reports_emitted;
+	struct g6ts_pen_downlink_state downlink;
 };
 
 /* Clear live state across lift, suspend and receive faults, retaining counts. */

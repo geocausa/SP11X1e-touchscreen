@@ -26,7 +26,8 @@ make -C native-heat KDIR=/lib/modules/$(uname -r)/build \
 
 The build verifies the local DLL hash and writes the OLED carrier maps, gains,
 button/physical thresholds, edge-fit coefficients, tilt geometry, lifecycle
-timing, motion gate, border offset, bounds margin and report geometry to a
+timing, motion gate, `FilterManager`/`PenPredictor` parameters, palm-rejection
+sector geometry, border offset, bounds margin and report geometry to a
 generated header in the build directory. When built with `PEN_DLL`, the driver
 registers a separate direct-input pen device (`Microsoft Surface G6 Pen`,
 `27388 x 18258` at `100` units/mm) alongside the existing touch device and
@@ -44,21 +45,33 @@ A build with a profile also reports `button_pairs`, `button_messages`,
 `button_code`, `physical_decoded`, `control_tool`, `control_invert`,
 `phase_gate`, `pressure_decoded`, `pressure_value`, `contact_state`,
 `position_decoded`, `position_x`, `position_y`, `tilt`, `azimuth`,
-`reports_emitted` and `report_flags`. The
-saved `button_code` is 0 for release, 1 to use the physical selection, 2 for
-eraser selection and 3 for barrel selection; digital eraser selection sets
-the host phase gate that latches on the next non-lift window for the type-9
-physical tool decoder. Type-11 role-5 pressure windows produce
-`pressure_value` (0..4096 or 65535 when invalid) and `contact_state` (0 for
-hover, 1 for ink and 2 for unknown). Type-6/7/8 position windows solve
-interior tip centroids, coarse hover centroids, edge-antenna fits,
-tail-amplitude interference checks, ring fitting and polar tilt (`tilt` and
-`azimuth` in centidegrees, or 65535 when unavailable). Decoded windows run
-through the native `PenManager` pipeline (`g6ts_pen_manager.c`: border offset,
-bounds margin, lifecycle/motion gates, position/pressure/tilt fusion, suspend
-resolution, synthetic transition reports and coordinate normalization) before
-dispatch to the Linux pen `input_dev`. Physical pen hardware verification on
-actual strokes remains open.
+`reports_emitted`, `report_flags`, pen-aware palm counters
+(`palm_pen_active`, `palm_radial_suppressed`, `palm_border_suppressed`,
+`palm_near_tip_suppressed`), and decoded downlink metadata (`pen_id`,
+`pen_id_valid`, `battery_percent`, `battery_charging`, `battery_valid`,
+`local_id`, `local_id_valid`). The saved `button_code` is 0 for release, 1 to
+use the physical selection, 2 for eraser selection and 3 for barrel selection;
+digital eraser selection sets the host phase gate that latches on the next
+non-lift window for the type-9 physical tool decoder. Type-10 button and
+type-11 pressure windows decode all four native digital receiver modes (`0`
+coherent bank 0, `1` coherent bank 1, `2` coherent/normalised with bank-1
+retry, and `3` FSK with quiet-amplitude and clean-tone promotion). Type-11
+role-5 pressure windows produce `pressure_value` (0..4096 or 65535 when
+invalid) and `contact_state` (0 for hover, 1 for ink and 2 for unknown).
+Type-6/7/8 position windows solve interior tip centroids, coarse hover
+centroids, edge-antenna fits, tail-amplitude interference checks, ring fitting
+and polar tilt (`tilt` and `azimuth` in centidegrees, or 65535 when
+unavailable). Decoded windows run through the complete native `PenManager`
+pipeline (`g6ts_pen_manager.c` + `g6ts_pen_filter.c`: border offset, bounds
+margin, lifecycle/motion gates, position/pressure/tilt fusion, suspend
+resolution, synthetic transition reports, adaptive EMA/Kalman/median/jitter-lock
+`FilterManager`, edge-entry/clip/exit `PenPredictor` and coordinate
+normalization) before dispatch to the Linux pen `input_dev`. Active pen
+position, tilt and azimuth also drive `g6ts_pen_palm.c` (azimuth-sector radial
+and near-tip palm suppression with a 500 ms stale-pen timeout so finger touch
+outside the trailing-hand wedge coexists with pen input and touch is untouched
+whenever no pen is active). Physical pen hardware verification on actual
+strokes remains open.
 
 Lift, suspend, recovery and malformed input clear the decoder state, release
 the active Linux pen tool cleanly and retain cumulative counts. Pen-only HEAT
