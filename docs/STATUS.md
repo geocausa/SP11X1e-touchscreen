@@ -1,5 +1,21 @@
 # Current status and boundaries
 
+## Development history and review paths
+
+The [7.3 finger-touch candidate](../production-v1/README.md) and the [pen capability audit](TOUCH_PEN_PARITY.md) are the starting points for current work. The review history below compares each head with [the main snapshot from this review](https://github.com/geocausa/SP11X1e-touchscreen/commit/2be6de8dc61b82c845a68f6d47192f2418b65814), independent of its original PR target.
+
+| Review | Original target | Head at review | History relative to main |
+| --- | --- | --- | --- |
+| [#1](https://github.com/geocausa/SP11X1e-touchscreen/pull/1) | `main` | [86d18872](https://github.com/geocausa/SP11X1e-touchscreen/commit/86d188728f9fb155520a378fc25c0047c01e5940) | 3 commits outside main |
+| [#4](https://github.com/geocausa/SP11X1e-touchscreen/pull/4) | `agent/phase55-dma-multitouch` | [530a1e9a](https://github.com/geocausa/SP11X1e-touchscreen/commit/530a1e9a1c8ee08904c72b1e38a2ba77c2123e13) | Already contained |
+| [#5](https://github.com/geocausa/SP11X1e-touchscreen/pull/5) | `agent/phase57-windows-parity` | [e35fbc44](https://github.com/geocausa/SP11X1e-touchscreen/commit/e35fbc446836a119683f9d6c875eff25bddaeea9) | Already contained |
+| [#6](https://github.com/geocausa/SP11X1e-touchscreen/pull/6) | `agent/phase58-windows-tracking` | [af88795f](https://github.com/geocausa/SP11X1e-touchscreen/commit/af88795f93922cf6943f29c6dc8e3e0b969e4fe3) | Already contained |
+| [#7](https://github.com/geocausa/SP11X1e-touchscreen/pull/7) | `agent/upstream-rfc-v1` | [17bde24e](https://github.com/geocausa/SP11X1e-touchscreen/commit/17bde24ea1fa3db5bc2092e5a8616f8f15046951) | Already contained |
+| [#8](https://github.com/geocausa/SP11X1e-touchscreen/pull/8) | `agent/phase67-static-audit` | [79df65d2](https://github.com/geocausa/SP11X1e-touchscreen/commit/79df65d2eddebf6bd5483760b791f515cb74b94c) | Already contained |
+| [#20](https://github.com/geocausa/SP11X1e-touchscreen/pull/20) | `main` | [6edcc12b](https://github.com/geocausa/SP11X1e-touchscreen/commit/6edcc12b15794ee72c0f4322812d5bc273e9cdaa) | 70 commits outside main |
+
+PRs #4–8 form a chain through earlier development branches. Their commits already appear in the recorded main history. PR #1 preserves earlier single-touch work. PR #20 covers offline pen replay. Neither commit counts nor offline replay establish live pen support.
+
 ## November 24–25 touch and pen update
 
 The [production-v1 candidate](../production-v1/README.md) preserves the latest
