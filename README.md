@@ -1,5 +1,17 @@
 # Surface Pro 11 X Elite touchscreen driver
 
+**Surface Pro 11 Linux** · [Audio](https://github.com/geocausa/SP11X1e-audio) · **Touch and pen** · [Cameras](https://github.com/geocausa/SP11X1ECamera) · [Suspend and resume](https://github.com/geocausa/sp11-suspend-resume-public)
+
+## Choose a kernel baseline
+
+| Target | Start here |
+| --- | --- |
+| Linux 7.3 finger touch | [production-v1 candidate](production-v1/README.md) and its [eight patches](production-v1/patches/) |
+| Linux 7.1.3 recovery | [Phase 91 prerelease](https://github.com/geocausa/SP11X1e-touchscreen/releases/tag/phase91-upstream-7.1.3-rc1) and [DMA baseline](docs/BASELINE_DMA_PHASE91.md) |
+| Pen development | [Capability audit and remaining work](docs/TOUCH_PEN_PARITY.md) |
+
+Match the kernel version before choosing a build path. The Phase 91 download predates the 7.3 candidate.
+
 ## November 24–25 touch and pen update
 
 The [production-v1 candidate](production-v1/README.md) preserves the latest
