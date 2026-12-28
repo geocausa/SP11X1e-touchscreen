@@ -4,6 +4,7 @@
 *.mod
 *.mod.c
 *.cmd
+/source
 Module.symvers
 modules.order
 .tmp_versions/
@@ -11,9 +12,13 @@ modules.order
 *.dtbo
 *.bin
 *.efi
+*.dll
 *.img
 *.zip
 *.7z
 *.cab
 *.cap
 *.payload
+__pycache__/
+*.pyc
+/dist/

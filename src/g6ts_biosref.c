@@ -35,8 +35,14 @@
 #define G6TS_CONTENT_TOUCH              0x40
 #define G6TS_NORMAL_COPY_LEN_MINUS_ONE  5
 #define G6TS_CLASS_TOUCH                1
-#define G6TS_CLASS_SERVICE              3
-#define G6TS_CLASS_READY                7
+#define G6TS_CLASS_RESET                3
+#define G6TS_CLASS_DEVICE_DESCRIPTOR    7
+#define G6TS_CLASS_DESCRIPTOR           8
+#define G6TS_DESCRIPTOR_PREFIX          4
+
+static bool descriptor_probe;
+module_param(descriptor_probe, bool, 0444);
+MODULE_PARM_DESC(descriptor_probe, "retrieve HID report descriptor at probe");
 
 static const u8 g6ts_header_cmd[8] = {
 	0xeb, 0x00, 0x10, 0x00, 0xff, 0xff, 0xff, 0xff,
@@ -51,6 +57,11 @@ static const u8 g6ts_body_cmd[8] = {
  */
 static const u8 g6ts_ready_cmd[8] = {
 	0xe2, 0x00, 0x20, 0x00, 0x01, 0x00, 0x00, 0x00,
+};
+
+/* Windows ETW: request the complete HID report descriptor. */
+static const u8 g6ts_descriptor_cmd[8] = {
+	0xe2, 0x00, 0x20, 0x00, 0x02, 0x00, 0x00, 0x00,
 };
 
 struct g6ts {
@@ -83,6 +94,10 @@ struct g6ts {
 	u8 last_ready_body[G6TS_DIAG_BODY];
 	size_t last_ready_len;
 	size_t last_ready_total_len;
+	bool descriptor_valid;
+	size_t descriptor_len;
+	u8 descriptor_prefix[G6TS_DIAG_BODY];
+	size_t descriptor_prefix_len;
 };
 
 static int g6ts_acpi_method(struct device *dev, const char *method)
@@ -140,6 +155,12 @@ static int g6ts_transfer(struct g6ts *ts, const u8 cmd[8],
 			 void *rx, size_t rx_len)
 {
 	return qcom_geni_spi_biosref_xfer(ts->spi, cmd, 8, rx, rx_len,
+					 G6TS_SPI_HZ, 1000);
+}
+
+static int g6ts_write_command(struct g6ts *ts, const u8 *cmd, size_t cmd_len)
+{
+	return qcom_geni_spi_biosref_xfer(ts->spi, cmd, cmd_len, NULL, 0,
 					 G6TS_SPI_HZ, 1000);
 }
 
@@ -215,10 +236,10 @@ static void g6ts_account_class(struct g6ts *ts, u8 cls)
 	case G6TS_CLASS_TOUCH:
 		ts->class1_events++;
 		break;
-	case G6TS_CLASS_SERVICE:
+	case G6TS_CLASS_RESET:
 		ts->class3_events++;
 		break;
-	case G6TS_CLASS_READY:
+	case G6TS_CLASS_DEVICE_DESCRIPTOR:
 		ts->class7_events++;
 		break;
 	default:
@@ -228,10 +249,44 @@ static void g6ts_account_class(struct g6ts *ts, u8 cls)
 }
 
 /*
+ * Poll for one solicited response without using GPIO51 as a completion gate.
+ * An unrelated input report can race with the requested response, so consume
+ * and account for those while keeping the original request outstanding.
+ */
+static int g6ts_poll_response(struct g6ts *ts, u8 expected,
+			      u8 *actual, size_t *body_len)
+{
+	unsigned int attempt;
+	u8 cls;
+	int ret;
+
+	for (attempt = 0; attempt < 200; attempt++) {
+		usleep_range(5000, 6000);
+		ret = g6ts_read_raw(ts, &cls, body_len);
+		if (ret == -ENODATA)
+			continue;
+		if (ret)
+			return ret;
+
+		g6ts_account_class(ts, cls);
+		if (actual)
+			*actual = cls;
+		if (cls == expected || cls == G6TS_CLASS_RESET)
+			return 0;
+
+		/* An unsolicited touch report may precede the response. */
+		if (cls != G6TS_CLASS_TOUCH)
+			return -EPROTO;
+	}
+
+	return -ETIMEDOUT;
+}
+
+/*
  * EFI readiness flow (RVA 0x5B88 + 0x5964): send 0xE2 command, wait for
- * the response, accept class 7.  Class 3 responses are acknowledged by
- * re-sending the command.  INT-pin wait is replaced by a bounded read
- * poll since the response read itself is authoritative.
+ * the response, accept class 7. A class-3 reset response means the device
+ * descriptor request must be issued again. The interrupt pin is used here
+ * because both reset completion and the descriptor response assert it.
  */
 static int g6ts_readiness(struct g6ts *ts)
 {
@@ -257,7 +312,7 @@ static int g6ts_readiness(struct g6ts *ts)
 		if (ret)
 			break;
 		g6ts_account_class(ts, cls);
-		if (cls == G6TS_CLASS_READY) {
+		if (cls == G6TS_CLASS_DEVICE_DESCRIPTOR) {
 			ts->last_ready_total_len = body_len;
 			ts->last_ready_len =
 				min_t(size_t, body_len,
@@ -272,8 +327,8 @@ static int g6ts_readiness(struct g6ts *ts)
 				 ts->last_ready_body);
 			return 0;
 		}
-		if (cls == G6TS_CLASS_SERVICE)
-			continue; /* firmware responds by re-sending 0xE2 */
+		if (cls == G6TS_CLASS_RESET)
+			continue; /* restart at the device-descriptor request */
 
 		dev_info(&ts->spi->dev,
 			 "readiness: unexpected class %u body=%*ph\n",
@@ -308,6 +363,70 @@ static int g6ts_reset_controller(struct g6ts *ts)
 	return g6ts_readiness(ts);
 }
 
+/*
+ * Optional, read-only protocol diagnostic. Windows sends E2 function 2 and
+ * then performs the normal EB header/body reads. The returned class-8 body is
+ * a four-byte transport prefix followed by the complete HID report
+ * descriptor. This path is disabled unless descriptor_probe=1 is supplied.
+ */
+static int g6ts_probe_descriptor(struct g6ts *ts)
+{
+	unsigned int recovery;
+	size_t body_len;
+	size_t descriptor_len;
+	u8 cls;
+	int ret;
+
+	for (recovery = 0; recovery < 2; recovery++) {
+		ret = g6ts_write_command(ts, g6ts_descriptor_cmd,
+					 sizeof(g6ts_descriptor_cmd));
+		if (ret)
+			return ret;
+
+		ret = g6ts_poll_response(ts, G6TS_CLASS_DESCRIPTOR, &cls,
+					 &body_len);
+		if (ret)
+			return ret;
+		if (cls == G6TS_CLASS_DESCRIPTOR)
+			break;
+
+		/*
+		 * HID-over-SPI permits an unsolicited reset response. Section
+		 * 6.1.3 requires restarting at the device-descriptor request,
+		 * then retrying the report-descriptor request.
+		 */
+		dev_info(&ts->spi->dev,
+			 "descriptor request met reset response; re-enumerating\n");
+		ret = g6ts_readiness(ts);
+		if (ret)
+			return ret;
+	}
+
+	if (cls != G6TS_CLASS_DESCRIPTOR || body_len < G6TS_DESCRIPTOR_PREFIX) {
+		dev_info(&ts->spi->dev,
+			 "descriptor request returned class %u: body=%*ph\n",
+			 cls, (int)ts->last_body_len, ts->last_body);
+		return -EPROTO;
+	}
+
+	descriptor_len = get_unaligned_le16(&ts->body[1]);
+	if (descriptor_len != body_len - G6TS_DESCRIPTOR_PREFIX)
+		return -EPROTO;
+
+	ts->descriptor_len = descriptor_len;
+	ts->descriptor_prefix_len =
+		min_t(size_t, descriptor_len, sizeof(ts->descriptor_prefix));
+	memcpy(ts->descriptor_prefix, ts->body + G6TS_DESCRIPTOR_PREFIX,
+	       ts->descriptor_prefix_len);
+	ts->descriptor_valid = true;
+
+	dev_info(&ts->spi->dev,
+		 "validated HID report descriptor: %zu bytes, prefix=%*ph\n",
+		 descriptor_len, (int)ts->descriptor_prefix_len,
+		 ts->descriptor_prefix);
+	return 0;
+}
+
 static int g6ts_read_report(struct g6ts *ts)
 {
 	size_t body_len;
@@ -322,15 +441,15 @@ static int g6ts_read_report(struct g6ts *ts)
 		return ret;
 	g6ts_account_class(ts, cls);
 
-	if (cls == G6TS_CLASS_SERVICE) {
-		/* EFI acks service class via the full readiness helper. */
+	if (cls == G6TS_CLASS_RESET) {
+		/* Re-enumerate after an unsolicited reset response. */
 		ret = g6ts_readiness(ts);
 		if (ret)
 			return ret;
 		return -EAGAIN;
 	}
 	if (cls != G6TS_CLASS_TOUCH)
-		return -EAGAIN; /* service/readiness class, not normal input */
+		return -EAGAIN; /* descriptor/response class, not normal input */
 
 	payload_len = get_unaligned_le16(&ts->body[1]);
 	if (body_len < 9 || payload_len != G6TS_NORMAL_COPY_LEN_MINUS_ONE ||
@@ -420,6 +539,7 @@ static ssize_t state_show(struct device *dev,
 	return sysfs_emit(buf,
 		"running=%u ready=%u gpio51_pending=%d reads=%llu touches=%llu transport_errors=%llu protocol_errors=%llu\n"
 		"ready_attempts=%llu ready_gpio_timeouts=%llu gpio_errors=%llu class1=%llu class3=%llu class7=%llu class_other=%llu\n"
+		"descriptor_probe=%u descriptor_valid=%u descriptor_len=%zu descriptor_prefix=%*ph\n"
 		"last_ready_total_len=%zu last_ready=%*ph\n"
 		"last_header=%*ph last_body_total_len=%zu last_body=%*ph\n",
 		ts->running, ts->ready, pending, ts->reads, ts->touches,
@@ -427,6 +547,8 @@ static ssize_t state_show(struct device *dev,
 		ts->ready_attempts, ts->ready_gpio_timeouts, ts->gpio_errors,
 		ts->class1_events, ts->class3_events, ts->class7_events,
 		ts->other_class_events,
+		descriptor_probe, ts->descriptor_valid, ts->descriptor_len,
+		(int)ts->descriptor_prefix_len, ts->descriptor_prefix,
 		ts->last_ready_total_len,
 		(int)ts->last_ready_len, ts->last_ready_body,
 		4, ts->last_header, ts->last_body_total_len,
@@ -495,6 +617,13 @@ static int g6ts_probe(struct spi_device *spi)
 	if (ret)
 		dev_warn(&spi->dev,
 			 "reset-controller sequence incomplete (%d)\n", ret);
+
+	if (descriptor_probe) {
+		ret = g6ts_probe_descriptor(ts);
+		if (ret)
+			dev_warn(&spi->dev,
+				 "HID report descriptor probe failed (%d)\n", ret);
+	}
 
 	input = devm_input_allocate_device(&spi->dev);
 	if (!input) {
@@ -572,16 +701,11 @@ static const struct of_device_id g6ts_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, g6ts_of_match);
 
-/*
- * The SPI core reports OF-instantiated children with a plain
- * "spi:<compatible-without-vendor>" MODALIAS, so an spi_device_id
- * table is required for module autoloading to work across reboots.
- */
-static const struct spi_device_id g6ts_spi_id[] = {
-	{ "mshw0485-biosref" },
+static const struct spi_device_id g6ts_spi_match[] = {
+	{ "mshw0485-biosref", 0 },
 	{ }
 };
-MODULE_DEVICE_TABLE(spi, g6ts_spi_id);
+MODULE_DEVICE_TABLE(spi, g6ts_spi_match);
 
 static struct spi_driver g6ts_driver = {
 	.driver = {
@@ -590,9 +714,9 @@ static struct spi_driver g6ts_driver = {
 		.of_match_table = g6ts_of_match,
 		.pm = pm_sleep_ptr(&g6ts_pm_ops),
 	},
-	.id_table = g6ts_spi_id,
 	.probe = g6ts_probe,
 	.remove = g6ts_remove,
+	.id_table = g6ts_spi_match,
 };
 module_spi_driver(g6ts_driver);
 
