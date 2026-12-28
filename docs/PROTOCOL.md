@@ -43,6 +43,30 @@ E2 00 20 00 01 00 00 00
 The observed class-7 body is 28 bytes. It is retained in full by the driver's
 diagnostic state attribute.
 
+## Class 7 device descriptor
+
+The Phase 52 observation contains a four-byte transport prefix followed by
+24 bytes of descriptor data. Offsets below start at the first byte after
+the prefix. The fields use little-endian byte order.
+
+| Byte offset | Field | Observed value |
+| --- | --- | --- |
+| 0 | Device descriptor length | 24 bytes |
+| 2 | Version | 0x0300 |
+| 4 | Report descriptor length | 1,484 bytes |
+| 6, 8, 10 | Tentative input, output and fragment limits | 0x2000, 0x0200, 0x2000 |
+| 12, 14 | Vendor and product IDs | 0x045e, 0x0c83 |
+| 16, 18 | Device version and flags | 0x0004, 0x0001 |
+| 20 | Reserved | 0 |
+
+The [class 8 response recorded on Windows](WINDOWS_HEAT_PROTOCOL.md#complete-hid-report-descriptor)
+independently confirms the 1,484-byte report descriptor length. Treat the
+three tentative limits as observations until verified on the device.
+
+The early Phase 52 notes interpreted the E2 write as a power command.
+The later startup sequence places the class 3 response before the E2
+request. Use the sequence above when reproducing startup.
+
 ## Single-touch report
 
 The normal response prefix has class 1, copy-length-minus-one value 5 and
